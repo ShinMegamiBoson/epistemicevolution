@@ -1,0 +1,539 @@
+"""Main SpecEval orchestrator supporting both callback execution and sans-I/O distributed workers."""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+import time
+from collections import Counter, defaultdict
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .asi import format_asi
+from .policy import AdaptiveVOIPolicy, CascadePolicy, ThresholdSpec
+from .types import (
+    CascadeResult,
+    EvaluationRecord,
+    Probe,
+    ProbeOutput,
+    ProbeState,
+    StepAction,
+    StepTrace,
+    normalize_probe_output,
+)
+
+
+@dataclass
+class EvalSession:
+    """Mutable session object for sans-I/O distributed orchestration (Modal, Ray, Slurm, async)."""
+
+    state: ProbeState
+    steps: list[StepTrace] = field(default_factory=list)
+    total_cost: float = 0.0
+    hard_failed: bool = False
+    hard_failed_probes: list[str] = field(default_factory=list)
+    exited_early: bool = False
+    accepted_early: bool = False
+    audited: bool = False
+    would_have_exited_at: str | None = None
+    exit_stage: str | None = None
+    exit_reason: str = ""
+    last_pred: float | None = None
+    last_lcb: float | None = None
+    last_ucb: float | None = None
+    last_tau: float | None = None
+    finished: bool = False
+    _pending_action: StepAction | None = None
+
+
+class SpecEval:
+    """Speculative evaluation cascade engine with adaptive probe ordering & conformal early exit.
+
+    Supports two clean modes:
+    1. **Direct callback mode:** ``res = se.evaluate(candidate, context="my_niche")``
+    2. **Sans-I/O distributed mode** (for remote GPU workers like Modal/Ray):
+       ``sess = se.start("cand_1", context="my_niche")`` ->
+       loop ``act = se.next_action(sess)`` -> execute ``act.probe_name`` remotely ->
+       ``se.record_probe(sess, act.probe_name, raw_output, cost=elapsed_s)`` ->
+       ``res = se.finish(sess)``.
+    """
+
+    def __init__(
+        self,
+        probes: Sequence[Probe],
+        *,
+        policy: CascadePolicy | None = None,
+        alpha: float = 0.05,
+        threshold: ThresholdSpec | None = None,
+        min_warmup: int = 12,
+        audit_rate: float = 0.10,
+        protect_new_context: bool = True,
+        score_bounds: tuple[float, float] | None = None,
+        cost_ema_alpha: float = 0.25,
+        seed: int = 0,
+    ) -> None:
+        if not probes:
+            raise ValueError("SpecEval requires at least one Probe")
+        self.probes: dict[str, Probe] = {}
+        for p in probes:
+            if p.name in self.probes:
+                raise ValueError(f"Duplicate probe name: {p.name!r}")
+            self.probes[p.name] = p
+
+        # Validate DAG dependencies & target definition
+        for p in self.probes.values():
+            for dep in p.depends_on:
+                if dep not in self.probes:
+                    raise ValueError(f"Probe '{p.name}' depends on unknown probe '{dep}'")
+        self._check_acyclic()
+
+        shard_probes = [p for p in self.probes.values() if p.shard_weight is not None]
+        target_probes = [p for p in self.probes.values() if p.is_target]
+        if shard_probes and target_probes:
+            raise ValueError("Use either additive shard probes (shard_weight) OR explicit is_target=True probe, not both")
+        if not shard_probes and len(target_probes) != 1:
+            raise ValueError(
+                f"Expected exactly one probe with is_target=True (or >=1 shard_weight probes); found {len(target_probes)}"
+            )
+
+        self.policy: CascadePolicy = policy or AdaptiveVOIPolicy(
+            alpha=alpha,
+            threshold=threshold or ThresholdSpec(mode="top_k", top_k=5),
+            min_warmup=min_warmup,
+            audit_rate=audit_rate,
+            protect_new_context=protect_new_context,
+            score_bounds=score_bounds,
+        )
+        self.cost_ema_alpha = float(cost_ema_alpha)
+        self.cost_estimates: dict[str, float] = {p.name: float(p.cost_prior) for p in self.probes.values()}
+        self.records: list[EvaluationRecord] = []
+        self.results: list[CascadeResult] = []
+        self._rng = random.Random(seed)
+        self._seq_counter = 0
+
+        # Tracking learned probe orders per context
+        self._first_probe_counts: dict[str, Counter[str]] = defaultdict(Counter)
+
+    def _check_acyclic(self) -> None:
+        visiting: set[str] = set()
+        visited: set[str] = set()
+
+        def dfs(name: str) -> None:
+            if name in visiting:
+                raise ValueError(f"Cycle detected in probe dependencies involving '{name}'")
+            if name in visited:
+                return
+            visiting.add(name)
+            for dep in self.probes[name].depends_on:
+                dfs(dep)
+            visiting.remove(name)
+            visited.add(name)
+
+        for n in self.probes:
+            dfs(n)
+
+    def _full_cost_estimate(self) -> float:
+        """Estimate the cost of full target verification (sum of all shards or target probe)."""
+        shards = [p for p in self.probes.values() if p.shard_weight is not None]
+        if shards:
+            return sum(self.cost_estimates[p.name] for p in shards)
+        targets = [p for p in self.probes.values() if p.is_target]
+        return sum(self.cost_estimates[p.name] for p in targets)
+
+    def _compute_target_score(self, state: ProbeState) -> float | None:
+        shards = [p for p in self.probes.values() if p.shard_weight is not None]
+        if shards:
+            if all(p.name in state.probe_scalars for p in shards):
+                tot_w = sum(float(p.shard_weight or 0.0) for p in shards)
+                return sum(float(p.shard_weight or 0.0) * state.probe_scalars[p.name] for p in shards) / tot_w
+            return None
+        for p in self.probes.values():
+            if p.is_target and p.name in state.probe_scalars:
+                return state.probe_scalars[p.name]
+        return None
+
+    # ------------------------------------------------------------------
+    # Sans-I/O Distributed Step API
+    # ------------------------------------------------------------------
+
+    def start(
+        self,
+        candidate_id: str | None = None,
+        *,
+        context: str | None = None,
+        initial_features: dict[str, float] | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> EvalSession:
+        """Start a new evaluation session (sans-I/O mode)."""
+        self._seq_counter += 1
+        cid = candidate_id or f"cand_{self._seq_counter:04d}"
+        st = ProbeState(
+            candidate_id=cid,
+            context=context,
+            features={str(k): float(v) for k, v in (initial_features or {}).items()},
+            meta=dict(meta or {}),
+        )
+        return EvalSession(state=st)
+
+    def next_action(self, session: EvalSession) -> StepAction:
+        """Ask the policy what to do next: run a specific probe or finish."""
+        if session.finished:
+            return StepAction(kind="finish", decision="complete", reason="session already finished")
+
+        # If target is already complete, finish immediately
+        if self._compute_target_score(session.state) is not None:
+            act = StepAction(
+                kind="finish",
+                decision="complete",
+                reason="target evaluation complete",
+                predicted_score=session.last_pred,
+                lcb=session.last_lcb,
+                ucb=session.last_ucb,
+                threshold=session.last_tau,
+            )
+            session._pending_action = act
+            return act
+
+        # If a hard fail already fired, finish immediately
+        if session.hard_failed:
+            act = StepAction(
+                kind="finish",
+                decision="hard_exit",
+                reason=session.exit_reason,
+                predicted_score=session.last_pred,
+                lcb=session.last_lcb,
+                ucb=session.last_ucb,
+                threshold=session.last_tau,
+            )
+            session._pending_action = act
+            return act
+
+        act, interval, tau, triggered_audit = self.policy.decide(
+            session.state,
+            self.probes,
+            self.records,
+            self.cost_estimates,
+            already_audited=session.audited,
+            rng=self._rng,
+        )
+        if interval is not None:
+            session.last_pred = interval.predicted
+            session.last_lcb = interval.lcb
+            session.last_ucb = interval.ucb
+        if tau is not None:
+            session.last_tau = tau
+
+        if triggered_audit:
+            session.audited = True
+            session.would_have_exited_at = session.state.completed_probes[-1] if session.state.completed_probes else None
+            if session.steps:
+                last = session.steps[-1]
+                session.steps[-1] = StepTrace(
+                    probe=last.probe,
+                    values=last.values,
+                    cost=last.cost,
+                    predicted_score=session.last_pred,
+                    lcb=session.last_lcb,
+                    ucb=session.last_ucb,
+                    threshold=session.last_tau,
+                    decision="audit_continue",
+                    reason="selected for audit verification",
+                )
+
+        if act.kind == "finish":
+            if act.decision == "early_exit":
+                session.exited_early = True
+                session.exit_stage = session.state.completed_probes[-1] if session.state.completed_probes else None
+                session.exit_reason = act.reason
+                if session.steps:
+                    last = session.steps[-1]
+                    session.steps[-1] = StepTrace(
+                        probe=last.probe,
+                        values=last.values,
+                        cost=last.cost,
+                        predicted_score=act.predicted_score,
+                        lcb=act.lcb,
+                        ucb=act.ucb,
+                        threshold=act.threshold,
+                        decision="early_exit",
+                        reason=act.reason,
+                    )
+            elif act.decision == "early_accept":
+                session.accepted_early = True
+                session.exit_stage = session.state.completed_probes[-1] if session.state.completed_probes else None
+                session.exit_reason = act.reason
+                if session.steps:
+                    last = session.steps[-1]
+                    session.steps[-1] = StepTrace(
+                        probe=last.probe,
+                        values=last.values,
+                        cost=last.cost,
+                        predicted_score=act.predicted_score,
+                        lcb=act.lcb,
+                        ucb=act.ucb,
+                        threshold=act.threshold,
+                        decision="early_accept",
+                        reason=act.reason,
+                    )
+            else:
+                session.exit_reason = act.reason
+
+        session._pending_action = act
+        return act
+
+    def record_probe(
+        self,
+        session: EvalSession,
+        probe_name: str,
+        raw_output: Any,
+        *,
+        cost: float | None = None,
+    ) -> ProbeOutput:
+        """Record the output and measured cost of a probe into the session."""
+        if probe_name not in self.probes:
+            raise ValueError(f"Unknown probe: {probe_name!r}")
+        probe = self.probes[probe_name]
+        out = normalize_probe_output(probe_name, raw_output)
+        measured_cost = float(
+            cost
+            if cost is not None
+            else (out.cost if out.cost is not None else self.cost_estimates[probe_name])
+        )
+        measured_cost = max(0.0, measured_cost)
+
+        # Online cost EMA update
+        if measured_cost > 0:
+            prev = self.cost_estimates[probe_name]
+            self.cost_estimates[probe_name] = (1.0 - self.cost_ema_alpha) * prev + self.cost_ema_alpha * measured_cost
+
+        # Populate state features & scalar summary
+        st = session.state
+        if not st.completed_probes:
+            self._first_probe_counts[st.context or "default"][probe_name] += 1
+        st.completed_probes.append(probe_name)
+        st.probe_costs[probe_name] = measured_cost
+        session.total_cost += measured_cost
+        st.meta.update(out.meta)
+
+        if len(out.values) == 1 and probe_name in out.values:
+            scalar = out.values[probe_name]
+            st.features[probe_name] = scalar
+        else:
+            # First entry serves as primary scalar unless probe_name itself is present
+            scalar = out.values[probe_name] if probe_name in out.values else next(iter(out.values.values()))
+            for k, v in out.values.items():
+                fkey = k if k == probe_name or k.startswith(f"{probe_name}.") else f"{probe_name}.{k}"
+                st.features[fkey] = v
+        st.probe_scalars[probe_name] = scalar
+
+        # Check explicit hard failure or deterministic hard_min / hard_max bounds
+        hard_reason = ""
+        if out.failed:
+            hard_reason = out.fail_reason or f"probe '{probe_name}' reported hard failure"
+        elif not math.isfinite(scalar):
+            hard_reason = f"probe '{probe_name}' produced non-finite value {scalar}"
+        elif probe.hard_min is not None and scalar < probe.hard_min:
+            hard_reason = f"hard_min violated on '{probe_name}': {scalar:.4g} < {probe.hard_min:.4g}"
+        elif probe.hard_max is not None and scalar > probe.hard_max:
+            hard_reason = f"hard_max violated on '{probe_name}': {scalar:.4g} > {probe.hard_max:.4g}"
+
+        decision = "hard_exit" if hard_reason else "continue"
+        if hard_reason:
+            session.hard_failed = True
+            session.exited_early = True
+            session.exit_stage = probe_name
+            session.exit_reason = hard_reason
+            session.hard_failed_probes.append(probe_name)
+
+        session.steps.append(
+            StepTrace(
+                probe=probe_name,
+                values=out.values,
+                cost=measured_cost,
+                decision=decision,  # type: ignore[arg-type]
+                reason=hard_reason,
+            )
+        )
+        return out
+
+    def finish(self, session: EvalSession) -> CascadeResult:
+        """Finalize session, commit to archive (with inverse-propensity audit weight), and return CascadeResult."""
+        if session.finished:
+            raise RuntimeError("EvalSession is already finished")
+        session.finished = True
+        st = session.state
+        target_score = self._compute_target_score(st)
+        full_cost = self._full_cost_estimate()
+        cost_saved = max(0.0, full_cost - session.total_cost)
+
+        # Horvitz-Thompson importance weight for audited exits so conformal quantiles stay shift-unbiased
+        audit_rate = getattr(self.policy, "audit_rate", 0.0)
+        if session.audited and audit_rate > 0.0:
+            audit_weight = min(20.0, 1.0 / audit_rate)
+        else:
+            audit_weight = 1.0
+
+        rec = EvaluationRecord(
+            candidate_id=st.candidate_id,
+            context=st.context,
+            features=dict(st.features),
+            probe_scalars=dict(st.probe_scalars),
+            probe_costs=dict(st.probe_costs),
+            target_score=target_score,
+            exited_early=session.exited_early,
+            audited=session.audited,
+            audit_weight=audit_weight,
+            would_have_exited_at=session.would_have_exited_at,
+            hard_failed_probes=list(session.hard_failed_probes),
+        )
+        self.records.append(rec)
+
+        res = CascadeResult(
+            candidate_id=st.candidate_id,
+            context=st.context,
+            score=target_score,
+            predicted_score=session.last_pred,
+            lcb=session.last_lcb,
+            ucb=session.last_ucb,
+            threshold=session.last_tau,
+            exited_early=session.exited_early,
+            accepted_early=session.accepted_early,
+            hard_failed=session.hard_failed,
+            audited=session.audited,
+            would_have_exited_at=session.would_have_exited_at,
+            exit_stage=session.exit_stage,
+            exit_reason=session.exit_reason or ("complete" if target_score is not None else ""),
+            total_cost=session.total_cost,
+            full_cost_estimate=full_cost,
+            cost_saved=cost_saved,
+            features=dict(st.features),
+            probe_scalars=dict(st.probe_scalars),
+            probe_order=list(st.completed_probes),
+            steps=list(session.steps),
+            meta=dict(st.meta),
+        )
+        self.results.append(res)
+        return res
+
+    # ------------------------------------------------------------------
+    # Direct Callback Execution API
+    # ------------------------------------------------------------------
+
+    def evaluate(
+        self,
+        candidate: Any,
+        *,
+        candidate_id: str | None = None,
+        context: str | None = None,
+        initial_features: dict[str, float] | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> CascadeResult:
+        """Evaluate a single candidate adaptively using Probe.fn callbacks."""
+        sess = self.start(candidate_id=candidate_id, context=context, initial_features=initial_features, meta=meta)
+        while True:
+            action = self.next_action(sess)
+            if action.kind == "finish":
+                break
+            assert action.probe_name is not None
+            probe = self.probes[action.probe_name]
+            if probe.fn is None:
+                raise RuntimeError(
+                    f"Probe '{probe.name}' has fn=None; supply a callable or use sans-I/O start()/next_action()/record_probe()."
+                )
+            t0 = time.perf_counter()
+            raw = probe.fn(candidate, sess.state)
+            elapsed = time.perf_counter() - t0
+            out = normalize_probe_output(probe.name, raw)
+            cost = out.cost if out.cost is not None else max(elapsed, 1e-6)
+            self.record_probe(sess, probe.name, out, cost=cost)
+        return self.finish(sess)
+
+    def evaluate_batch(
+        self,
+        candidates: Sequence[Any],
+        *,
+        context_fn: Callable[[Any], str | None] | None = None,
+        id_fn: Callable[[Any, int], str] | None = None,
+    ) -> list[CascadeResult]:
+        """Evaluate a sequence of candidates in order, updating the online policy after each."""
+        out: list[CascadeResult] = []
+        for idx, cand in enumerate(candidates):
+            cid = id_fn(cand, idx) if id_fn else None
+            ctx = context_fn(cand) if context_fn else None
+            out.append(self.evaluate(cand, candidate_id=cid, context=ctx))
+        return out
+
+    # ------------------------------------------------------------------
+    # Diagnostics, ASI, & Persistence
+    # ------------------------------------------------------------------
+
+    def format_asi(self, result: CascadeResult) -> str:
+        """Format a CascadeResult as structured partial ASI for reflective LLM optimization."""
+        return format_asi(result, probes=self.probes)
+
+    def stats(self) -> dict[str, Any]:
+        """Return live efficiency, speedup, audit calibration, and learned probe-order statistics."""
+        n_total = len(self.results)
+        n_early = sum(1 for r in self.results if r.exited_early)
+        n_accept = sum(1 for r in self.results if r.accepted_early)
+        n_hard = sum(1 for r in self.results if r.hard_failed)
+        audited = [r for r in self.results if r.audited and r.score is not None and r.threshold is not None]
+        audit_fn = sum(1 for r in audited if r.score >= r.threshold)  # type: ignore[operator]
+        tot_cost = sum(r.total_cost for r in self.results)
+        est_full = sum(r.full_cost_estimate for r in self.results)
+        speedup = (est_full / tot_cost) if tot_cost > 0 else 1.0
+        saved_pct = (100.0 * (est_full - tot_cost) / est_full) if est_full > 0 else 0.0
+
+        return {
+            "total_evaluated": n_total,
+            "full_evaluations": sum(1 for r in self.results if r.is_full_eval),
+            "early_exits": n_early,
+            "early_exit_rate_pct": round(100.0 * n_early / max(1, n_total), 2),
+            "early_accepts": n_accept,
+            "hard_failures": n_hard,
+            "audited_exits": len(audited),
+            "audit_false_negatives": audit_fn,
+            "empirical_audit_fnr": round(audit_fn / len(audited), 4) if audited else None,
+            "nominal_alpha": getattr(self.policy, "alpha", None),
+            "total_cost": round(tot_cost, 4),
+            "estimated_full_cost": round(est_full, 4),
+            "speedup_x": round(speedup, 3),
+            "cost_saved_pct": round(saved_pct, 2),
+            "cost_estimates": {k: round(v, 4) for k, v in self.cost_estimates.items()},
+            "first_probe_by_context": {ctx: dict(cnt) for ctx, cnt in self._first_probe_counts.items()},
+        }
+
+    def save(self, path: str | Path) -> None:
+        """Persist archive records & online cost estimates to JSONL for seamless resumption."""
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        header = {"__speceval_meta__": True, "cost_estimates": self.cost_estimates}
+        lines = [json.dumps(header)] + [json.dumps(r.to_dict()) for r in self.records]
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    @classmethod
+    def load(
+        cls,
+        path: str | Path,
+        probes: Sequence[Probe],
+        **kwargs: Any,
+    ) -> SpecEval:
+        """Restore a SpecEval engine from a saved JSONL ledger."""
+        engine = cls(probes=probes, **kwargs)
+        p = Path(path)
+        if not p.exists():
+            return engine
+        for ln in p.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            obj = json.loads(ln)
+            if obj.get("__speceval_meta__"):
+                for k, v in obj.get("cost_estimates", {}).items():
+                    if k in engine.cost_estimates:
+                        engine.cost_estimates[k] = float(v)
+                continue
+            engine.records.append(EvaluationRecord.from_dict(obj))
+        return engine

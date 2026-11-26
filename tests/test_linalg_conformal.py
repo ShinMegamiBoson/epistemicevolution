@@ -1,0 +1,150 @@
+"""Mathematical verification tests for linalg and Studentized LOO ConformalSurrogate."""
+
+from __future__ import annotations
+
+import math
+import random
+
+from speceval.conformal import ConformalSurrogate
+from speceval.linalg import (
+    cholesky_decompose,
+    cholesky_inverse,
+    cholesky_solve,
+    quad_form,
+    weighted_conformal_quantile,
+)
+from speceval.types import EvaluationRecord
+
+
+def test_analytical_loo_matches_bruteforce_ridge() -> None:
+    """Analytical Sherman-Morrison LOO residual must match brute-force refitting to < 1e-8."""
+    rng = random.Random(42)
+    n = 28
+    records: list[EvaluationRecord] = []
+    for i in range(n):
+        x1 = rng.gauss(0.0, 1.0)
+        x2 = rng.gauss(0.0, 1.5)
+        y = 2.0 + 3.0 * x1 - 1.5 * x2 + rng.gauss(0.0, 0.4)
+        records.append(
+            EvaluationRecord(
+                candidate_id=f"c{i}",
+                context=None,
+                features={"x1": x1, "x2": x2},
+                probe_scalars={"x1": x1, "x2": x2},
+                probe_costs={},
+                target_score=y,
+            )
+        )
+
+    lam = 1.5
+    surr = ConformalSurrogate(["x1", "x2"], ridge_grid=(lam,), use_leverage_scaling=False).fit(records)
+    assert surr.n_samples == n
+    assert surr.loo_r2 > 0.90
+
+    # Brute-force LOO refit with identical global standardization
+    X = [surr._encode_row(r.features) for r in records]
+    ys = [float(r.target_score) for r in records]  # type: ignore[arg-type]
+    d = len(X[0])
+
+    for leave_out in range(n):
+        XtX = [[0.0] * d for _ in range(d)]
+        Xty = [0.0] * d
+        for i in range(n):
+            if i == leave_out:
+                continue
+            row = X[i]
+            for a in range(d):
+                Xty[a] += row[a] * ys[i]
+                for b in range(d):
+                    XtX[a][b] += row[a] * row[b]
+        XtX[0][0] += 1e-8
+        for a in range(1, d):
+            XtX[a][a] += lam
+        L = cholesky_decompose(XtX)
+        beta_loo = cholesky_solve(L, Xty)
+        pred_loo = sum(b * x for b, x in zip(beta_loo, X[leave_out]))
+        bf_resid = ys[leave_out] - pred_loo
+        assert abs(bf_resid - surr.loo_residuals_std[leave_out]) < 1e-7
+
+
+def test_finite_sample_conformal_coverage_monte_carlo() -> None:
+    """Empirical upper-bound coverage P(Y <= UCB) must hold at >= 1 - alpha across trials."""
+    rng = random.Random(123)
+    alpha = 0.10
+    covered = 0
+    n_trials = 250
+
+    for t in range(n_trials):
+        recs: list[EvaluationRecord] = []
+        for i in range(35):
+            x = rng.gauss(0.0, 1.0)
+            y = 50.0 + 8.0 * x + rng.gauss(0.0, 4.0)
+            recs.append(
+                EvaluationRecord(
+                    candidate_id=f"t{t}_c{i}",
+                    context=None,
+                    features={"x": x},
+                    probe_scalars={"x": x},
+                    probe_costs={},
+                    target_score=y,
+                )
+            )
+        surr = ConformalSurrogate(["x"], use_leverage_scaling=True, strict_finite_sample=True).fit(recs)
+        x_new = rng.gauss(0.0, 1.0)
+        y_new = 50.0 + 8.0 * x_new + rng.gauss(0.0, 4.0)
+        iv = surr.predict({"x": x_new}, alpha=alpha)
+        if y_new <= iv.ucb:
+            covered += 1
+
+    emp_cov = covered / n_trials
+    # Target is >= 0.90; allow small Monte Carlo tolerance (3*SE for n=250 is ~0.05)
+    assert emp_cov >= 0.87, f"Expected empirical coverage >= 0.87 for alpha=0.10, got {emp_cov:.3f}"
+
+
+def test_leverage_scaling_widens_ood_intervals() -> None:
+    """Out-of-distribution inputs far from archive must receive strictly wider conformal intervals."""
+    rng = random.Random(7)
+    recs = []
+    for i in range(40):
+        x1 = rng.gauss(0.0, 1.0)
+        x2 = rng.gauss(0.0, 1.0)
+        y = 10.0 + 2.0 * x1 - 3.0 * x2 + rng.gauss(0.0, 1.0)
+        recs.append(
+            EvaluationRecord(
+                candidate_id=f"c{i}",
+                context=None,
+                features={"x1": x1, "x2": x2},
+                probe_scalars={"x1": x1, "x2": x2},
+                probe_costs={},
+                target_score=y,
+            )
+        )
+    surr = ConformalSurrogate(["x1", "x2"], use_leverage_scaling=True).fit(recs)
+    iv_id = surr.predict({"x1": 0.1, "x2": -0.1}, alpha=0.05)
+    iv_ood = surr.predict({"x1": 8.0, "x2": -8.0}, alpha=0.05)
+
+    width_id = iv_id.ucb - iv_id.predicted
+    width_ood = iv_ood.ucb - iv_ood.predicted
+    assert iv_ood.leverage > iv_id.leverage * 10.0
+    # For n=40, x=[8,-8], leverage ~= (64+64)/40 = 3.2 -> sqrt(1+3.2) ~= 2.05x wider
+    assert width_ood > width_id * 1.9
+
+
+def test_weighted_conformal_quantile_respects_weights() -> None:
+    vals = [1.0, 2.0, 3.0, 10.0]
+    q_unweighted = weighted_conformal_quantile(vals, [1.0, 1.0, 1.0, 1.0], 0.70)
+    q_heavy_tail = weighted_conformal_quantile(vals, [1.0, 1.0, 1.0, 10.0], 0.70)
+    assert q_heavy_tail >= q_unweighted
+    assert q_heavy_tail == 10.0
+
+
+def test_cholesky_inverse_identity() -> None:
+    A = [[4.0, 1.2, -0.5], [1.2, 3.0, 0.4], [-0.5, 0.4, 2.5]]
+    L = cholesky_decompose(A)
+    inv = cholesky_inverse(L)
+    for i in range(3):
+        for j in range(3):
+            dot = sum(A[i][k] * inv[k][j] for k in range(3))
+            expected = 1.0 if i == j else 0.0
+            assert abs(dot - expected) < 1e-9
+    assert math.isfinite(quad_form([1.0, -2.0, 0.5], inv))

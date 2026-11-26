@@ -1,0 +1,116 @@
+# SpecEval
+
+**Speculative evaluation cascades with adaptive test ordering and conformal early-exit.**
+
+`speceval` accelerates expensive optimization, LLM/agent evolution (GEPA, AlphaEvolve, OpenEvolve, DSPy), hyperparameter search, and benchmark ranking—using the same principle as speculative decoding / Multi-Token Prediction (MTP): run cheap, noisy "draft" statistics first, exit hopeless candidates early with finite-sample error control, and pay full evaluation cost only on candidates whose optimistic bound can still beat the frontier.
+
+- **Zero external dependencies** — pure Python (`>=3.10`), sub-millisecond Cholesky/Ridge conformal inference.
+- **Instance-adaptive test ordering** — learns *which* probe to run next per candidate family/context via Empirical-Bayes contextual Smith's rule ($q_j / c_j$) + marginal analytical leave-one-out $R^2$ per unit cost.
+- **Studentized Jackknife+ conformal early-exit** — exact analytical Sherman-Morrison LOO residuals with Mahalanobis leverage scaling, so out-of-distribution (OOD) candidates automatically get wider bounds and resist false early kills.
+- **Zero-overhead IRT benchmark sharding** — partitions expensive item benchmarks into discrimination-ordered shards (`shard_1` -> `shard_2` -> `shard_rest`) so accepted candidates pay **0% overhead** while duds exit after the first shard.
+- **Audit-floor calibration** — evaluates a configurable random fraction (`audit_rate`) of early-rejected candidates to full completion with Horvitz-Thompson importance weighting, preventing informative-missingness blind spots and reporting live empirical false-negative rates.
+- **Sans-I/O distributed API** — orchestrate remote GPU workers (Modal, Ray, Slurm, Celery) step-by-step without serializing closures.
+- **Partial ASI output** — even early-exited candidates emit structured diagnostic traces for reflective LLM mutators.
+
+## Install
+
+```bash
+pip install speceval
+```
+
+For local development:
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
+
+## Quickstart
+
+Suppose two candidate families have opposite cheap failure modes (`"aggressive"` fails via KL blowup on `probe_kl`; `"conservative"` fails via under-movement on `probe_nll`), while both share an expensive `full_eval`:
+
+```python
+from speceval import AdaptiveVOIPolicy, Probe, ProbeOutput, SpecEval, ThresholdSpec
+
+probes = [
+    Probe("probe_kl", fn=lambda c, _: ProbeOutput({"probe_kl": -c["kl"]}, cost=2.0), cost_prior=2.0),
+    Probe("probe_nll", fn=lambda c, _: ProbeOutput({"probe_nll": c["nll"]}, cost=2.0), cost_prior=2.0),
+    Probe("full_eval", fn=lambda c, _: ProbeOutput({"full_eval": c["score"]}, cost=50.0), cost_prior=50.0, is_target=True),
+]
+
+se = SpecEval(
+    probes,
+    policy=AdaptiveVOIPolicy(
+        alpha=0.05,
+        threshold=ThresholdSpec(mode="top_k", top_k=5),
+        min_warmup=16,
+        audit_rate=0.10,
+    ),
+)
+
+res = se.evaluate(candidate, candidate_id="cand_01", context="conservative")
+if res.exited_early:
+    # Still feed cheap failure diagnostics to your reflective optimizer!
+    print(se.format_asi(res))
+```
+
+After warmup, `AdaptiveVOIPolicy` automatically flips its first probe per context (`probe_kl` first for `"aggressive"`, `probe_nll` first for `"conservative"`).
+
+## Zero-Overhead Split Benchmarks & Sans-I/O Remote Workers
+
+Split an expensive benchmark into additive shards ordered by `AdaptiveShardSplitter` (empirical item-total discrimination), and drive remote GPU workers without closures:
+
+```python
+from speceval import AdaptiveShardSplitter, Probe, SpecEval
+
+# Fit causal item ordering on warmup outcomes (shape: n_warmup x 64)
+shards = AdaptiveShardSplitter(n_items=64, shard_sizes=(16, 16, 32)).fit(warmup_outcomes).shards()
+
+probes = [
+    Probe("prose_kl", cost_prior=2.7, hard_max=0.045),
+    Probe("tf_nll", cost_prior=1.8),
+    Probe("shard_q1", cost_prior=13.0, shard_weight=0.25),
+    Probe("shard_q2", cost_prior=13.0, shard_weight=0.25, depends_on=("shard_q1",)),
+    Probe("shard_rest", cost_prior=20.0, shard_weight=0.50, depends_on=("shard_q2",)),
+]
+
+se = SpecEval(probes, score_bounds=(0.0, 100.0), alpha=0.05, audit_rate=0.10)
+
+sess = se.start(candidate_id="g03_c02", context="dora|muon")
+while True:
+    action = se.next_action(sess)
+    if action.kind == "finish":
+        break
+    val, elapsed_s = run_on_remote_gpu(action.probe_name, candidate)
+    se.record_probe(sess, action.probe_name, val, cost=elapsed_s)
+
+result = se.finish(sess)
+```
+
+When all shards complete, `result.score` equals the exact weighted full-benchmark score with zero redundant evaluations.
+
+## Benchmarks
+
+Run `python benchmarks/run_benchmarks.py` to reproduce all three regimes:
+
+| Benchmark | Policy | Speedup | Cost Saved | Top-1 Found | Top-K Recall | Empirical FNR |
+|---|---|---:|---:|:---:|---:|---:|
+| **1. Context-flipping failure modes** (`n=120`) | `AlwaysFullPolicy` | `1.00x` | `0.0%` | Yes | `1.00` | — |
+| | `FixedCascade (A -> B)` | `1.42x` | `29.5%` | Yes | `1.00` | `0.000` |
+| | `FixedCascade (B -> A)` | `1.21x` | `17.5%` | Yes | `1.00` | `0.000` |
+| | **`AdaptiveVOIPolicy`** | **`2.15x`** | **`53.6%`** | **Yes** | **`1.00`** | **`0.000`** |
+| **2. Zero-overhead 64-item sharding** (`n=100`, causal IRT) | `AlwaysFullPolicy` | `1.00x` | `0.0%` | Yes | `1.00` | — |
+| | `AdaptiveVOI (naive order)` | `1.23x` | `18.5%` | Yes | `1.00` | `0.000` |
+| | **`AdaptiveVOI (causal IRT)`** | **`1.90x`** | **`47.5%`** | **Yes** | **`1.00`** | **`0.000`** |
+| **3. OOD breakthrough survival** (`n=100`, OOD top-1 at `i=75`) | `FixedCascade (no OOD guard)` | `2.94x` | `66.0%` | **No** | `0.67` | `0.056` |
+| | `AdaptiveVOI (no leverage / ctx guard)` | `2.94x` | `66.0%` | **No** | `0.67` | `0.056` |
+| | **`AdaptiveVOI (full guard)`** | **`2.38x`** | **`58.0%`** | **Yes** | **`1.00`** | **`0.000`** |
+
+## How It Works
+
+1. **Analytical LOO Conformal Surrogate (`ConformalSurrogate`):** For any subset of observed probes $S$, fits standardized Ridge regression and computes exact leave-one-out residuals $e_i^{\text{LOO}} = (y_i - \hat{y}_i) / (1 - h_{ii})$ via Sherman-Morrison hat diagonals. Studentized residuals $r_i^{\text{std}} = (y_i - \hat{y}_i) / \sqrt{1 - h_{ii}}$ and test-point scale $\sqrt{1 + x^T A^{-1} x}$ widen bounds automatically on OOD inputs.
+2. **Shift-Corrected Conformal Quantiles:** Audited early-exits receive Horvitz-Thompson weight $w_i = 1 / p_{\text{audit}}$ in weighted conformal quantiles (Tibshirani et al. 2019), keeping miscoverage calibrated under selection.
+3. **Contextual Probe Ordering (`AdaptiveVOIPolicy`):** Selects the next eligible probe maximizing
+   $$\frac{\hat{q}_j(\text{ctx} \mid S) + \lambda \cdot \Delta R^2_{S \to S \cup \{j\}}(\text{ctx}) + \epsilon_{\text{UCB}}(j)}{\hat{c}_j}$$
+   with Empirical-Bayes shrinkage toward global statistics and a direct expected-cost check against jumping straight to target verification.
+4. **Offline Counterfactual Replay (`replay_archive` / `compare_policies`):** Validate policies chronologically on existing completed logs before enabling early-exit in production.

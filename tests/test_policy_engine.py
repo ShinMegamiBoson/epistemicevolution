@@ -1,0 +1,213 @@
+"""End-to-end tests for SpecEval engine, AdaptiveVOIPolicy, shards, sans-I/O mode, and ASI."""
+
+from __future__ import annotations
+
+import random
+from pathlib import Path
+
+import pytest
+
+from speceval import (
+    AdaptiveVOIPolicy,
+    AlwaysFullPolicy,
+    FixedCascadePolicy,
+    Probe,
+    ProbeOutput,
+    SpecEval,
+    ThresholdSpec,
+    format_batch_asi,
+)
+
+
+def _make_context_flip_candidate(rng: random.Random, ctx: str, is_good: bool) -> dict[str, float | str]:
+    """Synthetic candidate where the optimal cheap probe FLIPS depending on context."""
+    if ctx == "aggressive":
+        # KL probe strongly predicts score; NLL probe is pure noise
+        kl = rng.uniform(0.002, 0.008) if is_good else rng.uniform(0.025, 0.080)
+        nll = rng.uniform(0.0, 1.0)
+        score = 80.0 - 900.0 * kl + rng.gauss(0.0, 2.0)
+    else:
+        # NLL probe strongly predicts score; KL probe is pure noise
+        kl = rng.uniform(0.002, 0.008)
+        nll = rng.uniform(0.75, 0.98) if is_good else rng.uniform(0.05, 0.45)
+        score = 20.0 + 65.0 * nll + rng.gauss(0.0, 2.0)
+    return {"ctx": ctx, "kl": kl, "nll": nll, "score": score}
+
+
+def test_adaptive_policy_flips_probe_order_by_context() -> None:
+    """Signature test: policy must learn probe_kl first for 'aggressive' and probe_nll first for 'conservative'."""
+    rng = random.Random(2026)
+    probes = [
+        Probe("probe_kl", fn=lambda c, _: ProbeOutput({"probe_kl": -c["kl"]}, cost=2.0), cost_prior=2.0),
+        Probe("probe_nll", fn=lambda c, _: ProbeOutput({"probe_nll": c["nll"]}, cost=2.0), cost_prior=2.0),
+        Probe("full_eval", fn=lambda c, _: ProbeOutput({"full_eval": c["score"]}, cost=50.0), cost_prior=50.0, is_target=True),
+    ]
+    policy = AdaptiveVOIPolicy(
+        alpha=0.05,
+        threshold=ThresholdSpec(mode="top_k", top_k=6),
+        min_warmup=16,
+        audit_rate=0.05,
+        context_prior_strength=2.0,
+        explore_bonus=0.01,
+    )
+    se = SpecEval(probes, policy=policy, seed=7)
+
+    # Generate 80 candidates alternating contexts (25% good, 75% duds)
+    cands = []
+    for i in range(80):
+        ctx = "aggressive" if i % 2 == 0 else "conservative"
+        is_good = (i % 4 == 0)
+        cands.append(_make_context_flip_candidate(rng, ctx, is_good))
+
+    results = se.evaluate_batch(cands, context_fn=lambda c: str(c["ctx"]))
+    # Check learned first probe AFTER warmup (last 40 candidates)
+    post = results[40:]
+    agg_first = [r.probe_order[0] for r in post if r.context == "aggressive"]
+    con_first = [r.probe_order[0] for r in post if r.context == "conservative"]
+
+    assert agg_first.count("probe_kl") >= int(0.75 * len(agg_first)), f"Expected probe_kl first for aggressive, got {agg_first}"
+    assert con_first.count("probe_nll") >= int(0.75 * len(con_first)), f"Expected probe_nll first for conservative, got {con_first}"
+
+    st = se.stats()
+    assert st["speedup_x"] > 1.8, f"Expected >1.8x speedup, got {st}"
+    assert st["early_exits"] >= 25
+
+
+def test_zero_overhead_additive_shards_and_exact_reconstruction() -> None:
+    """Additive shards must reconstruct exact full score with 0% overhead on survivors."""
+    rng = random.Random(11)
+    probes = [
+        Probe("shard_1", fn=lambda c, _: ProbeOutput({"shard_1": c["s1"]}, cost=10.0), cost_prior=10.0, shard_weight=0.25),
+        Probe("shard_2", fn=lambda c, _: ProbeOutput({"shard_2": c["s2"]}, cost=10.0), cost_prior=10.0, shard_weight=0.25, depends_on=("shard_1",)),
+        Probe("shard_3", fn=lambda c, _: ProbeOutput({"shard_3": c["s3"]}, cost=20.0), cost_prior=20.0, shard_weight=0.50, depends_on=("shard_2",)),
+    ]
+    se = SpecEval(
+        probes,
+        alpha=0.05,
+        threshold=ThresholdSpec(mode="top_k", top_k=5),
+        min_warmup=12,
+        audit_rate=0.0,
+        score_bounds=(0.0, 100.0),
+        seed=3,
+    )
+
+    cands = []
+    for i in range(45):
+        base = 82.0 if i % 5 == 0 else rng.uniform(20.0, 50.0)
+        s1 = min(100.0, max(0.0, base + rng.gauss(0.0, 3.0)))
+        s2 = min(100.0, max(0.0, base + rng.gauss(0.0, 3.0)))
+        s3 = min(100.0, max(0.0, base + rng.gauss(0.0, 3.0)))
+        cands.append({"s1": s1, "s2": s2, "s3": s3, "true": 0.25 * s1 + 0.25 * s2 + 0.50 * s3})
+
+    results = se.evaluate_batch(cands)
+    for cand, res in zip(cands, results):
+        if not res.exited_early:
+            assert res.score is not None
+            assert abs(res.score - cand["true"]) < 1e-9
+            # Exact zero overhead: total cost equals sum of shards (40.0)
+            assert abs(res.total_cost - 40.0) < 1e-9
+
+    # Post-warmup speedup (excluding the 12 mandatory warmup full runs) must exceed 2.0x,
+    # and overall speedup including warmup must exceed 1.6x with zero accuracy loss on survivors.
+    assert se.stats()["speedup_x"] > 1.6
+    post_cost = sum(r.total_cost for r in results[12:])
+    post_full = sum(r.full_cost_estimate for r in results[12:])
+    assert post_full / post_cost > 2.0
+
+
+def test_sans_io_matches_callback_mode_identically() -> None:
+    """Sans-I/O distributed API must produce identical decisions and scores to callback mode."""
+    rng = random.Random(55)
+    data = []
+    for i in range(30):
+        x = rng.uniform(0.0, 10.0)
+        y = 5.0 * x + rng.gauss(0.0, 1.5)
+        data.append({"id": f"c{i}", "x": x, "y": y})
+
+    probes_cb = [
+        Probe("cheap", fn=lambda c, _: ProbeOutput({"cheap": c["x"]}, cost=1.0), cost_prior=1.0),
+        Probe("target", fn=lambda c, _: ProbeOutput({"target": c["y"]}, cost=20.0), cost_prior=20.0, is_target=True),
+    ]
+    probes_io = [
+        Probe("cheap", fn=None, cost_prior=1.0),
+        Probe("target", fn=None, cost_prior=20.0, is_target=True),
+    ]
+
+    se_cb = SpecEval(probes_cb, min_warmup=10, audit_rate=0.1, seed=9)
+    se_io = SpecEval(probes_io, min_warmup=10, audit_rate=0.1, seed=9)
+
+    for d in data:
+        r_cb = se_cb.evaluate(d, candidate_id=d["id"])
+
+        sess = se_io.start(candidate_id=d["id"])
+        while True:
+            act = se_io.next_action(sess)
+            if act.kind == "finish":
+                break
+            if act.probe_name == "cheap":
+                se_io.record_probe(sess, "cheap", d["x"], cost=1.0)
+            else:
+                se_io.record_probe(sess, "target", d["y"], cost=20.0)
+        r_io = se_io.finish(sess)
+
+        assert r_cb.exited_early == r_io.exited_early
+        assert r_cb.probe_order == r_io.probe_order
+        assert r_cb.score == r_io.score
+        assert abs(r_cb.total_cost - r_io.total_cost) < 1e-9
+
+
+def test_new_context_protection_hard_bounds_audit_and_persistence(tmp_path: Path) -> None:
+    probes = [
+        Probe("kl", fn=lambda c, _: ProbeOutput({"kl": c["kl"]}, cost=1.0), cost_prior=1.0, hard_max=0.05),
+        Probe("target", fn=lambda c, _: ProbeOutput({"target": c["y"]}, cost=20.0), cost_prior=20.0, is_target=True),
+    ]
+    se = SpecEval(probes, min_warmup=12, audit_rate=0.0, protect_new_context=True, seed=0)
+
+    # Warmup in context "A"
+    for i in range(14):
+        se.evaluate({"kl": 0.005 + 0.001 * i, "y": 80.0 - 1500.0 * (0.005 + 0.001 * i)}, context="A")
+
+    # Hard bound triggers immediately even on brand-new context "B_bad"
+    r_hard = se.evaluate({"kl": 0.12, "y": 99.0}, context="B_bad")
+    assert r_hard.hard_failed and r_hard.exited_early and r_hard.score is None
+
+    # Brand-new context "B_ood" with bad-looking KL (still under hard_max) must NOT exit early
+    r_new = se.evaluate({"kl": 0.045, "y": 92.0}, context="B_ood")
+    assert not r_new.exited_early and r_new.score == 92.0
+
+    # Format ASI & batch ASI
+    asi_txt = se.format_asi(r_hard)
+    assert "EARLY_EXIT" in asi_txt and "hard_max" in asi_txt
+    assert "B_ood" in format_batch_asi([r_hard, r_new])
+
+    # Persistence roundtrip
+    save_p = tmp_path / "ledger.jsonl"
+    se.save(save_p)
+    restored = SpecEval.load(save_p, probes=probes)
+    assert len(restored.records) == len(se.records)
+    assert abs(restored.cost_estimates["kl"] - se.cost_estimates["kl"]) < 1e-9
+
+
+def test_invalid_probe_dag_raises() -> None:
+    with pytest.raises(ValueError, match="Cycle"):
+        SpecEval(
+            [
+                Probe("a", depends_on=("b",)),
+                Probe("b", depends_on=("a",), is_target=True),
+            ]
+        )
+
+
+def test_fixed_and_always_full_policies_run() -> None:
+    probes = [
+        Probe("p1", fn=lambda c, _: ProbeOutput({"p1": c["p1"]}, cost=1.0), cost_prior=1.0),
+        Probe("t", fn=lambda c, _: ProbeOutput({"t": c["t"]}, cost=10.0), cost_prior=10.0, is_target=True),
+    ]
+    se_fixed = SpecEval(probes, policy=FixedCascadePolicy(["p1", "t"], static_cutoffs={"p1": (0.5, None)}))
+    r1 = se_fixed.evaluate({"p1": 0.2, "t": 10.0})
+    r2 = se_fixed.evaluate({"p1": 0.8, "t": 90.0})
+    assert r1.exited_early and not r2.exited_early
+
+    se_full = SpecEval(probes, policy=AlwaysFullPolicy())
+    rf = se_full.evaluate({"p1": 0.1, "t": 10.0})
+    assert not rf.exited_early and rf.score == 10.0
