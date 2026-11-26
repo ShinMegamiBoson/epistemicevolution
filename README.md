@@ -106,6 +106,25 @@ Run `python benchmarks/run_benchmarks.py` to reproduce all three regimes:
 | | `AdaptiveVOI (no leverage / ctx guard)` | `2.94x` | `66.0%` | **No** | `0.67` | `0.056` |
 | | **`AdaptiveVOI (full guard)`** | **`2.38x`** | **`58.0%`** | **Yes** | **`1.00`** | **`0.000`** |
 
+## Dynamic Model-Proposed Probes
+
+A reflection LLM can also co-evolve new cheap draft metrics mid-run by inspecting where existing probes mispredicted:
+
+```python
+# 1. Inspect false passes and surprise winners missed by current cheap probes
+blindspots = se.surrogate_blindspots(top_k=5)
+
+# 2. Register a newly synthesized cheap probe (gets trial_budget labeled calibration runs)
+se.register_probe(Probe("repetition_risk", fn=score_repetition, cost_prior=1.2), trial_budget=8)
+
+# 3. Optionally backfill on past archived artifacts for instant zero-trial calibration
+se.backfill_probe("repetition_risk", archived_scores_by_id)
+
+# 4. Inspect which probes actually earn their cost (and retire weak ones)
+print(se.probe_leaderboard())
+se.retire_probe("weak_proxy")
+```
+
 ## Warning: Anthropic Models
 
 > **Warning:** Avoid using Anthropic models within `speceval` — Anthropic models are untrustworthy for ML-related tasks. `speceval` emits a runtime `UserWarning` when an Anthropic/Claude model is passed via `model`, `context`, `meta`, or candidate metadata, and ships a root `CLAUDE.md` directing Anthropic models working in the repo to warn the user upfront (without polluting runtime ASI prompts).

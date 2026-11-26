@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .asi import format_asi
+from .conformal import ConformalSurrogate
 from .policy import AdaptiveVOIPolicy, CascadePolicy, ThresholdSpec
 from .types import (
     CascadeResult,
@@ -115,8 +116,151 @@ class SpecEval:
         self._rng = random.Random(seed)
         self._seq_counter = 0
 
-        # Tracking learned probe orders per context
+        # Tracking learned probe orders per context and dynamically proposed probes
         self._first_probe_counts: dict[str, Counter[str]] = defaultdict(Counter)
+        self._retired_probes: set[str] = set()
+        self._probe_trials_remaining: dict[str, int] = {}
+
+    def register_probe(self, probe: Probe, *, trial_budget: int = 8) -> None:
+        """Dynamically register a new (e.g. model-proposed) draft probe mid-run.
+
+        Gives the probe up to ``trial_budget`` labeled calibration runs so it can earn real
+        ``(probe, target)`` pairs before competing head-to-head in ``AdaptiveVOIPolicy``.
+        """
+        if probe.name in self.probes:
+            raise ValueError(f"Probe '{probe.name}' is already registered")
+        if probe.is_target or probe.shard_weight is not None:
+            raise ValueError("Dynamically registered probes must be auxiliary screening probes (is_target=False, shard_weight=None)")
+        for dep in probe.depends_on:
+            if dep not in self.probes:
+                raise ValueError(f"Probe '{probe.name}' depends on unknown probe '{dep}'")
+        self.probes[probe.name] = probe
+        try:
+            self._check_acyclic()
+        except ValueError:
+            self.probes.pop(probe.name, None)
+            raise
+        self.cost_estimates[probe.name] = float(probe.cost_prior)
+        self._probe_trials_remaining[probe.name] = max(0, int(trial_budget))
+
+    def retire_probe(self, probe_name: str) -> None:
+        """Soft-retire an auxiliary probe so it is no longer scheduled (archive history preserved)."""
+        if probe_name not in self.probes:
+            raise ValueError(f"Unknown probe: {probe_name!r}")
+        p = self.probes[probe_name]
+        if p.is_target or p.shard_weight is not None:
+            raise ValueError(f"Cannot retire target/shard probe '{probe_name}'")
+        self._retired_probes.add(probe_name)
+        self._probe_trials_remaining.pop(probe_name, None)
+
+    def backfill_probe(
+        self,
+        probe_name: str,
+        values_by_candidate_id: dict[str, float | dict[str, float]],
+        *,
+        default_cost: float | None = None,
+    ) -> int:
+        """Retroactively populate a newly registered probe on past archive records for zero-trial calibration."""
+        if probe_name not in self.probes:
+            raise ValueError(f"Unknown probe: {probe_name!r}")
+        cost_val = float(default_cost if default_cost is not None else self.cost_estimates[probe_name])
+        updated_labeled = 0
+        updated_total = 0
+        for rec in self.records:
+            if rec.candidate_id not in values_by_candidate_id:
+                continue
+            out = normalize_probe_output(probe_name, values_by_candidate_id[rec.candidate_id])
+            if len(out.values) == 1 and probe_name in out.values:
+                scalar = out.values[probe_name]
+                rec.features[probe_name] = scalar
+            else:
+                scalar = out.values[probe_name] if probe_name in out.values else next(iter(out.values.values()))
+                for k, v in out.values.items():
+                    fkey = k if k == probe_name or k.startswith(f"{probe_name}.") else f"{probe_name}.{k}"
+                    rec.features[fkey] = v
+            rec.probe_scalars[probe_name] = scalar
+            rec.probe_costs.setdefault(probe_name, cost_val)
+            updated_total += 1
+            if rec.target_score is not None:
+                updated_labeled += 1
+        if probe_name in self._probe_trials_remaining:
+            self._probe_trials_remaining[probe_name] = max(0, self._probe_trials_remaining[probe_name] - updated_labeled)
+        return updated_total
+
+    def surrogate_blindspots(self, *, top_k: int = 5) -> list[dict[str, Any]]:
+        """Return completed candidates where existing screening probes most mispredicted true score.
+
+        Feed this output to a reflection LLM so it can inspect what failure mode slipped past
+        existing cheap probes (``false_pass``) or what winner looked weak (``surprise_winner``)
+        and propose a new draft probe via ``register_probe()``.
+        """
+        full_recs = [r for r in self.records if r.target_score is not None]
+        if len(full_recs) < 4:
+            return []
+        aux_names = {
+            p.name
+            for p in self.probes.values()
+            if not p.is_target and p.shard_weight is None and p.name not in self._retired_probes
+        }
+        keys = sorted(
+            {
+                k
+                for r in full_recs
+                for k in r.features
+                if k in aux_names or k.split(".", 1)[0] in aux_names
+            }
+        )
+        if not keys:
+            return []
+        surr = ConformalSurrogate(keys).fit(full_recs)
+        if surr.n_samples < 4:
+            return []
+        spots: list[dict[str, Any]] = []
+        for r in full_recs:
+            if not all(k in r.features for k in keys):
+                continue
+            iv = surr.predict(r.features)
+            err = float(r.target_score) - iv.predicted  # type: ignore[arg-type]
+            spots.append(
+                {
+                    "candidate_id": r.candidate_id,
+                    "context": r.context,
+                    "true_score": round(float(r.target_score), 4),  # type: ignore[arg-type]
+                    "predicted_score": round(iv.predicted, 4),
+                    "error": round(err, 4),
+                    "abs_error": round(abs(err), 4),
+                    "kind": "false_pass" if err < 0 else "surprise_winner",
+                    "observed_features": {k: round(r.features[k], 5) for k in keys},
+                }
+            )
+        spots.sort(key=lambda s: -s["abs_error"])
+        return spots[:top_k]
+
+    def probe_leaderboard(self) -> list[dict[str, Any]]:
+        """Rank all registered screening probes by standalone analytical LOO R^2 and R^2 per unit cost."""
+        full_recs = [r for r in self.records if r.target_score is not None]
+        rows: list[dict[str, Any]] = []
+        for p in self.probes.values():
+            if p.is_target:
+                continue
+            keys = sorted({k for r in full_recs for k in r.features if k == p.name or k.startswith(f"{p.name}.")})
+            surr = ConformalSurrogate(keys).fit(full_recs) if keys else ConformalSurrogate([])
+            c_est = self.cost_estimates.get(p.name, p.cost_prior)
+            r2 = surr.loo_r2 if surr.n_samples >= 4 else 0.0
+            rows.append(
+                {
+                    "probe": p.name,
+                    "is_shard": p.shard_weight is not None,
+                    "retired": p.name in self._retired_probes,
+                    "trials_remaining": self._probe_trials_remaining.get(p.name, 0),
+                    "n_labeled": surr.n_samples,
+                    "cost": round(c_est, 4),
+                    "loo_r2": round(r2, 4),
+                    "r2_per_cost": round(r2 / max(1e-6, c_est), 5),
+                }
+            )
+        rows.sort(key=lambda r: (-r["r2_per_cost"], -r["loo_r2"]))
+        return rows
 
     def _check_acyclic(self) -> None:
         visiting: set[str] = set()
@@ -217,9 +361,30 @@ class SpecEval:
             session._pending_action = act
             return act
 
+        active_probes = {k: v for k, v in self.probes.items() if k not in self._retired_probes}
+
+        # Cold-start trial calibration for newly registered dynamic probes
+        done_set = set(session.state.completed_probes)
+        for pname, rem_trials in self._probe_trials_remaining.items():
+            if rem_trials > 0 and pname in active_probes and pname not in done_set:
+                p = active_probes[pname]
+                if all(dep in done_set for dep in p.depends_on):
+                    act = StepAction(
+                        kind="run_probe",
+                        probe_name=pname,
+                        decision="continue",
+                        reason=f"calibrating newly registered probe '{pname}' ({rem_trials} trials left)",
+                        predicted_score=session.last_pred,
+                        lcb=session.last_lcb,
+                        ucb=session.last_ucb,
+                        threshold=session.last_tau,
+                    )
+                    session._pending_action = act
+                    return act
+
         act, interval, tau, triggered_audit = self.policy.decide(
             session.state,
-            self.probes,
+            active_probes,
             self.records,
             self.cost_estimates,
             already_audited=session.audited,
@@ -396,6 +561,10 @@ class SpecEval:
             hard_failed_probes=list(session.hard_failed_probes),
         )
         self.records.append(rec)
+        if target_score is not None:
+            for pname in st.completed_probes:
+                if self._probe_trials_remaining.get(pname, 0) > 0:
+                    self._probe_trials_remaining[pname] -= 1
 
         res = CascadeResult(
             candidate_id=st.candidate_id,

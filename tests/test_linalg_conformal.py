@@ -37,7 +37,7 @@ def test_analytical_loo_matches_bruteforce_ridge() -> None:
         )
 
     lam = 1.5
-    surr = ConformalSurrogate(["x1", "x2"], ridge_grid=(lam,), use_leverage_scaling=False).fit(records)
+    surr = ConformalSurrogate(["x1", "x2"], ridge_grid=(lam,), use_leverage_scaling=False, robust_huber=False).fit(records)
     assert surr.n_samples == n
     assert surr.loo_r2 > 0.90
 
@@ -148,3 +148,25 @@ def test_cholesky_inverse_identity() -> None:
             expected = 1.0 if i == j else 0.0
             assert abs(dot - expected) < 1e-9
     assert math.isfinite(quad_form([1.0, -2.0, 0.5], inv))
+
+
+def test_huber_resists_catastrophic_collapse_outlier() -> None:
+    """One extreme collapsed run (y=1.5%) must not poison the linear slope on healthy candidates."""
+    rng = random.Random(314)
+    recs: list[EvaluationRecord] = []
+    for i in range(25):
+        x = rng.uniform(0.0035, 0.0050)
+        y = 48.0 + rng.gauss(0.0, 3.0)
+        recs.append(EvaluationRecord(f"c{i}", None, {"kl": x}, {"kl": x}, {}, y))
+    # Inject one catastrophic collapse outlier near x=0.0056
+    recs.append(EvaluationRecord("collapse", None, {"kl": 0.0056}, {"kl": 0.0056}, {}, 1.5))
+
+    surr_ols = ConformalSurrogate(["kl"], robust_huber=False).fit(recs)
+    surr_hub = ConformalSurrogate(["kl"], robust_huber=True).fit(recs)
+
+    # At x=0.0049 (healthy high-scoring candidate), Huber prediction stays close to ~48, not dragged down by outlier
+    iv_ols = surr_ols.predict({"kl": 0.0049}, alpha=0.05)
+    iv_hub = surr_hub.predict({"kl": 0.0049}, alpha=0.05)
+    assert iv_hub.predicted > iv_ols.predicted + 2.0
+    assert abs(iv_hub.predicted - 48.0) < 4.0
+

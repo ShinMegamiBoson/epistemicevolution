@@ -299,6 +299,8 @@ class AdaptiveVOIPolicy:
         use_leverage_scaling: bool = True,
         strict_finite_sample: bool = False,
         score_bounds: tuple[float, float] | None = None,
+        min_surrogate_r2: float = 0.15,
+        robust_huber: bool = True,
     ) -> None:
         if not (0.0 < alpha < 0.5):
             raise ValueError(f"alpha must be in (0, 0.5), got {alpha}")
@@ -317,6 +319,8 @@ class AdaptiveVOIPolicy:
         self.use_leverage_scaling = bool(use_leverage_scaling)
         self.strict_finite_sample = bool(strict_finite_sample)
         self.score_bounds = score_bounds
+        self.min_surrogate_r2 = float(min_surrogate_r2)
+        self.robust_huber = bool(robust_huber)
 
     def _fit_surrogate(self, keys: Sequence[str], records: Sequence[EvaluationRecord]) -> ConformalSurrogate:
         return ConformalSurrogate(
@@ -324,6 +328,7 @@ class AdaptiveVOIPolicy:
             use_leverage_scaling=self.use_leverage_scaling,
             strict_finite_sample=self.strict_finite_sample,
             score_bounds=self.score_bounds,
+            robust_huber=self.robust_huber,
         ).fit(records)
 
     def _select_surrogate(
@@ -519,10 +524,20 @@ class AdaptiveVOIPolicy:
             interval = cur_surr.predict(state.features, alpha=self.alpha, hard_bounds=det_bounds)
 
         seen_contexts = {r.context for r in full_recs if r.context is not None}
-        is_new_ctx = self.protect_new_context and state.context is not None and state.context not in seen_contexts
+        # New-context protection shields novel niches from indirect proxy probes (e.g. KL/NLL),
+        # while allowing direct additive target shards (real benchmark items) to still prune clear duds.
+        has_direct_shard = any(probes[pn].shard_weight is not None for pn in state.completed_probes if pn in probes)
+        is_new_ctx = (
+            self.protect_new_context
+            and (not has_direct_shard)
+            and state.context is not None
+            and state.context not in seen_contexts
+        )
 
-        # 1. Early-exit check (Studentized conformal UCB < tau)
-        if interval is not None and not already_audited and not is_new_ctx and interval.ucb < tau:
+        # 1. Early-exit check (Studentized conformal UCB < tau, gated on minimum surrogate LOO R^2
+        # so weakly correlated probes cannot trigger outlier-driven false kills)
+        surrogate_trusted = interval is not None and (interval.loo_r2 >= self.min_surrogate_r2 or has_direct_shard)
+        if interval is not None and surrogate_trusted and not already_audited and not is_new_ctx and interval.ucb < tau:
             if self.audit_rate > 0.0 and rng.random() < self.audit_rate:
                 # Audit coin landed heads: keep evaluating to calibrate empirical FNR!
                 triggered_audit = True

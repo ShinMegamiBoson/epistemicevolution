@@ -51,12 +51,16 @@ class ConformalSurrogate:
         use_leverage_scaling: bool = True,
         strict_finite_sample: bool = False,
         score_bounds: tuple[float, float] | None = None,
+        robust_huber: bool = True,
+        huber_k: float = 2.5,
     ) -> None:
         self.feature_keys = tuple(sorted(set(feature_keys)))
         self.ridge_grid = tuple(float(lam) for lam in ridge_grid)
         self.use_leverage_scaling = use_leverage_scaling
         self.strict_finite_sample = strict_finite_sample
         self.score_bounds = score_bounds
+        self.robust_huber = bool(robust_huber)
+        self.huber_k = float(huber_k)
 
         self.n_samples: int = 0
         self.means: list[float] = []
@@ -112,12 +116,26 @@ class ConformalSurrogate:
         X = [self._encode_row(r.features) for r in usable]
         d = p + 1
 
-        # Precompute X^T X and X^T y once across the ridge grid
+        # Optional Huber IRLS sample weights (downweights catastrophic collapse outliers when fitting
+        # the slope, while keeping EXACT unclipped y_i for conformal residual calibration!).
+        irls_w = [1.0] * n
+        if self.robust_huber and n >= 8 and p > 0:
+            # Robust scale from MAD of y around median
+            ys_sorted = sorted(ys)
+            y_med = ys_sorted[n // 2]
+            abs_dev = sorted(abs(y - y_med) for y in ys)
+            mad = abs_dev[n // 2] * 1.4826
+            scale_y = max(mad, 1e-6)
+            if mad > 1e-6:
+                thresh = self.huber_k * scale_y
+                irls_w = [1.0 if abs(y - y_med) <= thresh else (thresh / abs(y - y_med)) for y in ys]
+
+        # Precompute weighted X^T W X and X^T W y once across the ridge grid
         XtX = [[0.0] * d for _ in range(d)]
         Xty = [0.0] * d
-        for row, y in zip(X, ys):
+        for row, y, rw in zip(X, ys, irls_w):
             for i in range(d):
-                ri = row[i]
+                ri = row[i] * rw
                 Xty[i] += ri * y
                 for j in range(i, d):
                     XtX[i][j] += ri * row[j]
@@ -142,16 +160,17 @@ class ConformalSurrogate:
 
             loo_errs_sq = 0.0
             std_resids: list[float] = []
-            for row, y in zip(X, ys):
+            for row, y, rw in zip(X, ys, irls_w):
                 yhat = sum(b * x for b, x in zip(beta, row))
-                h_ii = min(0.95, max(0.0, quad_form(row, A_inv)))
+                h_ii = min(0.95, max(0.0, rw * quad_form(row, A_inv)))
                 denom = max(0.05, 1.0 - h_ii)
                 loo_err = (y - yhat) / denom
                 loo_errs_sq += loo_err * loo_err
                 if self.use_leverage_scaling:
-                    # Exact LOO predictive std scale is sqrt(1 / (1 - h_ii)), so
-                    # studentized signed residual = (y - yhat_loo) / sqrt(1/(1-h_ii)) = (y - yhat) / sqrt(1 - h_ii)
-                    std_resids.append((y - yhat) / math.sqrt(denom))
+                    # Exact LOO predictive std scale: sqrt(1 + q_i / (1 - rw * q_i))
+                    q_i = max(0.0, quad_form(row, A_inv))
+                    s_loo = math.sqrt(1.0 + q_i / denom)
+                    std_resids.append(loo_err / s_loo)
                 else:
                     std_resids.append(loo_err)
 

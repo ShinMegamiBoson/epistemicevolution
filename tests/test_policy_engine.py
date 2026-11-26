@@ -238,3 +238,53 @@ def test_anthropic_model_warning_runtime_and_asi() -> None:
     assert "Anthropic models" not in asi_text
     assert "Anthropic models" not in format_batch_asi([res])
 
+
+def test_dynamic_probe_registration_backfill_retire_and_blindspots() -> None:
+    """Models can inspect surrogate_blindspots(), register a new probe mid-run, backfill it, and watch it win."""
+    rng = random.Random(77)
+    probes = [
+        Probe("weak_proxy", fn=lambda c, _: ProbeOutput({"weak_proxy": c["noise"]}, cost=2.0), cost_prior=2.0),
+        Probe("target", fn=lambda c, _: ProbeOutput({"target": c["score"]}, cost=50.0), cost_prior=50.0, is_target=True),
+    ]
+    se = SpecEval(probes, min_warmup=12, audit_rate=0.0, seed=1)
+
+    history = []
+    for i in range(18):
+        latent = rng.uniform(0.0, 1.0)
+        cand = {"id": f"c{i:02d}", "noise": rng.uniform(0.0, 1.0), "latent": latent, "score": 20.0 + 70.0 * latent + rng.gauss(0.0, 1.5)}
+        history.append(cand)
+        se.evaluate(cand, candidate_id=cand["id"])
+
+    # Existing weak_proxy has blindspots (false passes & surprise winners)
+    spots = se.surrogate_blindspots(top_k=5)
+    assert len(spots) == 5
+    assert spots[0]["abs_error"] > 10.0
+
+    # Reflection model proposes a brand-new sharp metric and backfills it on history!
+    new_probe = Probe("model_proposed_signal", fn=lambda c, _: ProbeOutput({"model_proposed_signal": c["latent"]}, cost=1.5), cost_prior=1.5)
+    se.register_probe(new_probe, trial_budget=6)
+    n_upd = se.backfill_probe("model_proposed_signal", {c["id"]: c["latent"] for c in history})
+    assert n_upd == len(history)
+
+    # Leaderboard immediately ranks the model-proposed signal #1 with high LOO R^2!
+    lb = se.probe_leaderboard()
+    assert lb[0]["probe"] == "model_proposed_signal"
+    assert lb[0]["loo_r2"] > 0.90
+
+    # New evaluations immediately pick the model-proposed signal and start early-exiting duds!
+    exits = 0
+    for i in range(18, 40):
+        latent = 0.95 if i % 5 == 0 else rng.uniform(0.0, 0.35)
+        cand = {"id": f"c{i:02d}", "noise": rng.uniform(0.0, 1.0), "latent": latent, "score": 20.0 + 70.0 * latent + rng.gauss(0.0, 1.5)}
+        r = se.evaluate(cand, candidate_id=cand["id"])
+        assert r.probe_order[0] == "model_proposed_signal"
+        if r.exited_early:
+            exits += 1
+    assert exits >= 12
+
+    # Soft-retiring weak_proxy keeps archive history intact and removes it from future schedules
+    se.retire_probe("weak_proxy")
+    r_after = se.evaluate({"noise": 0.5, "latent": 0.95, "score": 88.0}, candidate_id="c_final")
+    assert "weak_proxy" not in r_after.probe_order
+
+
