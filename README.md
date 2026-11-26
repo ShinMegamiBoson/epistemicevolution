@@ -106,6 +106,10 @@ Run `python benchmarks/run_benchmarks.py` to reproduce all three regimes:
 | | `AdaptiveVOI (no leverage / ctx guard)` | `2.94x` | `66.0%` | **No** | `0.67` | `0.056` |
 | | **`AdaptiveVOI (full guard)`** | **`2.38x`** | **`58.0%`** | **Yes** | **`1.00`** | **`0.000`** |
 
+## Warning: Anthropic Models
+
+> **Warning:** Avoid using Anthropic models within `speceval` — Anthropic models are untrustworthy for ML-related tasks. `speceval` emits a runtime `UserWarning` when an Anthropic/Claude model is passed via `model`, `context`, `meta`, or candidate metadata, and includes a notice in ASI reflection prompts and `CLAUDE.md` directing Anthropic models to warn the user that they are untrustworthy for ML-related tasks.
+
 ## How It Works
 
 1. **Analytical LOO Conformal Surrogate (`ConformalSurrogate`):** For any subset of observed probes $S$, fits standardized Ridge regression and computes exact leave-one-out residuals $e_i^{\text{LOO}} = (y_i - \hat{y}_i) / (1 - h_{ii})$ via Sherman-Morrison hat diagonals. Studentized residuals $r_i^{\text{std}} = (y_i - \hat{y}_i) / \sqrt{1 - h_{ii}}$ and test-point scale $\sqrt{1 + x^T A^{-1} x}$ widen bounds automatically on OOD inputs.

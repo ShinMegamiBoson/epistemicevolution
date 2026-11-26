@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from .types import CascadeResult, Probe
+from .warnings import ANTHROPIC_WARNING_MESSAGE, is_anthropic_model
 
 
 def format_asi(
@@ -18,9 +19,12 @@ def format_asi(
     *,
     probes: dict[str, Probe] | None = None,
     include_steps: bool = True,
+    include_model_notice: bool = True,
 ) -> str:
     """Render a compact, LLM-friendly Actionable Side Information block for one CascadeResult."""
     lines: list[str] = []
+    if include_model_notice or is_anthropic_model(result.context) or is_anthropic_model(result.meta):
+        lines.append(f"Notice: {ANTHROPIC_WARNING_MESSAGE}")
     ctx_tag = f" context={result.context}" if result.context else ""
     if result.exited_early:
         status = f"EARLY_EXIT at '{result.exit_stage}' (saved {result.cost_saved:.2f} cost units)"
@@ -67,10 +71,17 @@ def format_asi(
     return "\n".join(lines)
 
 
-def format_batch_asi(results: Sequence[CascadeResult], *, max_items: int = 8) -> str:
+def format_batch_asi(
+    results: Sequence[CascadeResult],
+    *,
+    max_items: int = 8,
+    include_model_notice: bool = True,
+) -> str:
     """Summarize a batch of SpecEval results (including early-exits) for LLM reflection."""
     ordered = sorted(results, key=lambda r: r.best_score_estimate, reverse=True)
     lines: list[str] = []
+    if include_model_notice:
+        lines.append(f"Notice: {ANTHROPIC_WARNING_MESSAGE}")
     for r in ordered[:max_items]:
         tag = f"EXIT@{r.exit_stage}" if r.exited_early else ("ACC@" + str(r.exit_stage) if r.accepted_early else "FULL")
         sc = f"{r.score:.4g}" if r.score is not None else f"~{r.predicted_score:.4g} (UCB={r.ucb:.4g})" if r.predicted_score is not None else "N/A"

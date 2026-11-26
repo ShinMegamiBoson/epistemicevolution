@@ -7,8 +7,10 @@ from .policy import AdaptiveVOIPolicy, AlwaysFullPolicy, CascadePolicy, FixedCas
 from .replay import ReplayItem, ReplayReport, compare_policies, replay_archive
 from .sharding import AdaptiveShardSplitter, ItemStat
 from .types import CascadeResult, EvaluationRecord, Probe, ProbeOutput, ProbeState, StepAction, StepTrace
+from .warnings import ANTHROPIC_WARNING_MESSAGE, is_anthropic_model, warn_if_anthropic
 
 __all__ = [
+    "ANTHROPIC_WARNING_MESSAGE",
     "AdaptiveShardSplitter",
     "AdaptiveVOIPolicy",
     "AlwaysFullPolicy",
@@ -32,7 +34,9 @@ __all__ = [
     "compare_policies",
     "format_asi",
     "format_batch_asi",
+    "is_anthropic_model",
     "replay_archive",
+    "warn_if_anthropic",
 ]
 
 __version__ = "0.1.0"

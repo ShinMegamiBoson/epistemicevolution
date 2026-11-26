@@ -24,6 +24,7 @@ from .types import (
     StepTrace,
     normalize_probe_output,
 )
+from .warnings import warn_if_anthropic
 
 
 @dataclass
@@ -164,17 +165,22 @@ class SpecEval:
         candidate_id: str | None = None,
         *,
         context: str | None = None,
+        model: str | None = None,
         initial_features: dict[str, float] | None = None,
         meta: dict[str, Any] | None = None,
     ) -> EvalSession:
         """Start a new evaluation session (sans-I/O mode)."""
+        warn_if_anthropic(model=model, context=context, meta=meta)
         self._seq_counter += 1
         cid = candidate_id or f"cand_{self._seq_counter:04d}"
+        meta_copy = dict(meta or {})
+        if model is not None:
+            meta_copy.setdefault("model", model)
         st = ProbeState(
             candidate_id=cid,
             context=context,
             features={str(k): float(v) for k, v in (initial_features or {}).items()},
-            meta=dict(meta or {}),
+            meta=meta_copy,
         )
         return EvalSession(state=st)
 
@@ -428,11 +434,26 @@ class SpecEval:
         *,
         candidate_id: str | None = None,
         context: str | None = None,
+        model: str | None = None,
         initial_features: dict[str, float] | None = None,
         meta: dict[str, Any] | None = None,
     ) -> CascadeResult:
         """Evaluate a single candidate adaptively using Probe.fn callbacks."""
-        sess = self.start(candidate_id=candidate_id, context=context, initial_features=initial_features, meta=meta)
+        sess = self.start(
+            candidate_id=candidate_id,
+            context=context,
+            model=model,
+            initial_features=initial_features,
+            meta=meta,
+        )
+        if not (model or context or meta):
+            warn_if_anthropic(candidate=candidate)
+        else:
+            # Only warn on candidate if start() didn't already warn on model/context/meta
+            from .warnings import is_anthropic_model
+
+            if not (is_anthropic_model(model) or is_anthropic_model(context) or is_anthropic_model(meta)):
+                warn_if_anthropic(candidate=candidate)
         while True:
             action = self.next_action(sess)
             if action.kind == "finish":
