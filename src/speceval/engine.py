@@ -14,7 +14,7 @@ from typing import Any
 
 from .asi import format_asi
 from .conformal import ConformalSurrogate
-from .policy import AdaptiveVOIPolicy, CascadePolicy, ThresholdSpec
+from .policy import AdaptiveVOIPolicy, CascadePolicy, ThresholdSpec, _required_target_closure
 from .types import (
     CascadeResult,
     EvaluationRecord,
@@ -281,12 +281,9 @@ class SpecEval:
             dfs(n)
 
     def _full_cost_estimate(self) -> float:
-        """Estimate the cost of full target verification (sum of all shards or target probe)."""
-        shards = [p for p in self.probes.values() if p.shard_weight is not None]
-        if shards:
-            return sum(self.cost_estimates[p.name] for p in shards)
-        targets = [p for p in self.probes.values() if p.is_target]
-        return sum(self.cost_estimates[p.name] for p in targets)
+        """Estimate full target verification cost (all target/shard probes plus mandatory ``depends_on`` prerequisites)."""
+        req = _required_target_closure(self.probes)
+        return sum(self.cost_estimates[name] for name in req if name in self.cost_estimates)
 
     def _compute_target_score(self, state: ProbeState) -> float | None:
         shards = [p for p in self.probes.values() if p.shard_weight is not None]

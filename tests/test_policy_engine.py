@@ -288,3 +288,47 @@ def test_dynamic_probe_registration_backfill_retire_and_blindspots() -> None:
     assert "weak_proxy" not in r_after.probe_order
 
 
+def test_mandatory_prerequisite_closure_cost_and_speedup() -> None:
+    """When target shards depend on mandatory training stages, full_cost_estimate and cost_saved include them."""
+    rng = random.Random(13)
+    probes = [
+        Probe("early_train", fn=lambda c, _: ProbeOutput({"early_train": c["early"]}, cost=5.0), cost_prior=5.0),
+        Probe(
+            "full_train",
+            fn=lambda c, _: ProbeOutput({"full_train": c["early"]}, cost=15.0),
+            cost_prior=15.0,
+            depends_on=("early_train",),
+        ),
+        Probe(
+            "shard_1",
+            fn=lambda c, _: ProbeOutput({"shard_1": c["s1"]}, cost=2.0),
+            cost_prior=2.0,
+            shard_weight=0.5,
+            depends_on=("full_train",),
+        ),
+        Probe(
+            "shard_2",
+            fn=lambda c, _: ProbeOutput({"shard_2": c["s2"]}, cost=2.0),
+            cost_prior=2.0,
+            shard_weight=0.5,
+            depends_on=("shard_1",),
+        ),
+    ]
+    se = SpecEval(probes, min_warmup=10, audit_rate=0.0, alpha=0.05, seed=3)
+    for i in range(28):
+        good = i % 4 == 0
+        base = rng.uniform(82.0, 92.0) if good else rng.uniform(40.0, 58.0)
+        cand = {
+            "early": base + rng.gauss(0.0, 1.5),
+            "s1": base + rng.gauss(0.0, 1.0),
+            "s2": base + rng.gauss(0.0, 1.0),
+        }
+        r = se.evaluate(cand, candidate_id=f"tr_{i:02d}")
+        assert abs(r.full_cost_estimate - 24.0) < 1e-6
+    st = se.stats()
+    assert st["early_exits"] >= 8
+    assert st["speedup_x"] > 1.5
+    assert st["cost_saved_pct"] > 33.0
+
+
+

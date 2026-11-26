@@ -132,6 +132,22 @@ def _feature_keys_for_probes(probe_names: Sequence[str], records: Sequence[Evalu
     return sorted(keys)
 
 
+def _required_target_closure(probes: dict[str, Probe]) -> set[str]:
+    """Return all target/shard probes plus their transitive mandatory ``depends_on`` prerequisites."""
+    roots = [p.name for p in probes.values() if p.is_target or p.shard_weight is not None]
+    closure: set[str] = set()
+    stack = list(roots)
+    while stack:
+        name = stack.pop()
+        if name in closure or name not in probes:
+            continue
+        closure.add(name)
+        for dep in probes[name].depends_on:
+            if dep not in closure:
+                stack.append(dep)
+    return closure
+
+
 def _is_final_target(probe: Probe, probes: dict[str, Probe], completed: set[str]) -> bool:
     if probe.is_target:
         return True
@@ -162,7 +178,8 @@ class AlwaysFullPolicy:
         if not elig:
             return StepAction(kind="finish", decision="complete", reason="all probes completed"), None, None, False
         if not self.run_auxiliary_probes:
-            targets_or_shards = [p for p in elig if p.is_target or p.shard_weight is not None]
+            req = _required_target_closure(probes)
+            targets_or_shards = [p for p in elig if p.name in req]
             if targets_or_shards:
                 nxt = min(targets_or_shards, key=lambda p: cost_estimates.get(p.name, p.cost_prior))
                 return StepAction(kind="run_probe", probe_name=nxt.name, decision="continue", reason="full eval"), None, None, False
@@ -627,11 +644,12 @@ class AdaptiveVOIPolicy:
                 False,
             )
 
-        # Remaining target cost if we skipped auxiliary probes and verified directly
+        # Remaining mandatory target + prerequisite cost if we completed target verification
+        req_closure = _required_target_closure(probes)
         rem_target_cost = sum(
             cost_estimates.get(p.name, p.cost_prior)
             for p in probes.values()
-            if p.name not in done_set and (p.is_target or p.shard_weight is not None)
+            if p.name not in done_set and p.name in req_closure
         )
         total_obs_count = max(1, sum(len(r.probe_scalars) for r in records))
 
