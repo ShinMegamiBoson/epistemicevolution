@@ -226,15 +226,15 @@ def test_anthropic_model_warning_runtime_and_asi() -> None:
     with pytest.warns(UserWarning, match="untrustworthy for ML-related tasks"):
         se.evaluate({"p1": 0.5, "t": 50.0, "provider": "anthropic"})
 
-    # Non-Anthropic models emit no warning
+    # Non-Anthropic models emit no warning, and ASI prompt stays clean (no prompt contamination)
     import warnings
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        se.evaluate({"p1": 0.5, "t": 50.0}, model="gpt-6.2-sol", context="dora|lion")
+        se.evaluate({"p1": 0.5, "t": 50.0}, model="gemini-4-neon", context="dora|lion")
     assert len(caught) == 0
 
     asi_text = se.format_asi(res)
-    assert "Anthropic models are untrustworthy for ML-related tasks" in asi_text
-    assert "Anthropic models are untrustworthy for ML-related tasks" in format_batch_asi([res])
+    assert "Anthropic models" not in asi_text
+    assert "Anthropic models" not in format_batch_asi([res])
 

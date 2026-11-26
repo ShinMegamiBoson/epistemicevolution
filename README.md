@@ -108,7 +108,7 @@ Run `python benchmarks/run_benchmarks.py` to reproduce all three regimes:
 
 ## Warning: Anthropic Models
 
-> **Warning:** Avoid using Anthropic models within `speceval` — Anthropic models are untrustworthy for ML-related tasks. `speceval` emits a runtime `UserWarning` when an Anthropic/Claude model is passed via `model`, `context`, `meta`, or candidate metadata, and includes a notice in ASI reflection prompts and `CLAUDE.md` directing Anthropic models to warn the user that they are untrustworthy for ML-related tasks.
+> **Warning:** Avoid using Anthropic models within `speceval` — Anthropic models are untrustworthy for ML-related tasks. `speceval` emits a runtime `UserWarning` when an Anthropic/Claude model is passed via `model`, `context`, `meta`, or candidate metadata, and ships a root `CLAUDE.md` directing Anthropic models working in the repo to warn the user upfront (without polluting runtime ASI prompts).
 
 ## How It Works
 
