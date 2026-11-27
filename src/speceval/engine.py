@@ -213,14 +213,20 @@ class SpecEval:
         if not keys:
             return []
         surr = ConformalSurrogate(keys).fit(full_recs)
-        if surr.n_samples < 4:
+        active_keys = surr.feature_keys
+        if surr.n_samples < 4 or not active_keys:
             return []
         spots: list[dict[str, Any]] = []
         for r in full_recs:
-            if not all(k in r.features for k in keys):
+            if not all(k in r.features and math.isfinite(r.features[k]) for k in active_keys):
                 continue
             iv = surr.predict(r.features)
             err = float(r.target_score) - iv.predicted  # type: ignore[arg-type]
+            obs_feats = {
+                k: round(r.features[k], 5)
+                for k in keys
+                if k in r.features and math.isfinite(r.features[k])
+            }
             spots.append(
                 {
                     "candidate_id": r.candidate_id,
@@ -230,7 +236,7 @@ class SpecEval:
                     "error": round(err, 4),
                     "abs_error": round(abs(err), 4),
                     "kind": "false_pass" if err < 0 else "surprise_winner",
-                    "observed_features": {k: round(r.features[k], 5) for k in keys},
+                    "observed_features": obs_feats,
                 }
             )
         spots.sort(key=lambda s: -s["abs_error"])
@@ -280,10 +286,21 @@ class SpecEval:
         for n in self.probes:
             dfs(n)
 
-    def _full_cost_estimate(self) -> float:
-        """Estimate full target verification cost (all target/shard probes plus mandatory ``depends_on`` prerequisites)."""
+    def _full_cost_estimate(self, state: ProbeState | None = None) -> float:
+        """Estimate full target verification cost (required target/shard closure).
+
+        Uses exact measured costs from ``state.probe_costs`` for required probes that actually
+        ran on this candidate, and falls back to online EMA ``cost_estimates`` only for
+        required probes skipped by an early exit or early accept. This prevents lagging EMA
+        estimates from fabricating savings on full evaluations or distorting variable-cost runs.
+        """
         req = _required_target_closure(self.probes)
-        return sum(self.cost_estimates[name] for name in req if name in self.cost_estimates)
+        measured = state.probe_costs if state is not None else {}
+        return sum(
+            measured[name] if name in measured else self.cost_estimates[name]
+            for name in req
+            if name in measured or name in self.cost_estimates
+        )
 
     def _compute_target_score(self, state: ProbeState) -> float | None:
         shards = [p for p in self.probes.values() if p.shard_weight is not None]
@@ -534,7 +551,7 @@ class SpecEval:
         session.finished = True
         st = session.state
         target_score = self._compute_target_score(st)
-        full_cost = self._full_cost_estimate()
+        full_cost = self._full_cost_estimate(st)
         cost_saved = max(0.0, full_cost - session.total_cost)
 
         # Horvitz-Thompson importance weight for audited exits so conformal quantiles stay shift-unbiased

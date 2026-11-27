@@ -412,13 +412,24 @@ class AdaptiveVOIPolicy:
         surv_ctx_dud_w = 0.0
 
         # 1. Count completed records (duds that survived S and whether S U {probe} kills them)
+        cur_active = cur_surr.feature_keys if (cur_surr is not None and cur_surr.n_samples >= 4) else ()
+        next_active = next_surr.feature_keys if next_surr.n_samples >= 4 else ()
+        next_has_probe = any(k == probe.name or k.startswith(f"{probe.name}.") for k in next_active)
         for r in full_records:
             if r.target_score is None:
                 continue
-            if not all(k in r.features for k in next_keys):
+            probe_observed = probe.name in r.probe_scalars or probe.name in r.hard_failed_probes
+            has_next = bool(next_active) and all(
+                k in r.features and math.isfinite(r.features[k]) for k in next_active
+            )
+            if not probe_observed and not (next_has_probe and has_next):
                 continue
             w = float(r.audit_weight)
-            if cur_surr is not None and current_keys:
+            if (
+                cur_surr is not None
+                and cur_active
+                and all(k in r.features and math.isfinite(r.features[k]) for k in cur_active)
+            ):
                 pred_s = cur_surr.predict(r.features, alpha=self.alpha)
                 if pred_s.ucb < tau:
                     continue
@@ -441,7 +452,7 @@ class AdaptiveVOIPolicy:
                     probe.hard_max is not None and v > probe.hard_max
                 ):
                     killed = True
-            if not killed and next_surr.n_samples >= 4:
+            if not killed and next_has_probe and has_next:
                 pred_next = next_surr.predict(r.features, alpha=self.alpha)
                 if pred_next.ucb < tau:
                     killed = True

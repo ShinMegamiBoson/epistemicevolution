@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .engine import SpecEval
-from .policy import CascadePolicy
+from .policy import CascadePolicy, _required_target_closure
 from .types import CascadeResult, Probe, ProbeOutput
 
 
@@ -122,11 +122,10 @@ def replay_archive(
             if res.exited_early:
                 fn_above_tau += 1
 
-    # Compute ground-truth always-full target cost across items
-    shard_names = [p.name for p in probe_specs if p.shard_weight is not None]
-    target_names = shard_names if shard_names else [p.name for p in probe_specs if p.is_target]
+    # Compute ground-truth always-full target cost across items (including mandatory depends_on closure)
+    req_closure = _required_target_closure({p.name: p for p in probe_specs})
     always_full_cost = sum(
-        sum(float(item.probe_costs.get(tn, 0.0)) for tn in target_names)
+        sum(float(item.probe_costs.get(tn, 0.0)) for tn in req_closure)
         for item in items
     )
     total_cost = sum(r.total_cost for r in results)

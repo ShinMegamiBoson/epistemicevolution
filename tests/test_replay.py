@@ -70,3 +70,26 @@ def test_compare_policies_chronological_replay() -> None:
     assert by_name["adaptive_voi"].top1_found
     assert by_name["adaptive_voi"].topk_recall == 1.0
     assert (by_name["adaptive_voi"].empirical_fnr or 0.0) <= 0.10
+
+
+def test_replay_always_full_includes_mandatory_depends_on_closure() -> None:
+    """replay_archive must count mandatory depends_on prerequisites in always_full_cost."""
+    probes = [
+        Probe("train", cost_prior=20.0),
+        Probe("shard_1", cost_prior=2.0, shard_weight=0.5, depends_on=("train",)),
+        Probe("shard_2", cost_prior=2.0, shard_weight=0.5, depends_on=("shard_1",)),
+    ]
+    items = [
+        ReplayItem(
+            candidate_id=f"c{i}",
+            context="default",
+            target_score=80.0 + i,
+            probe_outputs={"train": 0.5, "shard_1": 80.0 + i, "shard_2": 80.0 + i},
+            probe_costs={"train": 20.0 + i, "shard_1": 2.0, "shard_2": 2.0},
+        )
+        for i in range(6)
+    ]
+    rep = compare_policies(items, probes, {"always_full": AlwaysFullPolicy()}, top_k=2, seed=0)[0]
+    assert abs(rep.always_full_cost - rep.total_cost) < 1e-9
+    assert abs(rep.speedup_x - 1.0) < 1e-9
+    assert abs(rep.cost_saved_pct) < 1e-9

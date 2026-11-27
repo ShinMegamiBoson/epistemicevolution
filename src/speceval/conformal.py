@@ -54,7 +54,8 @@ class ConformalSurrogate:
         robust_huber: bool = True,
         huber_k: float = 2.5,
     ) -> None:
-        self.feature_keys = tuple(sorted(set(feature_keys)))
+        self.requested_feature_keys: tuple[str, ...] = tuple(sorted(set(feature_keys)))
+        self.feature_keys: tuple[str, ...] = self.requested_feature_keys
         self.ridge_grid = tuple(float(lam) for lam in ridge_grid)
         self.use_leverage_scaling = use_leverage_scaling
         self.strict_finite_sample = strict_finite_sample
@@ -73,54 +74,64 @@ class ConformalSurrogate:
         self.sample_weights: list[float] = []
         self.y_mean: float = 0.0
 
-    def _encode_row(self, feats: dict[str, float]) -> list[float]:
+    def _encode_row_with(
+        self,
+        feats: dict[str, float],
+        keys: Sequence[str],
+        means: Sequence[float],
+        stds: Sequence[float],
+    ) -> list[float]:
         row = [1.0]
-        for k, mu, sd in zip(self.feature_keys, self.means, self.stds):
+        for k, mu, sd in zip(keys, means, stds):
             val = float(feats.get(k, mu))
             if not math.isfinite(val):
                 val = mu
             row.append((val - mu) / sd)
         return row
 
-    def fit(self, records: Sequence[EvaluationRecord]) -> ConformalSurrogate:
-        """Fit standardized Ridge over all archive records that have a target score and the keys."""
-        usable = [
-            r
-            for r in records
-            if r.target_score is not None
-            and math.isfinite(r.target_score)
-            and all(k in r.features and math.isfinite(r.features[k]) for k in self.feature_keys)
-        ]
-        n = len(usable)
-        self.n_samples = n
-        if n == 0:
-            return self
+    def _encode_row(self, feats: dict[str, float]) -> list[float]:
+        return self._encode_row_with(feats, self.feature_keys, self.means, self.stds)
 
+    def _fit_subset(
+        self,
+        keys: tuple[str, ...],
+        usable: Sequence[EvaluationRecord],
+    ) -> tuple[
+        float,
+        float,
+        list[float],
+        list[float],
+        list[float],
+        list[list[float]],
+        float,
+        list[float],
+        list[float],
+        float,
+    ]:
+        """Fit standardized (optionally Huber-weighted) Ridge + analytical LOO on an exact complete subset."""
+        n = len(usable)
         ys = [float(r.target_score) for r in usable]  # type: ignore[arg-type]
         ws = [max(1e-6, float(r.audit_weight)) for r in usable]
-        self.sample_weights = ws
-        self.y_mean = sum(ys) / n
-        p = len(self.feature_keys)
+        y_mean = sum(ys) / n
+        p = len(keys)
 
-        # Standardize feature columns
-        self.means = []
-        self.stds = []
-        for k in self.feature_keys:
+        means: list[float] = []
+        stds: list[float] = []
+        for k in keys:
             col = [float(r.features[k]) for r in usable]
             mu = sum(col) / n
             var = sum((v - mu) ** 2 for v in col) / max(1, n)
             sd = math.sqrt(var) if var > 1e-12 else 1.0
-            self.means.append(mu)
-            self.stds.append(sd)
+            means.append(mu)
+            stds.append(sd)
 
-        X = [self._encode_row(r.features) for r in usable]
+        X = [self._encode_row_with(r.features, keys, means, stds) for r in usable]
         d = p + 1
 
         # Optional Huber IRLS sample weights (downweights catastrophic collapse outliers when fitting
         # the slope, while keeping EXACT unclipped y_i for conformal residual calibration!).
         irls_w = [1.0] * n
         if self.robust_huber and n >= 8 and p > 0:
-            # Robust scale from MAD of y around median
             ys_sorted = sorted(ys)
             y_med = ys_sorted[n // 2]
             abs_dev = sorted(abs(y - y_med) for y in ys)
@@ -130,7 +141,6 @@ class ConformalSurrogate:
                 thresh = self.huber_k * scale_y
                 irls_w = [1.0 if abs(y - y_med) <= thresh else (thresh / abs(y - y_med)) for y in ys]
 
-        # Precompute weighted X^T W X and X^T W y once across the ridge grid
         XtX = [[0.0] * d for _ in range(d)]
         Xty = [0.0] * d
         for row, y, rw in zip(X, ys, irls_w):
@@ -143,11 +153,10 @@ class ConformalSurrogate:
             for j in range(i):
                 XtX[i][j] = XtX[j][i]
 
-        ss_tot = sum((y - self.y_mean) ** 2 for y in ys)
+        ss_tot = sum((y - y_mean) ** 2 for y in ys)
 
-        # Select ridge lambda by exact analytical LOO MSE
         best_mse = float("inf")
-        best_state = None
+        best_state: tuple[float, list[float], list[list[float]], list[float], float] | None = None
         grid = self.ridge_grid if p > 0 else (1.0,)
         for lam in grid:
             A = [row[:] for row in XtX]
@@ -181,8 +190,199 @@ class ConformalSurrogate:
                 best_state = (lam, beta, A_inv, std_resids, r2)
 
         assert best_state is not None
-        self.best_lambda, self.beta, self.A_inv, self.loo_residuals_std, self.loo_r2 = best_state
+        best_lam, beta, A_inv, std_resids, r2 = best_state
+        return best_mse, r2, means, stds, beta, A_inv, best_lam, std_resids, ws, y_mean
+
+    def _apply_fitted_subset(
+        self,
+        keys: tuple[str, ...],
+        usable: Sequence[EvaluationRecord],
+        fitted: tuple[
+            float,
+            float,
+            list[float],
+            list[float],
+            list[float],
+            list[list[float]],
+            float,
+            list[float],
+            list[float],
+            float,
+        ],
+    ) -> ConformalSurrogate:
+        _, r2, means, stds, beta, A_inv, best_lam, std_resids, ws, y_mean = fitted
+        self.feature_keys = keys
+        self.n_samples = len(usable)
+        self.means = means
+        self.stds = stds
+        self.beta = beta
+        self.A_inv = A_inv
+        self.best_lambda = best_lam
+        self.loo_residuals_std = std_resids
+        self.loo_r2 = r2
+        self.sample_weights = ws
+        self.y_mean = y_mean
         return self
+
+    def fit(self, records: Sequence[EvaluationRecord]) -> ConformalSurrogate:
+        """Fit standardized Ridge over labeled archive records, pruning uncalibrated sparse keys.
+
+        When a newly registered or rarely run probe has zero or sparse historical coverage
+        compared to other observed probes, naive complete-case intersection can collapse
+        ``n_samples`` to 0 and blind conformal bounds. Instead, we drop zero-coverage keys
+        immediately and only adopt a lower-coverage feature subset (``< 75%`` of maximum
+        available samples) when it has ``>= 8`` labeled samples and beats the best dense
+        subset's analytical LOO ``R^2`` by more than ``0.05``.
+        """
+        self.feature_keys = self.requested_feature_keys
+        self.n_samples = 0
+        self.means = []
+        self.stds = []
+        self.beta = []
+        self.A_inv = []
+        self.best_lambda = 1.0
+        self.loo_r2 = 0.0
+        self.loo_residuals_std = []
+        self.sample_weights = []
+        self.y_mean = 0.0
+
+        labeled = [
+            r
+            for r in records
+            if r.target_score is not None and math.isfinite(r.target_score)
+        ]
+        if not labeled:
+            return self
+
+        if not self.requested_feature_keys:
+            return self._apply_fitted_subset((), labeled, self._fit_subset((), labeled))
+
+        key_idxs: dict[str, frozenset[int]] = {}
+        for k in self.requested_feature_keys:
+            idxs = frozenset(
+                i
+                for i, r in enumerate(labeled)
+                if k in r.features and math.isfinite(r.features[k])
+            )
+            if idxs:
+                key_idxs[k] = idxs
+
+        if not key_idxs:
+            self.feature_keys = ()
+            return self
+
+        present_keys = tuple(sorted(key_idxs))
+        max_cov = max(len(s) for s in key_idxs.values())
+        joint_idxs = frozenset.intersection(*(key_idxs[k] for k in present_keys))
+
+        # Fast path: single key or full joint coverage across all present keys
+        if len(present_keys) == 1 or len(joint_idxs) >= max_cov:
+            usable = [labeled[i] for i in sorted(joint_idxs)]
+            return self._apply_fitted_subset(present_keys, usable, self._fit_subset(present_keys, usable))
+
+        # Group sibling subkeys that share both probe prefix and exact coverage pattern
+        grouped: dict[tuple[str, frozenset[int]], list[str]] = {}
+        for k in present_keys:
+            grp_id = (k.split(".", 1)[0], key_idxs[k])
+            grouped.setdefault(grp_id, []).append(k)
+        groups: list[tuple[str, frozenset[int], tuple[str, ...]]] = sorted(
+            ((pref, idxs, tuple(sorted(ks))) for (pref, idxs), ks in grouped.items()),
+            key=lambda g: (g[0], g[2]),
+        )
+
+        def _joint(
+            gs: Sequence[tuple[str, frozenset[int], tuple[str, ...]]],
+        ) -> tuple[tuple[str, ...], frozenset[int]]:
+            ks = tuple(sorted(k for _, _, grp_keys in gs for k in grp_keys))
+            idxs = frozenset.intersection(*(grp_idxs for _, grp_idxs, _ in gs))
+            return ks, idxs
+
+        cand_map: dict[tuple[str, ...], frozenset[int]] = {}
+        cur_groups = list(groups)
+        ks, idxs = _joint(cur_groups)
+        cand_map[ks] = idxs
+
+        while len(cur_groups) > 1 and len(idxs) < max_cov:
+            scored_drops: list[
+                tuple[
+                    int,
+                    int,
+                    str,
+                    list[tuple[str, frozenset[int], tuple[str, ...]]],
+                    tuple[str, ...],
+                    frozenset[int],
+                ]
+            ] = []
+            for drop_i in range(len(cur_groups)):
+                rem = cur_groups[:drop_i] + cur_groups[drop_i + 1 :]
+                rem_ks, rem_idxs = _joint(rem)
+                scored_drops.append(
+                    (
+                        len(rem_idxs),
+                        -len(cur_groups[drop_i][1]),
+                        cur_groups[drop_i][0],
+                        rem,
+                        rem_ks,
+                        rem_idxs,
+                    )
+                )
+            best_n = max(x[0] for x in scored_drops)
+            for n_rem, _, _, _, rem_ks, rem_idxs in scored_drops:
+                if n_rem == best_n and rem_ks not in cand_map:
+                    cand_map[rem_ks] = rem_idxs
+            scored_drops.sort(key=lambda x: (-x[0], -x[1], x[2]))
+            cur_groups = scored_drops[0][3]
+            idxs = scored_drops[0][5]
+
+        # Ensure high-coverage individual probe groups are always considered (handles disjoint probes)
+        dense_floor = max(4, math.ceil(0.75 * max_cov))
+        for _, grp_idxs, grp_keys in groups:
+            if len(grp_idxs) >= dense_floor and grp_keys not in cand_map:
+                cand_map[grp_keys] = grp_idxs
+
+        valid_cands = [(c_ks, c_idxs) for c_ks, c_idxs in cand_map.items() if len(c_idxs) >= 4]
+        if not valid_cands:
+            non_empty = [(c_ks, c_idxs) for c_ks, c_idxs in cand_map.items() if len(c_idxs) > 0]
+            if not non_empty:
+                self.feature_keys = ()
+                return self
+            best_ks, best_idxs = max(non_empty, key=lambda x: (len(x[1]), len(x[0])))
+            usable = [labeled[i] for i in sorted(best_idxs)]
+            return self._apply_fitted_subset(best_ks, usable, self._fit_subset(best_ks, usable))
+
+        max_valid_n = max(len(c_idxs) for _, c_idxs in valid_cands)
+        dense_thresh = max(4, math.ceil(0.75 * max_valid_n))
+        dense_cands = [(c_ks, c_idxs) for c_ks, c_idxs in valid_cands if len(c_idxs) >= dense_thresh]
+        sparse_cands = [(c_ks, c_idxs) for c_ks, c_idxs in valid_cands if 8 <= len(c_idxs) < dense_thresh]
+
+        best_dense = None
+        for c_ks, c_idxs in dense_cands:
+            usable = [labeled[i] for i in sorted(c_idxs)]
+            fitted = self._fit_subset(c_ks, usable)
+            mse, r2 = fitted[0], fitted[1]
+            rank = (round(r2, 6), -mse, len(usable), len(c_ks))
+            if best_dense is None or rank > best_dense[0]:
+                best_dense = (rank, c_ks, usable, fitted)
+
+        assert best_dense is not None
+        winner = best_dense
+        best_dense_r2 = best_dense[3][1]
+
+        best_sparse = None
+        for c_ks, c_idxs in sparse_cands:
+            usable = [labeled[i] for i in sorted(c_idxs)]
+            fitted = self._fit_subset(c_ks, usable)
+            mse, r2 = fitted[0], fitted[1]
+            if r2 > best_dense_r2 + 0.05:
+                rank = (round(r2, 6), len(usable), -mse, len(c_ks))
+                if best_sparse is None or rank > best_sparse[0]:
+                    best_sparse = (rank, c_ks, usable, fitted)
+
+        if best_sparse is not None:
+            winner = best_sparse
+
+        _, win_ks, win_usable, win_fitted = winner
+        return self._apply_fitted_subset(win_ks, win_usable, win_fitted)
 
     def predict(
         self,

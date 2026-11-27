@@ -331,4 +331,115 @@ def test_mandatory_prerequisite_closure_cost_and_speedup() -> None:
     assert st["cost_saved_pct"] > 33.0
 
 
+def test_unbackfilled_dynamic_probe_preserves_conformal_exits_and_blindspots() -> None:
+    """Registering a dynamic probe WITHOUT backfill must not blind conformal early-exits or blindspots."""
+    rng = random.Random(42)
+    probes = [
+        Probe("kl", fn=lambda c, _: ProbeOutput({"kl": c["kl"]}, cost=1.0), cost_prior=1.0),
+        Probe("shard_1", fn=lambda c, _: ProbeOutput({"shard_1": c["s1"]}, cost=10.0), cost_prior=10.0, shard_weight=0.5),
+        Probe(
+            "shard_2",
+            fn=lambda c, _: ProbeOutput({"shard_2": c["s2"]}, cost=20.0),
+            cost_prior=20.0,
+            shard_weight=0.5,
+            depends_on=("shard_1",),
+        ),
+    ]
+    se = SpecEval(
+        probes,
+        alpha=0.10,
+        threshold=ThresholdSpec(mode="top_k", top_k=3),
+        min_warmup=8,
+        audit_rate=0.0,
+        score_bounds=(0.0, 100.0),
+        seed=0,
+    )
 
+    # 8 warmup runs (mix of strong ~80 and weak ~45)
+    for i in range(8):
+        base = 82.0 if i < 4 else 45.0
+        s1 = base + rng.gauss(0.0, 2.0)
+        s2 = base + rng.gauss(0.0, 2.0)
+        se.evaluate({"kl": -0.001 * i, "s1": s1, "s2": s2, "dyn": rng.random()}, candidate_id=f"w{i}")
+
+    # Register a multi-feature dynamic probe WITHOUT calling backfill_probe()
+    se.register_probe(
+        Probe(
+            "dyn_probe",
+            fn=lambda c, _: ProbeOutput({"a": c["dyn"], "b": c["dyn"] * 0.5, "c": 1.0 - c["dyn"]}, cost=1.0),
+            cost_prior=1.0,
+        ),
+        trial_budget=4,
+    )
+
+    # Clear dud evaluated immediately after registration (0 historical dyn_probe rows) must STILL exit at shard_1!
+    dud = se.evaluate({"kl": -0.002, "s1": 30.0, "s2": 32.0, "dyn": 0.4}, candidate_id="dud_0")
+    assert "dyn_probe" in dud.probe_order
+    assert dud.exited_early, f"Unbackfilled dyn_probe blinded conformal early-exit: {dud}"
+    assert dud.exit_stage == "shard_1"
+    assert dud.predicted_score is not None and dud.predicted_score > 10.0
+    assert dud.ucb is not None and dud.ucb < 75.0
+
+    # Winner evaluated next must survive and increment dyn_probe labeled count
+    win = se.evaluate({"kl": -0.001, "s1": 86.0, "s2": 84.0, "dyn": 0.9}, candidate_id="win_0")
+    assert not win.exited_early and win.score == pytest.approx(85.0)
+    lb = {row["probe"]: row for row in se.probe_leaderboard()}
+    assert lb["dyn_probe"]["n_labeled"] == 1
+    assert len(se.surrogate_blindspots(top_k=5)) == 5
+
+
+def test_full_cost_accounting_no_phantom_savings_and_variable_cost_honesty() -> None:
+    """Full evaluations must use exact measured required-probe costs (no phantom EMA savings or inverted speedups)."""
+    # A. Zero early exits + costs falling below cost_prior (topline_80k regression):
+    #    must book 0.0 saved on every full run and negative net saved_pct for aux-probe overhead.
+    probes_a = [
+        Probe("aux", fn=lambda c, _: ProbeOutput({"aux": c["x"]}, cost=2.0), cost_prior=2.0),
+        Probe("shard_1", fn=lambda c, _: ProbeOutput({"shard_1": c["s1"]}, cost=c["c1"]), cost_prior=200.0, shard_weight=0.5),
+        Probe(
+            "shard_2",
+            fn=lambda c, _: ProbeOutput({"shard_2": c["s2"]}, cost=c["c2"]),
+            cost_prior=400.0,
+            shard_weight=0.5,
+            depends_on=("shard_1",),
+        ),
+    ]
+    se_a = SpecEval(probes_a, min_warmup=99, audit_rate=0.0, seed=0)
+    for i, (c1, c2) in enumerate([(150.0, 350.0), (140.0, 320.0), (90.0, 210.0), (80.0, 190.0)]):
+        r = se_a.evaluate({"x": float(i), "s1": 75.0, "s2": 75.0, "c1": c1, "c2": c2}, candidate_id=f"f{i}")
+        assert not r.exited_early
+        assert r.cost_saved == 0.0
+        assert abs(r.full_cost_estimate - (c1 + c2)) < 1e-9
+        assert abs(r.total_cost - (c1 + c2 + 2.0)) < 1e-9
+    st_a = se_a.stats()
+    assert st_a["early_exits"] == 0
+    assert st_a["speedup_x"] < 1.0
+    assert st_a["cost_saved_pct"] < 0.0
+
+    # B. Growing per-candidate training costs (Track 2 regression):
+    #    lagging EMA must not turn genuine hard/conformal exits into speedup_x < 1.0!
+    probes_b = [
+        Probe("train", fn=lambda c, _: ProbeOutput({"train": c["fgt"]}, cost=c["t_cost"]), cost_prior=20.0, hard_min=-3.0),
+        Probe(
+            "eval_s",
+            fn=lambda c, _: ProbeOutput({"eval_s": c["score"]}, cost=5.0),
+            cost_prior=5.0,
+            is_target=True,
+            depends_on=("train",),
+        ),
+    ]
+    se_b = SpecEval(probes_b, min_warmup=10, audit_rate=0.0, seed=0)
+    for i in range(12):
+        # Training cost ramps linearly from 20s to 75s across candidates
+        t_cost = 20.0 + 5.0 * i
+        fgt = -4.0 if i in (8, 10) else -1.0
+        r = se_b.evaluate({"t_cost": t_cost, "fgt": fgt, "score": 80.0}, candidate_id=f"tr{i}")
+        if fgt < -3.0:
+            assert r.hard_failed and r.exited_early
+            assert abs(r.cost_saved - 5.0) < 1e-6
+        else:
+            assert r.cost_saved == 0.0
+            assert abs(r.full_cost_estimate - (t_cost + 5.0)) < 1e-6
+    st_b = se_b.stats()
+    assert st_b["early_exits"] == 2
+    assert st_b["speedup_x"] > 1.0
+    assert st_b["cost_saved_pct"] > 0.0

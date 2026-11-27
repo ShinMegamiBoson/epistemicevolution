@@ -170,3 +170,77 @@ def test_huber_resists_catastrophic_collapse_outlier() -> None:
     assert iv_hub.predicted > iv_ols.predicted + 2.0
     assert abs(iv_hub.predicted - 48.0) < 4.0
 
+
+def test_sparse_and_unbackfilled_keys_do_not_blind_surrogate() -> None:
+    """Zero-coverage, mid-calibration, noisy sparse, or disjoint keys must not collapse n_samples to 0."""
+    rng = random.Random(2026)
+
+    # 1. Well-covered strong feature + zero-coverage dynamic probe subkeys (topline_80k regression)
+    recs: list[EvaluationRecord] = []
+    for i in range(16):
+        x = rng.uniform(0.0, 10.0)
+        y = 30.0 + 6.0 * x + rng.gauss(0.0, 1.5)
+        recs.append(EvaluationRecord(f"c{i}", None, {"x": x}, {"x": x}, {}, y))
+
+    s_zero = ConformalSurrogate(["x", "dyn.a", "dyn.b"], score_bounds=(0.0, 100.0)).fit(recs)
+    assert s_zero.n_samples == 16
+    assert s_zero.feature_keys == ("x",)
+    assert s_zero.loo_r2 > 0.90
+    iv = s_zero.predict({"x": 2.0, "dyn.a": 0.5, "dyn.b": -1.0}, alpha=0.10)
+    assert abs(iv.predicted - 42.0) < 3.0
+    assert iv.ucb < 55.0
+
+    # Single unseen probe still honestly reports n_samples == 0 (needed by probe_leaderboard)
+    s_unseen = ConformalSurrogate(["dyn.a", "dyn.b"]).fit(recs)
+    assert s_unseen.n_samples == 0
+    assert s_unseen.loo_r2 == 0.0
+
+    # 2. Mid-calibration dynamic probe (only 3 labeled rows) must not collapse calibration to n=3
+    for i in range(3):
+        recs[i].features["dyn.a"] = rng.uniform(0.0, 1.0)
+        recs[i].features["dyn.b"] = rng.uniform(0.0, 1.0)
+    s_cal = ConformalSurrogate(["x", "dyn.a", "dyn.b"]).fit(recs)
+    assert s_cal.n_samples == 16
+    assert s_cal.feature_keys == ("x",)
+
+    # 3. Noisy unbackfilled probe with 8/20 coverage must not beat strong dense feature (20/20)
+    recs2: list[EvaluationRecord] = []
+    for i in range(20):
+        x = rng.uniform(0.0, 10.0)
+        y = 20.0 + 7.0 * x + rng.gauss(0.0, 1.5)
+        feats = {"x": x}
+        if i >= 12:
+            feats["dyn_noise"] = rng.uniform(-5.0, 5.0)
+        recs2.append(EvaluationRecord(f"n{i}", None, feats, {"x": x}, {}, y))
+    s_noisy = ConformalSurrogate(["x", "dyn_noise"]).fit(recs2)
+    assert s_noisy.n_samples == 20
+    assert s_noisy.feature_keys == ("x",)
+
+    # 4. Sharp unbackfilled probe with 9/20 coverage beats noisy dense proxy by > 0.05 LOO R^2
+    recs3: list[EvaluationRecord] = []
+    for i in range(20):
+        latent = rng.uniform(0.0, 10.0)
+        y = 20.0 + 7.0 * latent + rng.gauss(0.0, 1.0)
+        feats = {"weak": rng.uniform(0.0, 10.0)}
+        if i >= 11:
+            feats["sharp"] = latent
+        recs3.append(EvaluationRecord(f"s{i}", None, feats, dict(feats), {}, y))
+    s_sharp = ConformalSurrogate(["weak", "sharp"]).fit(recs3)
+    assert s_sharp.n_samples == 9
+    assert "sharp" in s_sharp.feature_keys
+    assert s_sharp.loo_r2 > 0.90
+
+    # 5. Completely disjoint probes across two halves of the archive pick the informative one
+    recs4: list[EvaluationRecord] = []
+    for i in range(24):
+        latent = rng.uniform(0.0, 10.0)
+        y = 20.0 + 7.0 * latent + rng.gauss(0.0, 1.0)
+        if i < 12:
+            feats = {"p_noise.a": rng.uniform(0.0, 1.0), "p_noise.b": rng.uniform(0.0, 1.0)}
+        else:
+            feats = {"p_sharp": latent}
+        recs4.append(EvaluationRecord(f"d{i}", None, feats, {}, {}, y))
+    s_disjoint = ConformalSurrogate(["p_noise.a", "p_noise.b", "p_sharp"]).fit(recs4)
+    assert s_disjoint.n_samples == 12
+    assert s_disjoint.feature_keys == ("p_sharp",)
+    assert s_disjoint.loo_r2 > 0.90
