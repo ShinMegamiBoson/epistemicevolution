@@ -22,6 +22,7 @@ class ProbeOutput:
     cost: float | None = None
     failed: bool = False
     fail_reason: str = ""
+    invalid: bool = False
     meta: dict[str, Any] = field(default_factory=dict)
 
 
@@ -52,6 +53,11 @@ class Probe:
     hard_min / hard_max:
         Optional deterministic safety bounds on the probe's primary scalar output. Violating a
         hard bound triggers an immediate early exit even during warmup (bypassing the surrogate).
+    is_validation:
+        If ``True``, marks this probe as a static/syntax/contract pre-flight validator. Failing
+        it records the candidate as ``invalid`` (unrunnable) rather than a valid candidate
+        pruned early, so broken candidates do not inflate ``early_exits``,
+        ``estimated_full_cost``, or ``speedup_x``.
     description:
         Short human/LLM-readable explanation included in partial ASI diagnostic summaries.
     """
@@ -64,6 +70,7 @@ class Probe:
     shard_weight: float | None = None
     hard_min: float | None = None
     hard_max: float | None = None
+    is_validation: bool = False
     description: str = ""
 
     def __post_init__(self) -> None:
@@ -100,7 +107,15 @@ class StepTrace:
     lcb: float | None = None
     ucb: float | None = None
     threshold: float | None = None
-    decision: Literal["continue", "early_exit", "early_accept", "audit_continue", "hard_exit", "complete"] = "continue"
+    decision: Literal[
+        "continue",
+        "early_exit",
+        "early_accept",
+        "audit_continue",
+        "hard_exit",
+        "invalid_exit",
+        "complete",
+    ] = "continue"
     reason: str = ""
 
 
@@ -145,10 +160,11 @@ class CascadeResult:
     probe_order: list[str]
     steps: list[StepTrace]
     meta: dict[str, Any] = field(default_factory=dict)
+    invalid: bool = False
 
     @property
     def is_full_eval(self) -> bool:
-        return self.score is not None and not self.exited_early and not self.accepted_early
+        return self.score is not None and not self.exited_early and not self.accepted_early and not self.invalid
 
     @property
     def best_score_estimate(self) -> float:
@@ -170,6 +186,7 @@ class CascadeResult:
             "exited_early": self.exited_early,
             "accepted_early": self.accepted_early,
             "hard_failed": self.hard_failed,
+            "invalid": self.invalid,
             "audited": self.audited,
             "would_have_exited_at": self.would_have_exited_at,
             "exit_stage": self.exit_stage,
@@ -213,6 +230,13 @@ class EvaluationRecord:
     audit_weight: float = 1.0
     would_have_exited_at: str | None = None
     hard_failed_probes: list[str] = field(default_factory=list)
+    accepted_early: bool = False
+    invalid: bool = False
+    full_cost_estimate: float | None = None
+    threshold: float | None = None
+    exit_stage: str | None = None
+    exit_reason: str = ""
+    probe_order: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -227,6 +251,13 @@ class EvaluationRecord:
             "audit_weight": self.audit_weight,
             "would_have_exited_at": self.would_have_exited_at,
             "hard_failed_probes": self.hard_failed_probes,
+            "accepted_early": self.accepted_early,
+            "invalid": self.invalid,
+            "full_cost_estimate": self.full_cost_estimate,
+            "threshold": self.threshold,
+            "exit_stage": self.exit_stage,
+            "exit_reason": self.exit_reason,
+            "probe_order": self.probe_order,
         }
 
     @classmethod
@@ -243,6 +274,15 @@ class EvaluationRecord:
             audit_weight=float(data.get("audit_weight", 1.0)),
             would_have_exited_at=data.get("would_have_exited_at"),
             hard_failed_probes=list(data.get("hard_failed_probes", [])),
+            accepted_early=bool(data.get("accepted_early", False)),
+            invalid=bool(data.get("invalid", False)),
+            full_cost_estimate=None
+            if data.get("full_cost_estimate") is None
+            else float(data["full_cost_estimate"]),
+            threshold=None if data.get("threshold") is None else float(data["threshold"]),
+            exit_stage=data.get("exit_stage"),
+            exit_reason=str(data.get("exit_reason", "")),
+            probe_order=list(data.get("probe_order", [])),
         )
 
 
@@ -255,6 +295,7 @@ def normalize_probe_output(probe_name: str, raw: Any) -> ProbeOutput:
             cost=raw.cost,
             failed=raw.failed,
             fail_reason=raw.fail_reason,
+            invalid=raw.invalid,
             meta=dict(raw.meta),
         )
     if isinstance(raw, (int, float)):

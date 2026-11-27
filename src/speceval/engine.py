@@ -36,6 +36,7 @@ class EvalSession:
     steps: list[StepTrace] = field(default_factory=list)
     total_cost: float = 0.0
     hard_failed: bool = False
+    invalid: bool = False
     hard_failed_probes: list[str] = field(default_factory=list)
     exited_early: bool = False
     accepted_early: bool = False
@@ -87,6 +88,8 @@ class SpecEval:
 
         # Validate DAG dependencies & target definition
         for p in self.probes.values():
+            if p.is_validation and (p.is_target or p.shard_weight is not None):
+                raise ValueError(f"Validation probe '{p.name}' cannot be a target or shard probe")
             for dep in p.depends_on:
                 if dep not in self.probes:
                     raise ValueError(f"Probe '{p.name}' depends on unknown probe '{dep}'")
@@ -286,6 +289,16 @@ class SpecEval:
         for n in self.probes:
             dfs(n)
 
+    def _full_cost_estimate_from_costs(self, measured: dict[str, float] | None = None) -> float:
+        """Estimate full required target/shard closure cost using measured costs where available."""
+        req = _required_target_closure(self.probes)
+        obs = measured or {}
+        return sum(
+            obs[name] if name in obs else self.cost_estimates[name]
+            for name in req
+            if name in obs or name in self.cost_estimates
+        )
+
     def _full_cost_estimate(self, state: ProbeState | None = None) -> float:
         """Estimate full target verification cost (required target/shard closure).
 
@@ -294,13 +307,7 @@ class SpecEval:
         required probes skipped by an early exit or early accept. This prevents lagging EMA
         estimates from fabricating savings on full evaluations or distorting variable-cost runs.
         """
-        req = _required_target_closure(self.probes)
-        measured = state.probe_costs if state is not None else {}
-        return sum(
-            measured[name] if name in measured else self.cost_estimates[name]
-            for name in req
-            if name in measured or name in self.cost_estimates
-        )
+        return self._full_cost_estimate_from_costs(state.probe_costs if state is not None else None)
 
     def _compute_target_score(self, state: ProbeState) -> float | None:
         shards = [p for p in self.probes.values() if p.shard_weight is not None]
@@ -361,11 +368,11 @@ class SpecEval:
             session._pending_action = act
             return act
 
-        # If a hard fail already fired, finish immediately
-        if session.hard_failed:
+        # If candidate was invalidated or a hard fail already fired, finish immediately
+        if session.invalid or session.hard_failed:
             act = StepAction(
                 kind="finish",
-                decision="hard_exit",
+                decision="invalid_exit" if session.invalid else "hard_exit",
                 reason=session.exit_reason,
                 predicted_score=session.last_pred,
                 lcb=session.last_lcb,
@@ -489,11 +496,6 @@ class SpecEval:
         )
         measured_cost = max(0.0, measured_cost)
 
-        # Online cost EMA update
-        if measured_cost > 0:
-            prev = self.cost_estimates[probe_name]
-            self.cost_estimates[probe_name] = (1.0 - self.cost_ema_alpha) * prev + self.cost_ema_alpha * measured_cost
-
         # Populate state features & scalar summary
         st = session.state
         if not st.completed_probes:
@@ -514,9 +516,11 @@ class SpecEval:
                 st.features[fkey] = v
         st.probe_scalars[probe_name] = scalar
 
-        # Check explicit hard failure or deterministic hard_min / hard_max bounds
+        # Check explicit invalidity, hard failure, or deterministic hard_min / hard_max bounds
         hard_reason = ""
-        if out.failed:
+        if out.invalid:
+            hard_reason = out.fail_reason or f"candidate invalidated by probe '{probe_name}'"
+        elif out.failed:
             hard_reason = out.fail_reason or f"probe '{probe_name}' reported hard failure"
         elif not math.isfinite(scalar):
             hard_reason = f"probe '{probe_name}' produced non-finite value {scalar}"
@@ -525,13 +529,30 @@ class SpecEval:
         elif probe.hard_max is not None and scalar > probe.hard_max:
             hard_reason = f"hard_max violated on '{probe_name}': {scalar:.4g} > {probe.hard_max:.4g}"
 
-        decision = "hard_exit" if hard_reason else "continue"
-        if hard_reason:
+        is_invalid = bool(out.invalid) or (bool(hard_reason) and probe.is_validation)
+
+        # Online cost EMA update (skip instant invalid/syntax crashes so probe cost priors stay honest)
+        if measured_cost > 0 and not is_invalid:
+            prev = self.cost_estimates[probe_name]
+            self.cost_estimates[probe_name] = (1.0 - self.cost_ema_alpha) * prev + self.cost_ema_alpha * measured_cost
+
+        if is_invalid:
+            decision = "invalid_exit"
+            session.invalid = True
+            session.hard_failed = True
+            session.exited_early = False
+            session.exit_stage = probe_name
+            session.exit_reason = hard_reason
+            session.hard_failed_probes.append(probe_name)
+        elif hard_reason:
+            decision = "hard_exit"
             session.hard_failed = True
             session.exited_early = True
             session.exit_stage = probe_name
             session.exit_reason = hard_reason
             session.hard_failed_probes.append(probe_name)
+        else:
+            decision = "continue"
 
         session.steps.append(
             StepTrace(
@@ -551,8 +572,13 @@ class SpecEval:
         session.finished = True
         st = session.state
         target_score = self._compute_target_score(st)
-        full_cost = self._full_cost_estimate(st)
-        cost_saved = max(0.0, full_cost - session.total_cost)
+        if session.invalid:
+            # Unrunnable/invalid candidates could not have completed full eval -> zero phantom savings
+            full_cost = session.total_cost
+            cost_saved = 0.0
+        else:
+            full_cost = self._full_cost_estimate(st)
+            cost_saved = max(0.0, full_cost - session.total_cost)
 
         # Horvitz-Thompson importance weight for audited exits so conformal quantiles stay shift-unbiased
         audit_rate = getattr(self.policy, "audit_rate", 0.0)
@@ -561,6 +587,7 @@ class SpecEval:
         else:
             audit_weight = 1.0
 
+        exit_reason = session.exit_reason or ("complete" if target_score is not None else "")
         rec = EvaluationRecord(
             candidate_id=st.candidate_id,
             context=st.context,
@@ -573,6 +600,13 @@ class SpecEval:
             audit_weight=audit_weight,
             would_have_exited_at=session.would_have_exited_at,
             hard_failed_probes=list(session.hard_failed_probes),
+            accepted_early=session.accepted_early,
+            invalid=session.invalid,
+            full_cost_estimate=full_cost,
+            threshold=session.last_tau,
+            exit_stage=session.exit_stage,
+            exit_reason=exit_reason,
+            probe_order=list(st.completed_probes),
         )
         self.records.append(rec)
         if target_score is not None:
@@ -591,10 +625,11 @@ class SpecEval:
             exited_early=session.exited_early,
             accepted_early=session.accepted_early,
             hard_failed=session.hard_failed,
+            invalid=session.invalid,
             audited=session.audited,
             would_have_exited_at=session.would_have_exited_at,
             exit_stage=session.exit_stage,
-            exit_reason=session.exit_reason or ("complete" if target_score is not None else ""),
+            exit_reason=exit_reason,
             total_cost=session.total_cost,
             full_cost_estimate=full_cost,
             cost_saved=cost_saved,
@@ -678,26 +713,113 @@ class SpecEval:
         """Format a CascadeResult as structured partial ASI for reflective LLM optimization."""
         return format_asi(result, probes=self.probes)
 
+    def _result_from_record(self, rec: EvaluationRecord) -> CascadeResult:
+        """Reconstruct a CascadeResult from an archived EvaluationRecord (for lossless resume)."""
+        total_cost = sum(float(v) for v in rec.probe_costs.values())
+        if rec.invalid:
+            full_cost = total_cost
+            cost_saved = 0.0
+        elif rec.full_cost_estimate is not None:
+            full_cost = float(rec.full_cost_estimate)
+            cost_saved = max(0.0, full_cost - total_cost)
+        else:
+            full_cost = self._full_cost_estimate_from_costs(rec.probe_costs)
+            cost_saved = max(0.0, full_cost - total_cost)
+
+        probe_order = list(rec.probe_order) if rec.probe_order else list(rec.probe_costs.keys())
+        hard_failed = bool(rec.hard_failed_probes) or rec.invalid
+        exit_stage = rec.exit_stage
+        if exit_stage is None:
+            if rec.hard_failed_probes:
+                exit_stage = rec.hard_failed_probes[-1]
+            elif (rec.exited_early or rec.accepted_early) and probe_order:
+                exit_stage = probe_order[-1]
+        exit_reason = rec.exit_reason or ("complete" if rec.target_score is not None else "")
+
+        return CascadeResult(
+            candidate_id=rec.candidate_id,
+            context=rec.context,
+            score=rec.target_score,
+            predicted_score=None,
+            lcb=None,
+            ucb=None,
+            threshold=rec.threshold,
+            exited_early=rec.exited_early and not rec.invalid,
+            accepted_early=rec.accepted_early,
+            hard_failed=hard_failed,
+            invalid=rec.invalid,
+            audited=rec.audited,
+            would_have_exited_at=rec.would_have_exited_at,
+            exit_stage=exit_stage,
+            exit_reason=exit_reason,
+            total_cost=total_cost,
+            full_cost_estimate=full_cost,
+            cost_saved=cost_saved,
+            features=dict(rec.features),
+            probe_scalars=dict(rec.probe_scalars),
+            probe_order=probe_order,
+            steps=[],
+            meta={},
+        )
+
+    def add_record(
+        self,
+        rec: EvaluationRecord,
+        *,
+        include_in_stats: bool = True,
+        update_costs: bool = False,
+    ) -> CascadeResult:
+        """Ingest a historical EvaluationRecord cleanly into both archive and live stats."""
+        if update_costs and not rec.invalid:
+            for pname, c in rec.probe_costs.items():
+                if pname in self.cost_estimates and c > 0:
+                    prev = self.cost_estimates[pname]
+                    self.cost_estimates[pname] = (1.0 - self.cost_ema_alpha) * prev + self.cost_ema_alpha * float(c)
+        self.records.append(rec)
+        res = self._result_from_record(rec)
+        if include_in_stats:
+            self.results.append(res)
+            if res.probe_order:
+                self._first_probe_counts[rec.context or "default"][res.probe_order[0]] += 1
+        return res
+
     def stats(self) -> dict[str, Any]:
-        """Return live efficiency, speedup, audit calibration, and learned probe-order statistics."""
-        n_total = len(self.results)
-        n_early = sum(1 for r in self.results if r.exited_early)
-        n_accept = sum(1 for r in self.results if r.accepted_early)
+        """Return live efficiency, speedup, audit calibration, and learned probe-order statistics.
+
+        Invalid/errored candidates (from ``Probe(is_validation=True)`` or ``ProbeOutput(invalid=True)``)
+        are reported separately under ``invalid_candidates`` and excluded from ``early_exits``,
+        ``estimated_full_cost``, and ``speedup_x`` so broken code cannot inflate speedup metrics.
+        """
+        valid_results = [r for r in self.results if not r.invalid]
+        invalid_results = [r for r in self.results if r.invalid]
+        n_total = len(valid_results)
+        n_early = sum(1 for r in valid_results if r.exited_early)
+        n_conformal = sum(1 for r in valid_results if r.exited_early and not r.hard_failed)
+        n_hard_gate = sum(1 for r in valid_results if r.exited_early and r.hard_failed)
+        n_accept = sum(1 for r in valid_results if r.accepted_early)
         n_hard = sum(1 for r in self.results if r.hard_failed)
-        audited = [r for r in self.results if r.audited and r.score is not None and r.threshold is not None]
+        n_invalid = len(invalid_results)
+        audited = [r for r in valid_results if r.audited and r.score is not None and r.threshold is not None]
         audit_fn = sum(1 for r in audited if r.score >= r.threshold)  # type: ignore[operator]
-        tot_cost = sum(r.total_cost for r in self.results)
-        est_full = sum(r.full_cost_estimate for r in self.results)
+        tot_cost = sum(r.total_cost for r in valid_results)
+        est_full = sum(r.full_cost_estimate for r in valid_results)
+        invalid_cost = sum(r.total_cost for r in invalid_results)
         speedup = (est_full / tot_cost) if tot_cost > 0 else 1.0
         saved_pct = (100.0 * (est_full - tot_cost) / est_full) if est_full > 0 else 0.0
 
         return {
             "total_evaluated": n_total,
-            "full_evaluations": sum(1 for r in self.results if r.is_full_eval),
+            "full_evaluations": sum(1 for r in valid_results if r.is_full_eval),
             "early_exits": n_early,
+            "conformal_exits": n_conformal,
+            "hard_gate_exits": n_hard_gate,
             "early_exit_rate_pct": round(100.0 * n_early / max(1, n_total), 2),
             "early_accepts": n_accept,
             "hard_failures": n_hard,
+            "invalid_candidates": n_invalid,
+            "invalid_cost": round(invalid_cost, 4),
+            "archive_records": len(self.records),
+            "uncounted_archive_records": max(0, len(self.records) - len(self.results)),
             "audited_exits": len(audited),
             "audit_false_negatives": audit_fn,
             "empirical_audit_fnr": round(audit_fn / len(audited), 4) if audited else None,
@@ -723,9 +845,17 @@ class SpecEval:
         cls,
         path: str | Path,
         probes: Sequence[Probe],
+        *,
+        include_in_stats: bool = True,
         **kwargs: Any,
     ) -> SpecEval:
-        """Restore a SpecEval engine from a saved JSONL ledger."""
+        """Restore a SpecEval engine from a saved JSONL ledger.
+
+        By default (``include_in_stats=True``), restored records also repopulate ``self.results``
+        and ``first_probe_by_context`` so resumed runs report honest cumulative ``stats()``
+        (including warmup runs). Pass ``include_in_stats=False`` when preloading a warm archive
+        from a separate earlier experiment and tracking only the new session's ``stats()``.
+        """
         engine = cls(probes=probes, **kwargs)
         p = Path(path)
         if not p.exists():
@@ -739,5 +869,6 @@ class SpecEval:
                     if k in engine.cost_estimates:
                         engine.cost_estimates[k] = float(v)
                 continue
-            engine.records.append(EvaluationRecord.from_dict(obj))
+            rec = EvaluationRecord.from_dict(obj)
+            engine.add_record(rec, include_in_stats=include_in_stats, update_costs=False)
         return engine

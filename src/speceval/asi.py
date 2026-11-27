@@ -22,7 +22,9 @@ def format_asi(
     """Render a compact, LLM-friendly Actionable Side Information block for one CascadeResult."""
     lines: list[str] = []
     ctx_tag = f" context={result.context}" if result.context else ""
-    if result.exited_early:
+    if result.invalid:
+        status = f"INVALID at '{result.exit_stage}'"
+    elif result.exited_early:
         status = f"EARLY_EXIT at '{result.exit_stage}' (saved {result.cost_saved:.2f} cost units)"
     elif result.accepted_early:
         status = f"EARLY_ACCEPT at '{result.exit_stage}' (saved {result.cost_saved:.2f} cost units)"
@@ -72,7 +74,11 @@ def format_batch_asi(results: Sequence[CascadeResult], *, max_items: int = 8) ->
     ordered = sorted(results, key=lambda r: r.best_score_estimate, reverse=True)
     lines: list[str] = []
     for r in ordered[:max_items]:
-        tag = f"EXIT@{r.exit_stage}" if r.exited_early else ("ACC@" + str(r.exit_stage) if r.accepted_early else "FULL")
+        tag = (
+            f"INVALID@{r.exit_stage}"
+            if r.invalid
+            else (f"EXIT@{r.exit_stage}" if r.exited_early else ("ACC@" + str(r.exit_stage) if r.accepted_early else "FULL"))
+        )
         sc = f"{r.score:.4g}" if r.score is not None else f"~{r.predicted_score:.4g} (UCB={r.ucb:.4g})" if r.predicted_score is not None else "N/A"
         lines.append(
             f"- {r.candidate_id} [{r.context or 'default'}] {tag} score={sc} "

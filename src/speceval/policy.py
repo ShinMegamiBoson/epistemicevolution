@@ -416,7 +416,7 @@ class AdaptiveVOIPolicy:
         next_active = next_surr.feature_keys if next_surr.n_samples >= 4 else ()
         next_has_probe = any(k == probe.name or k.startswith(f"{probe.name}.") for k in next_active)
         for r in full_records:
-            if r.target_score is None:
+            if r.target_score is None or r.invalid:
                 continue
             probe_observed = probe.name in r.probe_scalars or probe.name in r.hard_failed_probes
             has_next = bool(next_active) and all(
@@ -467,7 +467,7 @@ class AdaptiveVOIPolicy:
 
         # 2. Also count early hard-bound failures on `probe` (which never ran target)
         for r in all_records:
-            if r.target_score is not None:
+            if r.target_score is not None or r.invalid:
                 continue
             if probe.name in r.hard_failed_probes:
                 w = float(r.audit_weight)

@@ -443,3 +443,108 @@ def test_full_cost_accounting_no_phantom_savings_and_variable_cost_honesty() -> 
     assert st_b["early_exits"] == 2
     assert st_b["speedup_x"] > 1.0
     assert st_b["cost_saved_pct"] > 0.0
+
+
+def test_validation_and_invalid_candidates_do_not_inflate_savings(tmp_path: Path) -> None:
+    """Syntax/contract failures must be tracked as invalid, not as early-exit speedup savings."""
+    # A. Probe(is_validation=True): failing contract crashes must book 0 savings and speedup_x == 1.0
+    probes_a = [
+        Probe(
+            "contract",
+            fn=lambda c, _: ProbeOutput({"contract": 1.0 if c["valid"] else 0.0}, cost=0.05 if not c["valid"] else 5.0),
+            cost_prior=5.0,
+            hard_min=0.5,
+            is_validation=True,
+        ),
+        Probe(
+            "target",
+            fn=lambda c, _: ProbeOutput({"target": c["score"]}, cost=95.0),
+            cost_prior=95.0,
+            is_target=True,
+            depends_on=("contract",),
+        ),
+    ]
+    se_a = SpecEval(probes_a, min_warmup=99, audit_rate=0.0, seed=0)
+    for i in range(6):
+        r_ok = se_a.evaluate({"valid": True, "score": 55.0 + i}, candidate_id=f"ok_{i}")
+        assert not r_ok.invalid and not r_ok.exited_early and r_ok.cost_saved == 0.0
+    for i in range(5):
+        r_bad = se_a.evaluate({"valid": False, "score": 0.0}, candidate_id=f"bad_{i}")
+        assert r_bad.invalid and r_bad.hard_failed
+        assert not r_bad.exited_early
+        assert r_bad.cost_saved == 0.0
+        assert abs(r_bad.full_cost_estimate - r_bad.total_cost) < 1e-9
+        assert "INVALID" in se_a.format_asi(r_bad)
+
+    st_a = se_a.stats()
+    assert st_a["total_evaluated"] == 6
+    assert st_a["full_evaluations"] == 6
+    assert st_a["early_exits"] == 0
+    assert st_a["conformal_exits"] == 0
+    assert st_a["hard_gate_exits"] == 0
+    assert st_a["invalid_candidates"] == 5
+    assert abs(st_a["invalid_cost"] - 0.25) < 1e-6
+    assert abs(st_a["speedup_x"] - 1.0) < 1e-9
+    assert abs(st_a["cost_saved_pct"]) < 1e-9
+    # Instant 0.05s invalid crashes must not drag down valid contract cost EMA (5.0s)
+    assert abs(se_a.cost_estimates["contract"] - 5.0) < 1e-6
+
+    # B. Mixed probe (AST crash -> invalid=True; slow-kernel timeout -> failed=True, invalid=False)
+    def _mixed_contract(c: dict[str, object], _st: object) -> ProbeOutput:
+        if c["kind"] == "ast_crash":
+            return ProbeOutput({"contract": 0.0}, cost=0.01, failed=True, invalid=True, fail_reason="Forbidden call")
+        if c["kind"] == "timeout":
+            return ProbeOutput({"contract": 0.0}, cost=15.0, failed=True, invalid=False, fail_reason="Too slow >12s")
+        return ProbeOutput({"contract": 1.0}, cost=5.0)
+
+    probes_b = [
+        Probe("contract", fn=_mixed_contract, cost_prior=5.0, hard_min=0.5),
+        Probe("s1", fn=lambda c, _: ProbeOutput({"s1": float(c["s1"])}, cost=20.0), cost_prior=20.0, shard_weight=0.5, depends_on=("contract",)),
+        Probe("s2", fn=lambda c, _: ProbeOutput({"s2": float(c["s2"])}, cost=80.0), cost_prior=80.0, shard_weight=0.5, depends_on=("s1",)),
+    ]
+    se_b = SpecEval(probes_b, min_warmup=6, audit_rate=0.0, alpha=0.10, score_bounds=(0.0, 100.0), seed=0)
+    for i in range(6):
+        base = 80.0 if i < 3 else 50.0
+        se_b.evaluate({"kind": "ok", "s1": base, "s2": base}, candidate_id=f"w{i}")
+    r_ast = se_b.evaluate({"kind": "ast_crash", "s1": 0.0, "s2": 0.0}, candidate_id="ast_1")
+    r_to = se_b.evaluate({"kind": "timeout", "s1": 0.0, "s2": 0.0}, candidate_id="to_1")
+    r_conf = se_b.evaluate({"kind": "ok", "s1": 20.0, "s2": 20.0}, candidate_id="dud_1")
+
+    assert r_ast.invalid and not r_ast.exited_early and r_ast.cost_saved == 0.0
+    assert not r_to.invalid and r_to.hard_failed and r_to.exited_early and r_to.cost_saved > 80.0
+    assert not r_conf.invalid and not r_conf.hard_failed and r_conf.exited_early and r_conf.exit_stage == "s1"
+
+    st_b = se_b.stats()
+    assert st_b["total_evaluated"] == 8  # 6 warmup + 1 timeout + 1 conformal (AST excluded!)
+    assert st_b["invalid_candidates"] == 1
+    assert st_b["early_exits"] == 2
+    assert st_b["conformal_exits"] == 1
+    assert st_b["hard_gate_exits"] == 1
+
+    # C. Lossless save/load resume preserves full stats (warmup + exits + invalid + audits)
+    ledger = tmp_path / "mixed_ledger.jsonl"
+    se_b.save(ledger)
+    resumed = SpecEval.load(ledger, probes=probes_b, min_warmup=6, audit_rate=0.0, alpha=0.10, score_bounds=(0.0, 100.0), seed=0)
+    st_res = resumed.stats()
+    for key in (
+        "total_evaluated",
+        "full_evaluations",
+        "early_exits",
+        "conformal_exits",
+        "hard_gate_exits",
+        "invalid_candidates",
+        "archive_records",
+        "uncounted_archive_records",
+        "total_cost",
+        "estimated_full_cost",
+        "speedup_x",
+        "cost_saved_pct",
+    ):
+        assert st_res[key] == st_b[key], f"Mismatch on {key}: resumed={st_res[key]} vs live={st_b[key]}"
+
+    # Warm-start load with include_in_stats=False keeps archive for conformal warmup without counting prior session in stats
+    warm_only = SpecEval.load(ledger, probes=probes_b, include_in_stats=False, min_warmup=6, audit_rate=0.0, alpha=0.10, score_bounds=(0.0, 100.0), seed=0)
+    assert len(warm_only.records) == len(se_b.records)
+    assert warm_only.stats()["total_evaluated"] == 0
+    assert warm_only.stats()["archive_records"] == len(se_b.records)
+    assert warm_only.stats()["uncounted_archive_records"] == len(se_b.records)

@@ -100,6 +100,7 @@ def replay_archive(
                 shard_weight=p.shard_weight,
                 hard_min=p.hard_min,
                 hard_max=p.hard_max,
+                is_validation=p.is_validation,
                 description=p.description,
             )
         )
