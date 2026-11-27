@@ -248,6 +248,7 @@ class EvaluationRecord:
     exit_stage: str | None = None
     exit_reason: str = ""
     probe_order: list[str] = field(default_factory=list)
+    in_sample_probes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -269,6 +270,7 @@ class EvaluationRecord:
             "exit_stage": self.exit_stage,
             "exit_reason": self.exit_reason,
             "probe_order": self.probe_order,
+            "in_sample_probes": self.in_sample_probes,
         }
 
     @classmethod
@@ -294,6 +296,7 @@ class EvaluationRecord:
             exit_stage=data.get("exit_stage"),
             exit_reason=str(data.get("exit_reason", "")),
             probe_order=list(data.get("probe_order", [])),
+            in_sample_probes=list(data.get("in_sample_probes", [])),
         )
 
 

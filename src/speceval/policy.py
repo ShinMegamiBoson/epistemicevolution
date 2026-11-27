@@ -46,7 +46,7 @@ class ThresholdSpec:
             [
                 float(r.target_score)
                 for r in records
-                if r.target_score is not None and math.isfinite(r.target_score)
+                if not r.invalid and r.target_score is not None and math.isfinite(r.target_score)
             ],
             reverse=True,
         )
@@ -137,7 +137,7 @@ def _feature_keys_for_probes(
         if k in p_set or prefix in p_set:
             keys.add(k)
     for r in records:
-        if r.target_score is None:
+        if r.invalid or r.target_score is None:
             continue
         for k in r.features:
             prefix = k.split(".", 1)[0]
@@ -275,7 +275,7 @@ class FixedCascadePolicy:
         # Optional conformal exit (skipped immediately after gate_only / validation probes)
         interval = None
         tau = self.threshold.resolve(records)
-        full_recs = [r for r in records if r.target_score is not None]
+        full_recs = [r for r in records if not r.invalid and r.target_score is not None]
         last_probe = probes.get(state.completed_probes[-1]) if state.completed_probes else None
         last_is_gate = last_probe is not None and (last_probe.gate_only or last_probe.is_validation)
         if (
@@ -578,7 +578,7 @@ class AdaptiveVOIPolicy:
                 False,
             )
 
-        full_recs = [r for r in records if r.target_score is not None]
+        full_recs = [r for r in records if not r.invalid and r.target_score is not None]
         n_full = len(full_recs)
         tau = self.threshold.resolve(full_recs)
         done_set = set(state.completed_probes)
@@ -610,11 +610,11 @@ class AdaptiveVOIPolicy:
         cur_keys = _feature_keys_for_probes(state.completed_probes, full_recs, state, probes=probes)
         cur_surr: ConformalSurrogate | None = None
         cur_global_r2 = 0.0
+        det_bounds = _shard_deterministic_bounds(state, probes, self.score_bounds)
         interval: PredictionInterval | None = None
         if cur_keys:
             cur_surr = self._select_surrogate(cur_keys, full_recs, state.context)
             cur_global_r2 = self._fit_surrogate(cur_keys, full_recs).loo_r2
-            det_bounds = _shard_deterministic_bounds(state, probes, self.score_bounds)
             interval = cur_surr.predict(state.features, alpha=self.alpha, hard_bounds=det_bounds)
 
         seen_contexts = {r.context for r in full_recs if r.context is not None}
@@ -633,9 +633,11 @@ class AdaptiveVOIPolicy:
         last_is_gate = last_probe is not None and (last_probe.gate_only or last_probe.is_validation)
 
         # 1. Early-exit check (Studentized conformal UCB < tau, gated on minimum surrogate LOO R^2
-        # so weakly correlated probes cannot trigger outlier-driven false kills; skipped after gate_only probes)
+        # so weakly correlated probes cannot trigger outlier-driven false kills; skipped after gate_only
+        # probes. Only deterministic shard impossibility bypasses min_surrogate_r2.)
+        det_impossible = det_bounds is not None and det_bounds[1] < tau
         surrogate_trusted = interval is not None and (
-            interval.loo_r2 >= self.min_surrogate_r2 or has_direct_shard
+            (interval.n_samples >= 4 and interval.loo_r2 >= self.min_surrogate_r2) or det_impossible
         )
         if (
             interval is not None
@@ -645,7 +647,7 @@ class AdaptiveVOIPolicy:
             and not is_new_ctx
             and interval.ucb < tau
         ):
-            if self.audit_rate > 0.0 and rng.random() < self.audit_rate:
+            if not det_impossible and self.audit_rate > 0.0 and rng.random() < self.audit_rate:
                 # Audit coin landed heads: keep evaluating to calibrate empirical FNR!
                 triggered_audit = True
             else:

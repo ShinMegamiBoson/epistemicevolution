@@ -55,6 +55,7 @@ class ConformalSurrogate:
         robust_huber: bool = True,
         huber_k: float = 2.5,
         prune_noisy_features: bool = True,
+        exclude_in_sample: bool = True,
     ) -> None:
         self.requested_feature_keys: tuple[str, ...] = tuple(sorted(set(feature_keys)))
         self.feature_keys: tuple[str, ...] = self.requested_feature_keys
@@ -65,6 +66,7 @@ class ConformalSurrogate:
         self.robust_huber = bool(robust_huber)
         self.huber_k = float(huber_k)
         self.prune_noisy_features = bool(prune_noisy_features)
+        self.exclude_in_sample = bool(exclude_in_sample)
 
         self.n_samples: int = 0
         self.means: list[float] = []
@@ -120,76 +122,109 @@ class ConformalSurrogate:
 
         raw_cols: list[list[float]] = [[float(r.features[k]) for r in usable] for k in keys]
 
-        # Optional Y-Huber + X-Mallows IRLS sample weights (downweights catastrophic collapse outliers
-        # in BOTH y-space and X-space when standardizing, fitting beta, and selecting lambda/LOO R^2,
-        # while keeping EXACT unclipped y_i and residuals for finite-sample conformal quantile calibration!).
-        irls_w = [1.0] * n
-        mad_y = 0.0
-        if self.robust_huber and n >= 8 and p > 0:
-            ys_sorted = sorted(ys)
-            y_med = ys_sorted[n // 2]
-            abs_dev = sorted(abs(y - y_med) for y in ys)
-            mad_y = abs_dev[n // 2] * 1.4826
-            w_y = [1.0] * n
-            if mad_y > 1e-6:
-                thresh_y = self.huber_k * mad_y
-                w_y = [1.0 if abs(y - y_med) <= thresh_y else (thresh_y / abs(y - y_med)) for y in ys]
+        # Optional Schweppe/Huber-Mallows IRLS sample weights (downweights true residual/leverage
+        # outliers when standardizing, fitting beta, and selecting lambda/LOO R^2, while preserving
+        # genuine inlier duds in winner-heavy truncated archives AND keeping exact unclipped y_i
+        # and residuals for finite-sample conformal quantile calibration!).
+        def _robust_scale(vals: Sequence[float]) -> tuple[float, float]:
+            s = sorted(vals)
+            m = len(s)
+            med = s[m // 2]
+            mad = sorted(abs(v - med) for v in s)[m // 2] * 1.4826
+            iqr_s = (s[(3 * m) // 4] - s[m // 4]) / 1.349
+            return med, max(mad, iqr_s)
 
-            # Mallows X-space MAD-Huber weights: protect scaling, Ridge slope, and LOO R^2 from
-            # extreme leverage points while leaving discrete/binary columns (MAD == 0) untouched.
-            col_meds: list[float] = []
-            col_mads: list[float] = []
+        def _weighted_design(
+            wts: Sequence[float],
+        ) -> tuple[list[float], list[float], list[list[float]], list[list[float]], list[float], float]:
+            ws_tot = max(sum(wts), 1e-12)
+            ms: list[float] = []
+            sds: list[float] = []
             for col in raw_cols:
-                cs = sorted(col)
-                cm = cs[n // 2]
-                cmad = sorted(abs(v - cm) for v in col)[n // 2] * 1.4826
-                col_meds.append(cm)
-                col_mads.append(cmad)
+                mu = sum(rw * v for rw, v in zip(wts, col)) / ws_tot
+                var = sum(rw * (v - mu) ** 2 for rw, v in zip(wts, col)) / ws_tot
+                ms.append(mu)
+                sds.append(math.sqrt(var) if var > 1e-12 else 1.0)
+            X_mat = [self._encode_row_with(r.features, keys, ms, sds) for r in usable]
+            d_dim = p + 1
+            xtx = [[0.0] * d_dim for _ in range(d_dim)]
+            xty = [0.0] * d_dim
+            for row, y_val, rw in zip(X_mat, ys, wts):
+                for i in range(d_dim):
+                    ri = row[i] * rw
+                    xty[i] += ri * y_val
+                    for j in range(i, d_dim):
+                        xtx[i][j] += ri * row[j]
+            for i in range(d_dim):
+                for j in range(i):
+                    xtx[i][j] = xtx[j][i]
+            return ms, sds, X_mat, xtx, xty, ws_tot
 
+        irls_w = [1.0] * n
+        scale_y = 0.0
+        if self.robust_huber and n >= 8 and p > 0:
+            y_med, scale_y = _robust_scale(ys)
+            w_y0 = [1.0] * n
+            if scale_y > 1e-6:
+                thresh_y = self.huber_k * scale_y
+                w_y0 = [1.0 if abs(y - y_med) <= thresh_y else (thresh_y / abs(y - y_med)) for y in ys]
+
+            # Mallows X-space robust scale weights (leaves discrete/binary columns untouched)
+            col_stats = [_robust_scale(col) for col in raw_cols]
             thresh_x = max(self.huber_k, 3.0)
             w_x = [1.0] * n
-            active_dims = sum(1 for cmad in col_mads if cmad > 1e-6)
+            active_dims = sum(1 for _, sc in col_stats if sc > 1e-6)
             if active_dims > 0:
                 for i in range(n):
                     sq = 0.0
                     for j in range(p):
-                        if col_mads[j] > 1e-6:
-                            z = abs(raw_cols[j][i] - col_meds[j]) / col_mads[j]
+                        cm, csc = col_stats[j]
+                        if csc > 1e-6:
+                            z = abs(raw_cols[j][i] - cm) / csc
                             sq += z * z
                     rx = math.sqrt(sq / active_dims)
                     if rx > thresh_x:
                         w_x[i] = (thresh_x / rx) ** 2
 
-            irls_w = [max(1e-4, wy * wx) for wy, wx in zip(w_y, w_x)]
+            w0 = [max(1e-4, wy * wx) for wy, wx in zip(w_y0, w_x)]
+            # 1-step Schweppe residual IRLS: fit robust seed beta, then restore weight 1.0 to
+            # genuine regression inliers (e.g. warmup duds in winner-heavy truncated archives)
+            # while keeping true residual + leverage outliers downweighted.
+            _, _, X0, XtX0, Xty0, _ = _weighted_design(w0)
+            lam0 = min(self.ridge_grid) if self.ridge_grid else 0.1
+            A0 = [row[:] for row in XtX0]
+            A0[0][0] += 1e-8
+            for j in range(1, p + 1):
+                A0[j][j] += lam0
+            beta0 = cholesky_solve(cholesky_decompose(A0), Xty0)
+            res0 = [y - sum(b * x for b, x in zip(beta0, row)) for row, y in zip(X0, ys)]
+            _, scale_r = _robust_scale(res0)
+            scale_r = max(scale_r, 0.05 * scale_y) if scale_y > 1e-6 else scale_r
+            if scale_r > 1e-6:
+                thresh_r = self.huber_k * scale_r
+                irls_w = [
+                    1.0 if abs(res) <= thresh_r else max(1e-4, (thresh_r / abs(res)) * wx)
+                    for res, wx in zip(res0, w_x)
+                ]
+            else:
+                irls_w = w0
 
-        w_sum = sum(irls_w)
-        means: list[float] = []
-        stds: list[float] = []
-        for col in raw_cols:
-            mu = sum(rw * v for rw, v in zip(irls_w, col)) / max(w_sum, 1e-12)
-            var = sum(rw * (v - mu) ** 2 for rw, v in zip(irls_w, col)) / max(w_sum, 1e-12)
-            sd = math.sqrt(var) if var > 1e-12 else 1.0
-            means.append(mu)
-            stds.append(sd)
-
-        X = [self._encode_row_with(r.features, keys, means, stds) for r in usable]
+        means, stds, X, XtX, Xty, w_sum = _weighted_design(irls_w)
         d = p + 1
 
-        XtX = [[0.0] * d for _ in range(d)]
-        Xty = [0.0] * d
-        for row, y, rw in zip(X, ys, irls_w):
-            for i in range(d):
-                ri = row[i] * rw
-                Xty[i] += ri * y
-                for j in range(i, d):
-                    XtX[i][j] += ri * row[j]
-        for i in range(d):
-            for j in range(i):
-                XtX[i][j] = XtX[j][i]
-
         y_wmean = sum(rw * y for rw, y in zip(irls_w, ys)) / max(w_sum, 1e-12)
-        ss_tot_w = sum(rw * (y - y_wmean) ** 2 for rw, y in zip(irls_w, ys))
-        err_cap = max(3.5 * mad_y, 1e-6) if (self.robust_huber and mad_y > 1e-6) else float("inf")
+        err_cap = max(3.5 * scale_y, 1e-6) if (self.robust_huber and scale_y > 1e-6) else float("inf")
+        # Bounded-influence LOO R^2 weights: scale extreme residual outliers identically in BOTH
+        # ss_tot_w and loo_errs_sq_w so one crash outlier can neither inflate constant/noise probes
+        # nor swamp healthy signal probes, while keeping regression inliers at full weight 1.0.
+        r2_w: list[float] = []
+        ss_tot_w = 0.0
+        for y, rw in zip(ys, irls_w):
+            dev = abs(y - y_wmean)
+            ew = rw * (err_cap / dev) ** 2 if (rw < 0.5 and dev > err_cap) else rw
+            r2_w.append(ew)
+            ss_tot_w += ew * dev * dev
+        r2_w_sum = sum(r2_w)
 
         best_mse = float("inf")
         best_state: tuple[float, list[float], list[list[float]], list[float], float] | None = None
@@ -205,14 +240,20 @@ class ConformalSurrogate:
 
             loo_errs_sq_w = 0.0
             std_resids: list[float] = []
-            for row, y, rw in zip(X, ys, irls_w):
+            for row, y, rw, ew in zip(X, ys, irls_w, r2_w):
                 yhat = sum(b * x for b, x in zip(beta, row))
                 h_ii = min(0.95, max(0.0, rw * quad_form(row, A_inv)))
                 denom = max(0.05, 1.0 - h_ii)
                 loo_err = (y - yhat) / denom
-                # Cap extreme-leverage LOO residual only in robust lambda/R^2 scoring; std_resids stays unclipped!
-                score_err = max(-err_cap, min(err_cap, loo_err)) if rw < 0.5 else loo_err
-                loo_errs_sq_w += rw * score_err * score_err
+                # Cap extreme-leverage extrapolation blowups in robust lambda/R^2 scoring without ever
+                # capping below |y - y_wmean| (which would inflate R^2 on constant/zero-signal probes);
+                # std_resids stays unclipped for exact conformal calibration!
+                if rw < 0.5:
+                    point_cap = max(err_cap, abs(y - y_wmean))
+                    score_err = max(-point_cap, min(point_cap, loo_err))
+                else:
+                    score_err = loo_err
+                loo_errs_sq_w += ew * score_err * score_err
                 if self.use_leverage_scaling:
                     # Exact LOO predictive std scale: sqrt(1 + q_i / (1 - rw * q_i))
                     q_i = max(0.0, quad_form(row, A_inv))
@@ -221,7 +262,7 @@ class ConformalSurrogate:
                 else:
                     std_resids.append(loo_err)
 
-            mse = loo_errs_sq_w / max(w_sum, 1e-12)
+            mse = loo_errs_sq_w / max(r2_w_sum, 1e-12)
             if mse < best_mse:
                 best_mse = mse
                 r2 = 0.0 if ss_tot_w <= 1e-12 else max(0.0, min(1.0, 1.0 - loo_errs_sq_w / ss_tot_w))
@@ -284,7 +325,11 @@ class ConformalSurrogate:
         self.sample_weights = []
         self.y_mean = 0.0
 
-        labeled = [r for r in records if r.target_score is not None and math.isfinite(r.target_score)]
+        labeled = [
+            r
+            for r in records
+            if not r.invalid and r.target_score is not None and math.isfinite(r.target_score)
+        ]
         if not labeled:
             return self
 
@@ -293,8 +338,16 @@ class ConformalSurrogate:
 
         key_idxs: dict[str, frozenset[int]] = {}
         for k in self.requested_feature_keys:
+            probe_prefix = k.split(".", 1)[0]
             idxs = frozenset(
-                i for i, r in enumerate(labeled) if k in r.features and math.isfinite(r.features[k])
+                i
+                for i, r in enumerate(labeled)
+                if k in r.features
+                and math.isfinite(r.features[k])
+                and (
+                    not self.exclude_in_sample
+                    or (k not in r.in_sample_probes and probe_prefix not in r.in_sample_probes)
+                )
             )
             if idxs:
                 key_idxs[k] = idxs

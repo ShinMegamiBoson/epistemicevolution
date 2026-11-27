@@ -301,3 +301,78 @@ def test_noisy_feature_pruning_drops_superseded_probe_and_keeps_complementary() 
     s_comp = ConformalSurrogate(["a", "b"], prune_noisy_features=True).fit(recs_comp)
     assert s_comp.feature_keys == ("a", "b")
     assert s_comp.loo_r2 > 0.95
+
+
+def test_huber_loo_r2_is_zero_for_constant_and_noise_probes_under_outliers() -> None:
+    """Downweighted y-outliers (crash sentinels or skewed seed tails) must not inflate LOO R^2
+    on constant or zero-signal probes (regression for bench_speceval_v1 & Sentinel-2B)."""
+    rng = random.Random(20261127)
+
+    # 1. Single catastrophic y-outlier (-362.37) alongside 31 healthy points in [54, 62]
+    recs_crash: list[EvaluationRecord] = []
+    for i in range(31):
+        y = 58.0 + rng.gauss(0.0, 2.0)
+        recs_crash.append(
+            EvaluationRecord(
+                f"pg_{i:02d}",
+                None,
+                {"contract": 1.0, "noise": rng.gauss(0.0, 1.0), "signal": y + rng.gauss(0.0, 0.8)},
+                {"contract": 1.0, "noise": 0.0, "signal": y},
+                {},
+                y,
+            )
+        )
+    recs_crash.append(
+        EvaluationRecord(
+            "pg_crash",
+            None,
+            {"contract": 1.0, "noise": 0.2, "signal": 60.0},
+            {"contract": 1.0, "noise": 0.2, "signal": 60.0},
+            {},
+            -362.37,
+        )
+    )
+    assert ConformalSurrogate(["contract"], robust_huber=True).fit(recs_crash).loo_r2 == 0.0
+    assert ConformalSurrogate(["noise"], robust_huber=True).fit(recs_crash).loo_r2 < 0.05
+    assert ConformalSurrogate(["signal"], robust_huber=True).fit(recs_crash).loo_r2 > 0.70
+
+    # 2. Clean skewed seed tail (mirrors Sentinel-2B: 4 weak seeds in [22, 43] + 26 strong in [47, 53])
+    ys_skew = [22.14, 32.51, 37.0, 43.27] + [47.0 + 6.3 * (i / 25.0) for i in range(26)]
+    recs_skew = [
+        EvaluationRecord(
+            f"s_{i:02d}",
+            None,
+            {"validate": 1.0, "shard_fast": y + 1.5 + rng.gauss(0.0, 0.4)},
+            {"validate": 1.0, "shard_fast": y + 1.5},
+            {},
+            y,
+        )
+        for i, y in enumerate(ys_skew)
+    ]
+    assert ConformalSurrogate(["validate"], robust_huber=True).fit(recs_skew).loo_r2 == 0.0
+    assert ConformalSurrogate(["shard_fast"], robust_huber=True).fit(recs_skew).loo_r2 > 0.80
+
+    # 3. Winner-heavy truncated archive (16 winners + 4 genuine linear duds): Schweppe IRLS keeps
+    #    regression-inlier duds at full weight so LOO R^2 does not collapse once winners exceed 50%.
+    recs_trunc = [
+        EvaluationRecord(
+            f"w{i}",
+            "agg",
+            {"kl": -(k := rng.uniform(0.002, 0.008))},
+            {"kl": -k},
+            {},
+            80.0 - 900.0 * k + rng.gauss(0.0, 2.0),
+        )
+        for i in range(16)
+    ] + [
+        EvaluationRecord(
+            f"d{i}",
+            "agg",
+            {"kl": -(k := rng.uniform(0.025, 0.080))},
+            {"kl": -k},
+            {},
+            80.0 - 900.0 * k + rng.gauss(0.0, 2.0),
+        )
+        for i in range(4)
+    ]
+    assert ConformalSurrogate(["kl"], robust_huber=True).fit(recs_trunc).loo_r2 > 0.90

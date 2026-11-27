@@ -308,14 +308,16 @@ def test_dynamic_probe_registration_backfill_retire_and_blindspots() -> None:
     assert len(spots) == 5
     assert spots[0]["abs_error"] > 10.0
 
-    # Reflection model proposes a brand-new sharp metric and backfills it on history!
+    # Reflection model proposes a brand-new exogenous sharp metric and backfills it on history!
     new_probe = Probe(
         "model_proposed_signal",
         fn=lambda c, _: ProbeOutput({"model_proposed_signal": c["latent"]}, cost=1.5),
         cost_prior=1.5,
     )
     se.register_probe(new_probe, trial_budget=6)
-    n_upd = se.backfill_probe("model_proposed_signal", {c["id"]: c["latent"] for c in history})
+    n_upd = se.backfill_probe(
+        "model_proposed_signal", {c["id"]: c["latent"] for c in history}, in_sample=False
+    )
     assert n_upd == len(history)
 
     # Leaderboard immediately ranks the model-proposed signal #1 with high LOO R^2!
@@ -838,3 +840,186 @@ def test_small_sample_context_width_guard_and_fallback_diagnostics() -> None:
     se.evaluate({"x": 8.0, "y": 8.0}, candidate_id="c8")
     assert se.stats()["labeled_records"] == 9
     assert se.stats()["in_small_sample_fallback"] is False
+
+
+def test_in_sample_backfill_blocks_overfit_dynamic_probe_until_oos_calibrated(tmp_path) -> None:
+    """Default backfill_probe(in_sample=True) prevents LLM-synthesized blindspot probes from
+    poisoning conformal calibration or killing winners via post-selection overfitting."""
+    rng = random.Random(2026)
+    probes = [
+        Probe("weak_proxy", fn=lambda c, _: ProbeOutput({"weak_proxy": c["weak"]}, cost=1.0), cost_prior=1.0),
+        Probe(
+            "target",
+            fn=lambda c, _: ProbeOutput({"target": c["score"]}, cost=20.0),
+            cost_prior=20.0,
+            is_target=True,
+        ),
+    ]
+    se = SpecEval(
+        probes,
+        alpha=0.10,
+        threshold=ThresholdSpec(mode="top_k", top_k=3),
+        min_warmup=10,
+        audit_rate=0.0,
+        score_bounds=(0.0, 100.0),
+        seed=0,
+    )
+
+    # 12 warmup candidates where weak_proxy is uninformative
+    hist = []
+    for i in range(12):
+        cand = {
+            "id": f"h{i:02d}",
+            "weak": rng.uniform(0.0, 1.0),
+            "score": 55.0 + 0.5 * i,
+            "overfit": 0.0,
+        }
+        # Simulate an LLM-synthesized dynamic probe that memorizes historical scores perfectly in-sample
+        # yet outputs a terrible low score on out-of-sample winners!
+        cand["overfit"] = cand["score"]
+        hist.append(cand)
+        se.evaluate(cand, candidate_id=cand["id"])
+
+    se.register_probe(
+        Probe("dyn_overfit", fn=lambda c, _: ProbeOutput({"dyn_overfit": c["overfit"]}, cost=0.1), cost_prior=0.1),
+        trial_budget=8,
+    )
+    se.backfill_probe("dyn_overfit", {c["id"]: c["overfit"] for c in hist})  # default in_sample=True
+
+    # Leaderboard must report honest out-of-sample n_labeled=0 / loo_r2=0.0 alongside in_sample preview
+    lb = {row["probe"]: row for row in se.probe_leaderboard()}
+    assert lb["dyn_overfit"]["n_labeled"] == 0
+    assert lb["dyn_overfit"]["loo_r2"] == 0.0
+    assert lb["dyn_overfit"]["n_in_sample"] == 12
+    assert lb["dyn_overfit"]["in_sample_r2"] > 0.95
+    assert lb["dyn_overfit"]["trials_remaining"] == 8
+
+    # Out-of-sample #1 winner where overfit dynamic probe predicts disaster (overfit=10.0, true=72.0):
+    # MUST NOT be falsely early-exited!
+    winner = {"id": "pg_c40_winner", "weak": 0.5, "overfit": 10.0, "score": 72.0}
+    r_win = se.evaluate(winner, candidate_id=winner["id"])
+    assert not r_win.exited_early, f"Overfit backfilled probe falsely killed winner: {r_win.exit_reason}"
+    assert r_win.score == pytest.approx(72.0)
+
+    # Save/load must preserve in_sample_probes tags across resume
+    ledger = tmp_path / "in_sample_ledger.jsonl"
+    se.save(ledger)
+    resumed = SpecEval.load(ledger, probes=list(se.probes.values()), min_warmup=10, audit_rate=0.0, seed=0)
+    assert all("dyn_overfit" in r.in_sample_probes for r in resumed.records[:12])
+    assert "dyn_overfit" not in resumed.records[12].in_sample_probes
+
+    # Conversely, a genuinely predictive dynamic probe (in_sample=True backfill) earns real OOS calibration
+    # after trial_budget=8 fresh labeled runs and then starts early-exiting duds cleanly!
+    se.register_probe(
+        Probe("dyn_true", fn=lambda c, _: ProbeOutput({"dyn_true": c["true_sig"]}, cost=0.1), cost_prior=0.1),
+        trial_budget=8,
+    )
+    se.backfill_probe("dyn_true", {c["id"]: c["score"] for c in hist})
+    for i in range(8):
+        val = 52.0 + 2.0 * i
+        r = se.evaluate({"weak": rng.uniform(0.0, 1.0), "overfit": rng.uniform(0.0, 80.0), "true_sig": val, "score": val}, candidate_id=f"oos_{i}")
+        assert not r.exited_early
+    r_dud = se.evaluate(
+        {"weak": 0.5, "overfit": 60.0, "true_sig": 20.0, "score": 20.0},
+        candidate_id="oos_dud",
+    )
+    assert r_dud.exited_early and r_dud.exit_stage == "dyn_true"
+
+
+def test_direct_shard_requires_min_surrogate_r2_unless_deterministically_impossible() -> None:
+    """An uninformative additive shard (LOO R^2 < min_surrogate_r2) must not bypass min_surrogate_r2
+    unless deterministic score_bounds prove reaching tau is mathematically impossible."""
+    rng = random.Random(77)
+    probes = [
+        Probe("s1", fn=lambda c, _: ProbeOutput({"s1": c["s1"]}, cost=1.0), cost_prior=1.0, shard_weight=0.25),
+        Probe(
+            "s2",
+            fn=lambda c, _: ProbeOutput({"s2": c["s2"]}, cost=10.0),
+            cost_prior=10.0,
+            shard_weight=0.75,
+            depends_on=("s1",),
+        ),
+    ]
+    pol = AdaptiveVOIPolicy(
+        alpha=0.10,
+        threshold=ThresholdSpec(mode="top_k", top_k=3),
+        min_warmup=12,
+        audit_rate=0.0,
+        min_surrogate_r2=0.15,
+        score_bounds=(0.0, 100.0),
+    )
+    se = SpecEval(probes, policy=pol, seed=0)
+
+    # Warmup: s1 has narrow range (60..64) while s2 varies widely (45..78) -> s1 LOO R^2 < 0.05
+    for i in range(14):
+        s1 = rng.uniform(60.0, 64.0)
+        s2 = rng.uniform(45.0, 78.0)
+        se.evaluate({"s1": s1, "s2": s2}, candidate_id=f"w{i:02d}")
+
+    # 1. Low s1=40.0 still has deterministic upper bound 0.25*40 + 0.75*100 = 85.0 >> tau (~69).
+    #    Because s1 has LOO R^2 < 0.15, it must NOT trigger a conformal early exit!
+    r_ok = se.evaluate({"s1": 40.0, "s2": 80.0}, candidate_id="low_s1_strong_s2")
+    assert not r_ok.exited_early, f"R^2~0 shard bypassed min_surrogate_r2: {r_ok.exit_reason}"
+
+    # 2. If s1 has weight 0.50 and scores 0.0 when tau > 50.0, deterministic max is 50.0 < tau -> MUST exit!
+    probes_det = [
+        Probe("s1", fn=lambda c, _: ProbeOutput({"s1": c["s1"]}, cost=1.0), cost_prior=1.0, shard_weight=0.50),
+        Probe(
+            "s2",
+            fn=lambda c, _: ProbeOutput({"s2": c["s2"]}, cost=10.0),
+            cost_prior=10.0,
+            shard_weight=0.50,
+            depends_on=("s1",),
+        ),
+    ]
+    pol_det = AdaptiveVOIPolicy(
+        alpha=0.10,
+        threshold=ThresholdSpec(mode="fixed", value=60.0),
+        min_warmup=8,
+        audit_rate=0.50,  # deterministic impossibility should not waste audits either
+        min_surrogate_r2=0.90,
+        score_bounds=(0.0, 100.0),
+    )
+    se_det = SpecEval(probes_det, policy=pol_det, seed=0)
+    for i in range(8):
+        se_det.evaluate({"s1": 70.0 + (i % 3), "s2": 70.0 - (i % 3)}, candidate_id=f"d{i}")
+    r_imp = se_det.evaluate({"s1": 0.0, "s2": 100.0}, candidate_id="impossible")
+    assert r_imp.exited_early and r_imp.exit_stage == "s1" and not r_imp.audited
+
+
+def test_score_bounds_propagates_to_policy_and_invalidates_out_of_bounds_sentinel() -> None:
+    """SpecEval(..., policy=pol, score_bounds=(0,100)) propagates bounds, rejects out-of-bounds
+    crash sentinels (like -999.0) as invalid with target_score=None, and keeps them out of surrogates."""
+    probes = [
+        Probe("s1", cost_prior=1.0, shard_weight=0.5),
+        Probe("s2", cost_prior=5.0, shard_weight=0.5, depends_on=("s1",)),
+    ]
+    pol = AdaptiveVOIPolicy(min_warmup=6, audit_rate=0.0)  # intentionally omits score_bounds
+    se = SpecEval(probes, policy=pol, score_bounds=(0.0, 100.0), seed=0)
+    assert se.score_bounds == (0.0, 100.0)
+    assert pol.score_bounds == (0.0, 100.0)
+
+    # 1. Out-of-bounds crash sentinel (-999.0) on final shard triggers RuntimeWarning + invalid=True, score=None
+    sess = se.start("c_sentinel")
+    se.record_probe(sess, "s1", 64.0, cost=1.0)
+    with pytest.warns(RuntimeWarning, match="outside configured score_bounds"):
+        se.record_probe(sess, "s2", -999.0, cost=0.1)
+    res_oob = se.finish(sess)
+    assert res_oob.invalid is True
+    assert res_oob.score is None
+    assert res_oob.exited_early is False
+    assert res_oob.cost_saved == 0.0
+
+    # 2. Explicit ProbeOutput(invalid=True) on final shard ALSO produces score=None (never a fake target_score!)
+    sess2 = se.start("c_explicit_inv")
+    se.record_probe(sess2, "s1", 64.0, cost=1.0)
+    se.record_probe(sess2, "s2", ProbeOutput({"s2": 0.0}, cost=0.1, invalid=True, fail_reason="KeyError"))
+    res_inv = se.finish(sess2)
+    assert res_inv.invalid is True
+    assert res_inv.score is None
+    assert res_inv.cost_saved == 0.0
+
+    st = se.stats()
+    assert st["invalid_candidates"] == 2
+    assert st["labeled_records"] == 0
+    assert st["total_evaluated"] == 0

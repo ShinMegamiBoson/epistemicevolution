@@ -6,6 +6,7 @@ import json
 import math
 import random
 import time
+import warnings
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -106,6 +107,12 @@ class SpecEval:
                 f"Expected exactly one probe with is_target=True (or >=1 shard_weight probes); found {len(target_probes)}"
             )
 
+        if score_bounds is not None:
+            b_lo, b_hi = float(score_bounds[0]), float(score_bounds[1])
+            if not (math.isfinite(b_lo) and math.isfinite(b_hi) and b_lo < b_hi):
+                raise ValueError(f"score_bounds must be finite (lo, hi) with lo < hi, got {score_bounds!r}")
+            score_bounds = (b_lo, b_hi)
+
         self.policy: CascadePolicy = policy or AdaptiveVOIPolicy(
             alpha=alpha,
             threshold=threshold or ThresholdSpec(mode="top_k", top_k=5),
@@ -113,6 +120,18 @@ class SpecEval:
             audit_rate=audit_rate,
             protect_new_context=protect_new_context,
             score_bounds=score_bounds,
+        )
+        # Propagate score_bounds passed to SpecEval(...) onto an explicitly supplied policy if unset,
+        # and retain effective score_bounds on the engine for shard/target range validation.
+        if (
+            score_bounds is not None
+            and policy is not None
+            and hasattr(self.policy, "score_bounds")
+            and getattr(self.policy, "score_bounds", None) is None
+        ):
+            self.policy.score_bounds = score_bounds  # type: ignore[attr-defined]
+        self.score_bounds: tuple[float, float] | None = (
+            score_bounds if score_bounds is not None else getattr(self.policy, "score_bounds", None)
         )
         self.cost_ema_alpha = float(cost_ema_alpha)
         self.cost_estimates: dict[str, float] = {p.name: float(p.cost_prior) for p in self.probes.values()}
@@ -166,8 +185,17 @@ class SpecEval:
         values_by_candidate_id: dict[str, float | dict[str, float]],
         *,
         default_cost: float | None = None,
+        in_sample: bool = True,
     ) -> int:
-        """Retroactively populate a newly registered probe on past archive records for zero-trial calibration."""
+        """Retroactively populate a newly registered probe on past archive records.
+
+        By default (``in_sample=True``), backfilled rows are tagged in ``EvaluationRecord.in_sample_probes``
+        and excluded from conformal quantile/R^2 calibration while keeping ``trial_budget`` intact.
+        This prevents post-selection overfitting when an LLM synthesizes a dynamic probe from
+        ``surrogate_blindspots()`` and backfills it onto the exact archive records it was designed
+        to explain. Pass ``in_sample=False`` only for exogenous, pre-specified metrics computed
+        independently of archive scores.
+        """
         if probe_name not in self.probes:
             raise ValueError(f"Unknown probe: {probe_name!r}")
         cost_val = float(default_cost if default_cost is not None else self.cost_estimates[probe_name])
@@ -189,10 +217,15 @@ class SpecEval:
                     rec.features[fkey] = v
             rec.probe_scalars[probe_name] = scalar
             rec.probe_costs.setdefault(probe_name, cost_val)
+            if in_sample:
+                if probe_name not in rec.in_sample_probes:
+                    rec.in_sample_probes.append(probe_name)
+            elif probe_name in rec.in_sample_probes:
+                rec.in_sample_probes.remove(probe_name)
             updated_total += 1
-            if rec.target_score is not None:
+            if rec.target_score is not None and not rec.invalid:
                 updated_labeled += 1
-        if probe_name in self._probe_trials_remaining:
+        if not in_sample and probe_name in self._probe_trials_remaining:
             self._probe_trials_remaining[probe_name] = max(
                 0, self._probe_trials_remaining[probe_name] - updated_labeled
             )
@@ -205,7 +238,7 @@ class SpecEval:
         existing cheap probes (``false_pass``) or what winner looked weak (``surprise_winner``)
         and propose a new draft probe via ``register_probe()``.
         """
-        full_recs = [r for r in self.records if r.target_score is not None]
+        full_recs = [r for r in self.records if not r.invalid and r.target_score is not None]
         if len(full_recs) < 4:
             return []
         aux_names = {
@@ -251,8 +284,8 @@ class SpecEval:
         return spots[:top_k]
 
     def probe_leaderboard(self) -> list[dict[str, Any]]:
-        """Rank all registered screening probes by standalone analytical LOO R^2 and R^2 per unit cost."""
-        full_recs = [r for r in self.records if r.target_score is not None]
+        """Rank all registered screening probes by out-of-sample analytical LOO R^2 and R^2 per unit cost."""
+        full_recs = [r for r in self.records if not r.invalid and r.target_score is not None]
         rows: list[dict[str, Any]] = []
         for p in self.probes.values():
             if p.is_target:
@@ -260,23 +293,31 @@ class SpecEval:
             keys = sorted(
                 {k for r in full_recs for k in r.features if k == p.name or k.startswith(f"{p.name}.")}
             )
-            surr = ConformalSurrogate(keys).fit(full_recs) if keys else ConformalSurrogate([])
+            surr = (
+                ConformalSurrogate(keys, exclude_in_sample=True).fit(full_recs)
+                if keys
+                else ConformalSurrogate([])
+            )
             c_est = self.cost_estimates.get(p.name, p.cost_prior)
             r2 = surr.loo_r2 if surr.n_samples >= 4 else 0.0
-            rows.append(
-                {
-                    "probe": p.name,
-                    "is_shard": p.shard_weight is not None,
-                    "gate_only": p.gate_only,
-                    "is_validation": p.is_validation,
-                    "retired": p.name in self._retired_probes,
-                    "trials_remaining": self._probe_trials_remaining.get(p.name, 0),
-                    "n_labeled": surr.n_samples,
-                    "cost": round(c_est, 4),
-                    "loo_r2": round(r2, 4),
-                    "r2_per_cost": round(r2 / max(1e-6, c_est), 5),
-                }
-            )
+            n_in_sample = sum(1 for r in full_recs if p.name in r.in_sample_probes)
+            row: dict[str, Any] = {
+                "probe": p.name,
+                "is_shard": p.shard_weight is not None,
+                "gate_only": p.gate_only,
+                "is_validation": p.is_validation,
+                "retired": p.name in self._retired_probes,
+                "trials_remaining": self._probe_trials_remaining.get(p.name, 0),
+                "n_labeled": surr.n_samples,
+                "n_in_sample": n_in_sample,
+                "cost": round(c_est, 4),
+                "loo_r2": round(r2, 4),
+                "r2_per_cost": round(r2 / max(1e-6, c_est), 5),
+            }
+            if n_in_sample > 0 and keys:
+                surr_all = ConformalSurrogate(keys, exclude_in_sample=False).fit(full_recs)
+                row["in_sample_r2"] = round(surr_all.loo_r2 if surr_all.n_samples >= 4 else 0.0, 4)
+            rows.append(row)
         rows.sort(key=lambda r: (-r["r2_per_cost"], -r["loo_r2"]))
         return rows
 
@@ -531,20 +572,38 @@ class SpecEval:
                 st.features[fkey] = v
         st.probe_scalars[probe_name] = scalar
 
-        # Check explicit invalidity, hard failure, or deterministic hard_min / hard_max bounds
+        # Check explicit invalidity, hard failure, out-of-bounds target/shard sentinels, or hard_min/hard_max
         hard_reason = ""
+        oob_invalid = False
         if out.invalid:
             hard_reason = out.fail_reason or f"candidate invalidated by probe '{probe_name}'"
         elif out.failed:
             hard_reason = out.fail_reason or f"probe '{probe_name}' reported hard failure"
         elif not math.isfinite(scalar):
             hard_reason = f"probe '{probe_name}' produced non-finite value {scalar}"
+        elif (
+            (probe.is_target or probe.shard_weight is not None)
+            and self.score_bounds is not None
+            and (scalar < self.score_bounds[0] - 1e-9 or scalar > self.score_bounds[1] + 1e-9)
+        ):
+            b_lo, b_hi = self.score_bounds
+            oob_invalid = True
+            hard_reason = (
+                f"target/shard probe '{probe_name}' value {scalar:.4g} outside configured "
+                f"score_bounds [{b_lo:.4g}, {b_hi:.4g}]"
+            )
+            warnings.warn(
+                f"SpecEval invalidated candidate '{st.candidate_id}': {hard_reason}. "
+                "Report crashes with ProbeOutput(invalid=True, fail_reason=...) instead of sentinel scores.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         elif probe.hard_min is not None and scalar < probe.hard_min:
             hard_reason = f"hard_min violated on '{probe_name}': {scalar:.4g} < {probe.hard_min:.4g}"
         elif probe.hard_max is not None and scalar > probe.hard_max:
             hard_reason = f"hard_max violated on '{probe_name}': {scalar:.4g} > {probe.hard_max:.4g}"
 
-        is_invalid = bool(out.invalid) or (bool(hard_reason) and probe.is_validation)
+        is_invalid = bool(out.invalid) or oob_invalid or (bool(hard_reason) and probe.is_validation)
 
         # Online cost EMA update (skip instant invalid/syntax crashes so probe cost priors stay honest)
         if measured_cost > 0 and not is_invalid:
@@ -588,7 +647,7 @@ class SpecEval:
             raise RuntimeError("EvalSession is already finished")
         session.finished = True
         st = session.state
-        target_score = self._compute_target_score(st)
+        target_score = None if session.invalid else self._compute_target_score(st)
         if session.invalid:
             # Unrunnable/invalid candidates could not have completed full eval -> zero phantom savings
             full_cost = session.total_cost
