@@ -93,7 +93,7 @@ def weighted_conformal_quantile(
     if q >= 0.5:
         # Upper quantile: place test-point weight at +inf
         target_mass = q * (total_w + mean_w)
-        if target_mass > total_w:
+        if target_mass > total_w * (1.0 + 1e-12):
             if strict_finite_sample:
                 return float("inf")
             # Conservative small-sample fallback: max + spread / sqrt(n)

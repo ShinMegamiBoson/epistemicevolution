@@ -786,3 +786,55 @@ def test_context_switch_at_six_and_stats_speedup_ceiling() -> None:
     st_shards = SpecEval(shard_probes).stats()
     assert st_shards["skippable_cost_pct"] == pytest.approx(75.0, abs=0.1)
     assert st_shards["max_speedup_ceiling"] == pytest.approx(4.0, abs=0.02)
+
+
+def test_small_sample_context_width_guard_and_fallback_diagnostics() -> None:
+    """Small-n context surrogates must not widen conformal upper bounds over a healthy global surrogate,
+    and stats() accurately reports conformal_min_n / in_small_sample_fallback."""
+    from speceval.types import EvaluationRecord
+
+    # 1. Global surrogate has n=36 (out of alpha=0.05 fallback) with solid R^2 and tight upper bound,
+    #    while context "noisy_ctx" (n=6, inside fallback!) has >0.10 higher R^2 (steeper slope) yet
+    #    a wider conformal upper margin from one positive outlier magnified by small-n fallback ->
+    #    MUST stay on global_surr!
+    recs: list[EvaluationRecord] = []
+    for i in range(30):
+        x = float(i % 10)  # 0..9
+        y = 10.0 + 0.6 * x + (1.2 if i % 2 == 0 else -1.2)
+        recs.append(EvaluationRecord(f"b{i}", "base", {"m": x}, {"m": x}, {}, y))
+    # 6 context points with steeper slope + lower intercept (so global residuals stay mostly <= 1.2)
+    # and one positive outlier (+2.6) that small-n fallback (n=6 < 19) magnifies past global's q_0.95
+    ctx_errs = [0.0, -0.2, 0.2, -0.2, 0.2, 2.6]
+    for i, err in enumerate(ctx_errs):
+        x = float(i) * 1.8  # 0..9
+        y = 4.0 + 1.8 * (x - 4.5) + err
+        recs.append(EvaluationRecord(f"n{i}", "noisy_ctx", {"m": x}, {"m": x}, {}, y))
+
+    pol = AdaptiveVOIPolicy(alpha=0.05, min_warmup=10)
+    g_surr = pol._fit_surrogate(["m"], recs)
+    c_surr = pol._fit_surrogate(["m"], [r for r in recs if r.context == "noisy_ctx"])
+    assert c_surr.in_small_sample_fallback(0.05)
+    assert not g_surr.in_small_sample_fallback(0.05)
+    assert g_surr.loo_r2 >= pol.min_surrogate_r2
+    assert c_surr.loo_r2 > g_surr.loo_r2 + 0.10
+    assert c_surr.typical_upper_margin(0.05) > g_surr.typical_upper_margin(0.05)
+    chosen = pol._select_surrogate(["m"], recs, "noisy_ctx")
+    assert chosen.n_samples == g_surr.n_samples, (
+        "Should stay on tighter global surrogate instead of widening bounds"
+    )
+
+    # 2. stats() small-sample fallback diagnostic tracks exact 1/alpha - 1 boundary
+    probes = [
+        Probe("p", fn=lambda c, _: c["x"], cost_prior=1.0),
+        Probe("t", fn=lambda c, _: c["y"], cost_prior=10.0, is_target=True),
+    ]
+    se = SpecEval(probes, policy=AdaptiveVOIPolicy(alpha=0.10, min_warmup=10, audit_rate=0.0), seed=0)
+    assert se.stats()["conformal_min_n"] == 9
+    assert se.stats()["in_small_sample_fallback"] is True
+    for i in range(8):
+        se.evaluate({"x": float(i), "y": float(i)}, candidate_id=f"c{i}")
+    assert se.stats()["labeled_records"] == 8
+    assert se.stats()["in_small_sample_fallback"] is True
+    se.evaluate({"x": 8.0, "y": 8.0}, candidate_id="c8")
+    assert se.stats()["labeled_records"] == 9
+    assert se.stats()["in_small_sample_fallback"] is False

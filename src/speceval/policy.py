@@ -403,7 +403,8 @@ class AdaptiveVOIPolicy:
         full_records: Sequence[EvaluationRecord],
         context: str | None,
     ) -> ConformalSurrogate:
-        """Fit global surrogate and switch to context-specific surrogate when data & LOO R^2 warrant it."""
+        """Fit global surrogate and switch to context-specific surrogate when data, LOO R^2, and
+        conformal interval tightness warrant it (preventing small-n fallback width blowups)."""
         global_surr = self._fit_surrogate(keys, full_records)
         if context is None:
             return global_surr
@@ -413,6 +414,16 @@ class AdaptiveVOIPolicy:
             ctx_surr = self._fit_surrogate(keys, ctx_recs)
             r2_margin = 0.10 if ctx_surr.n_samples < 8 else 0.05
             if ctx_surr.n_samples >= min_ctx_n and ctx_surr.loo_r2 > global_surr.loo_r2 + r2_margin:
+                # If global_surr is already usable and ctx_surr sits in small-sample fallback
+                # (n_ctx < 1/alpha - 1), only switch when ctx_surr's upper conformal margin is
+                # actually at least as tight as global_surr's.
+                if (
+                    global_surr.loo_r2 >= self.min_surrogate_r2
+                    and ctx_surr.in_small_sample_fallback(self.alpha)
+                    and ctx_surr.typical_upper_margin(self.alpha)
+                    > global_surr.typical_upper_margin(self.alpha)
+                ):
+                    return global_surr
                 return ctx_surr
         return global_surr
 

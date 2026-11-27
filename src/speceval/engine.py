@@ -826,6 +826,18 @@ class SpecEval:
         speedup = (est_full / tot_cost) if tot_cost > 0 else 1.0
         saved_pct = (100.0 * (est_full - tot_cost) / est_full) if est_full > 0 else 0.0
         skippable_pct, max_ceiling = self._speedup_ceiling()
+        nominal_alpha = getattr(self.policy, "alpha", None)
+        labeled_recs = sum(
+            1
+            for r in self.records
+            if not r.invalid and r.target_score is not None and math.isfinite(r.target_score)
+        )
+        conformal_min_n = (
+            max(1, math.ceil(((1.0 - float(nominal_alpha)) / float(nominal_alpha)) - 1e-12))
+            if nominal_alpha is not None and 0.0 < float(nominal_alpha) < 1.0
+            else None
+        )
+        in_fallback = bool(conformal_min_n is not None and labeled_recs < conformal_min_n)
 
         return {
             "total_evaluated": n_total,
@@ -839,11 +851,14 @@ class SpecEval:
             "invalid_candidates": n_invalid,
             "invalid_cost": round(invalid_cost, 4),
             "archive_records": len(self.records),
+            "labeled_records": labeled_recs,
             "uncounted_archive_records": max(0, len(self.records) - len(self.results)),
             "audited_exits": len(audited),
             "audit_false_negatives": audit_fn,
             "empirical_audit_fnr": round(audit_fn / len(audited), 4) if audited else None,
-            "nominal_alpha": getattr(self.policy, "alpha", None),
+            "nominal_alpha": nominal_alpha,
+            "conformal_min_n": conformal_min_n,
+            "in_small_sample_fallback": in_fallback,
             "total_cost": round(tot_cost, 4),
             "estimated_full_cost": round(est_full, 4),
             "speedup_x": round(speedup, 3),

@@ -557,6 +557,38 @@ class ConformalSurrogate:
         )
         return q_lo, q_hi, self.loo_r2
 
+    def upper_quantile(self, alpha: float = 0.05) -> float:
+        """Return the Studentized upper conformal residual quantile ``q_{1-alpha}``."""
+        if self.n_samples == 0 or not self.loo_residuals_std:
+            return float("inf")
+        return weighted_conformal_quantile(
+            self.loo_residuals_std,
+            self.sample_weights,
+            1.0 - alpha,
+            strict_finite_sample=self.strict_finite_sample,
+        )
+
+    def in_small_sample_fallback(self, alpha: float = 0.05) -> bool:
+        """Return True when calibration mass is below ``1/alpha - 1`` and hits the small-sample fallback."""
+        if self.n_samples == 0 or not self.sample_weights:
+            return True
+        ws = [max(1e-9, float(w)) for w in self.sample_weights]
+        total_w = sum(ws)
+        mean_w = total_w / len(ws)
+        return (1.0 - alpha) * (total_w + mean_w) > total_w * (1.0 + 1e-12)
+
+    def typical_upper_margin(self, alpha: float = 0.05) -> float:
+        """Expected archive-mean conformal upper margin ``q_{1-alpha} * sqrt(1 + (p+1)/n)``."""
+        q_hi = self.upper_quantile(alpha)
+        if not math.isfinite(q_hi):
+            return float("inf")
+        scale = (
+            math.sqrt(1.0 + (len(self.feature_keys) + 1) / max(1, self.n_samples))
+            if self.use_leverage_scaling
+            else 1.0
+        )
+        return q_hi * scale
+
     def feature_contributions(self, features: dict[str, float]) -> dict[str, float]:
         """Return signed contribution of each standardized feature to (pred - intercept)."""
         if not self.beta or not self.feature_keys:
