@@ -40,7 +40,12 @@ def test_adaptive_policy_flips_probe_order_by_context() -> None:
     probes = [
         Probe("probe_kl", fn=lambda c, _: ProbeOutput({"probe_kl": -c["kl"]}, cost=2.0), cost_prior=2.0),
         Probe("probe_nll", fn=lambda c, _: ProbeOutput({"probe_nll": c["nll"]}, cost=2.0), cost_prior=2.0),
-        Probe("full_eval", fn=lambda c, _: ProbeOutput({"full_eval": c["score"]}, cost=50.0), cost_prior=50.0, is_target=True),
+        Probe(
+            "full_eval",
+            fn=lambda c, _: ProbeOutput({"full_eval": c["score"]}, cost=50.0),
+            cost_prior=50.0,
+            is_target=True,
+        ),
     ]
     policy = AdaptiveVOIPolicy(
         alpha=0.05,
@@ -56,7 +61,7 @@ def test_adaptive_policy_flips_probe_order_by_context() -> None:
     cands = []
     for i in range(80):
         ctx = "aggressive" if i % 2 == 0 else "conservative"
-        is_good = (i % 4 == 0)
+        is_good = i % 4 == 0
         cands.append(_make_context_flip_candidate(rng, ctx, is_good))
 
     results = se.evaluate_batch(cands, context_fn=lambda c: str(c["ctx"]))
@@ -65,8 +70,12 @@ def test_adaptive_policy_flips_probe_order_by_context() -> None:
     agg_first = [r.probe_order[0] for r in post if r.context == "aggressive"]
     con_first = [r.probe_order[0] for r in post if r.context == "conservative"]
 
-    assert agg_first.count("probe_kl") >= int(0.75 * len(agg_first)), f"Expected probe_kl first for aggressive, got {agg_first}"
-    assert con_first.count("probe_nll") >= int(0.75 * len(con_first)), f"Expected probe_nll first for conservative, got {con_first}"
+    assert agg_first.count("probe_kl") >= int(0.75 * len(agg_first)), (
+        f"Expected probe_kl first for aggressive, got {agg_first}"
+    )
+    assert con_first.count("probe_nll") >= int(0.75 * len(con_first)), (
+        f"Expected probe_nll first for conservative, got {con_first}"
+    )
 
     st = se.stats()
     assert st["speedup_x"] > 1.8, f"Expected >1.8x speedup, got {st}"
@@ -77,9 +86,26 @@ def test_zero_overhead_additive_shards_and_exact_reconstruction() -> None:
     """Additive shards must reconstruct exact full score with 0% overhead on survivors."""
     rng = random.Random(11)
     probes = [
-        Probe("shard_1", fn=lambda c, _: ProbeOutput({"shard_1": c["s1"]}, cost=10.0), cost_prior=10.0, shard_weight=0.25),
-        Probe("shard_2", fn=lambda c, _: ProbeOutput({"shard_2": c["s2"]}, cost=10.0), cost_prior=10.0, shard_weight=0.25, depends_on=("shard_1",)),
-        Probe("shard_3", fn=lambda c, _: ProbeOutput({"shard_3": c["s3"]}, cost=20.0), cost_prior=20.0, shard_weight=0.50, depends_on=("shard_2",)),
+        Probe(
+            "shard_1",
+            fn=lambda c, _: ProbeOutput({"shard_1": c["s1"]}, cost=10.0),
+            cost_prior=10.0,
+            shard_weight=0.25,
+        ),
+        Probe(
+            "shard_2",
+            fn=lambda c, _: ProbeOutput({"shard_2": c["s2"]}, cost=10.0),
+            cost_prior=10.0,
+            shard_weight=0.25,
+            depends_on=("shard_1",),
+        ),
+        Probe(
+            "shard_3",
+            fn=lambda c, _: ProbeOutput({"shard_3": c["s3"]}, cost=20.0),
+            cost_prior=20.0,
+            shard_weight=0.50,
+            depends_on=("shard_2",),
+        ),
     ]
     se = SpecEval(
         probes,
@@ -126,7 +152,12 @@ def test_sans_io_matches_callback_mode_identically() -> None:
 
     probes_cb = [
         Probe("cheap", fn=lambda c, _: ProbeOutput({"cheap": c["x"]}, cost=1.0), cost_prior=1.0),
-        Probe("target", fn=lambda c, _: ProbeOutput({"target": c["y"]}, cost=20.0), cost_prior=20.0, is_target=True),
+        Probe(
+            "target",
+            fn=lambda c, _: ProbeOutput({"target": c["y"]}, cost=20.0),
+            cost_prior=20.0,
+            is_target=True,
+        ),
     ]
     probes_io = [
         Probe("cheap", fn=None, cost_prior=1.0),
@@ -159,7 +190,12 @@ def test_sans_io_matches_callback_mode_identically() -> None:
 def test_new_context_protection_hard_bounds_audit_and_persistence(tmp_path: Path) -> None:
     probes = [
         Probe("kl", fn=lambda c, _: ProbeOutput({"kl": c["kl"]}, cost=1.0), cost_prior=1.0, hard_max=0.05),
-        Probe("target", fn=lambda c, _: ProbeOutput({"target": c["y"]}, cost=20.0), cost_prior=20.0, is_target=True),
+        Probe(
+            "target",
+            fn=lambda c, _: ProbeOutput({"target": c["y"]}, cost=20.0),
+            cost_prior=20.0,
+            is_target=True,
+        ),
     ]
     se = SpecEval(probes, min_warmup=12, audit_rate=0.0, protect_new_context=True, seed=0)
 
@@ -243,15 +279,27 @@ def test_dynamic_probe_registration_backfill_retire_and_blindspots() -> None:
     """Models can inspect surrogate_blindspots(), register a new probe mid-run, backfill it, and watch it win."""
     rng = random.Random(77)
     probes = [
-        Probe("weak_proxy", fn=lambda c, _: ProbeOutput({"weak_proxy": c["noise"]}, cost=2.0), cost_prior=2.0),
-        Probe("target", fn=lambda c, _: ProbeOutput({"target": c["score"]}, cost=50.0), cost_prior=50.0, is_target=True),
+        Probe(
+            "weak_proxy", fn=lambda c, _: ProbeOutput({"weak_proxy": c["noise"]}, cost=2.0), cost_prior=2.0
+        ),
+        Probe(
+            "target",
+            fn=lambda c, _: ProbeOutput({"target": c["score"]}, cost=50.0),
+            cost_prior=50.0,
+            is_target=True,
+        ),
     ]
     se = SpecEval(probes, min_warmup=12, audit_rate=0.0, seed=1)
 
     history = []
     for i in range(18):
         latent = rng.uniform(0.0, 1.0)
-        cand = {"id": f"c{i:02d}", "noise": rng.uniform(0.0, 1.0), "latent": latent, "score": 20.0 + 70.0 * latent + rng.gauss(0.0, 1.5)}
+        cand = {
+            "id": f"c{i:02d}",
+            "noise": rng.uniform(0.0, 1.0),
+            "latent": latent,
+            "score": 20.0 + 70.0 * latent + rng.gauss(0.0, 1.5),
+        }
         history.append(cand)
         se.evaluate(cand, candidate_id=cand["id"])
 
@@ -261,7 +309,11 @@ def test_dynamic_probe_registration_backfill_retire_and_blindspots() -> None:
     assert spots[0]["abs_error"] > 10.0
 
     # Reflection model proposes a brand-new sharp metric and backfills it on history!
-    new_probe = Probe("model_proposed_signal", fn=lambda c, _: ProbeOutput({"model_proposed_signal": c["latent"]}, cost=1.5), cost_prior=1.5)
+    new_probe = Probe(
+        "model_proposed_signal",
+        fn=lambda c, _: ProbeOutput({"model_proposed_signal": c["latent"]}, cost=1.5),
+        cost_prior=1.5,
+    )
     se.register_probe(new_probe, trial_budget=6)
     n_upd = se.backfill_probe("model_proposed_signal", {c["id"]: c["latent"] for c in history})
     assert n_upd == len(history)
@@ -275,7 +327,12 @@ def test_dynamic_probe_registration_backfill_retire_and_blindspots() -> None:
     exits = 0
     for i in range(18, 40):
         latent = 0.95 if i % 5 == 0 else rng.uniform(0.0, 0.35)
-        cand = {"id": f"c{i:02d}", "noise": rng.uniform(0.0, 1.0), "latent": latent, "score": 20.0 + 70.0 * latent + rng.gauss(0.0, 1.5)}
+        cand = {
+            "id": f"c{i:02d}",
+            "noise": rng.uniform(0.0, 1.0),
+            "latent": latent,
+            "score": 20.0 + 70.0 * latent + rng.gauss(0.0, 1.5),
+        }
         r = se.evaluate(cand, candidate_id=cand["id"])
         assert r.probe_order[0] == "model_proposed_signal"
         if r.exited_early:
@@ -292,7 +349,9 @@ def test_mandatory_prerequisite_closure_cost_and_speedup() -> None:
     """When target shards depend on mandatory training stages, full_cost_estimate and cost_saved include them."""
     rng = random.Random(13)
     probes = [
-        Probe("early_train", fn=lambda c, _: ProbeOutput({"early_train": c["early"]}, cost=5.0), cost_prior=5.0),
+        Probe(
+            "early_train", fn=lambda c, _: ProbeOutput({"early_train": c["early"]}, cost=5.0), cost_prior=5.0
+        ),
         Probe(
             "full_train",
             fn=lambda c, _: ProbeOutput({"full_train": c["early"]}, cost=15.0),
@@ -336,7 +395,12 @@ def test_unbackfilled_dynamic_probe_preserves_conformal_exits_and_blindspots() -
     rng = random.Random(42)
     probes = [
         Probe("kl", fn=lambda c, _: ProbeOutput({"kl": c["kl"]}, cost=1.0), cost_prior=1.0),
-        Probe("shard_1", fn=lambda c, _: ProbeOutput({"shard_1": c["s1"]}, cost=10.0), cost_prior=10.0, shard_weight=0.5),
+        Probe(
+            "shard_1",
+            fn=lambda c, _: ProbeOutput({"shard_1": c["s1"]}, cost=10.0),
+            cost_prior=10.0,
+            shard_weight=0.5,
+        ),
         Probe(
             "shard_2",
             fn=lambda c, _: ProbeOutput({"shard_2": c["s2"]}, cost=20.0),
@@ -394,7 +458,12 @@ def test_full_cost_accounting_no_phantom_savings_and_variable_cost_honesty() -> 
     #    must book 0.0 saved on every full run and negative net saved_pct for aux-probe overhead.
     probes_a = [
         Probe("aux", fn=lambda c, _: ProbeOutput({"aux": c["x"]}, cost=2.0), cost_prior=2.0),
-        Probe("shard_1", fn=lambda c, _: ProbeOutput({"shard_1": c["s1"]}, cost=c["c1"]), cost_prior=200.0, shard_weight=0.5),
+        Probe(
+            "shard_1",
+            fn=lambda c, _: ProbeOutput({"shard_1": c["s1"]}, cost=c["c1"]),
+            cost_prior=200.0,
+            shard_weight=0.5,
+        ),
         Probe(
             "shard_2",
             fn=lambda c, _: ProbeOutput({"shard_2": c["s2"]}, cost=c["c2"]),
@@ -418,7 +487,12 @@ def test_full_cost_accounting_no_phantom_savings_and_variable_cost_honesty() -> 
     # B. Growing per-candidate training costs (Track 2 regression):
     #    lagging EMA must not turn genuine hard/conformal exits into speedup_x < 1.0!
     probes_b = [
-        Probe("train", fn=lambda c, _: ProbeOutput({"train": c["fgt"]}, cost=c["t_cost"]), cost_prior=20.0, hard_min=-3.0),
+        Probe(
+            "train",
+            fn=lambda c, _: ProbeOutput({"train": c["fgt"]}, cost=c["t_cost"]),
+            cost_prior=20.0,
+            hard_min=-3.0,
+        ),
         Probe(
             "eval_s",
             fn=lambda c, _: ProbeOutput({"eval_s": c["score"]}, cost=5.0),
@@ -451,7 +525,9 @@ def test_validation_and_invalid_candidates_do_not_inflate_savings(tmp_path: Path
     probes_a = [
         Probe(
             "contract",
-            fn=lambda c, _: ProbeOutput({"contract": 1.0 if c["valid"] else 0.0}, cost=0.05 if not c["valid"] else 5.0),
+            fn=lambda c, _: ProbeOutput(
+                {"contract": 1.0 if c["valid"] else 0.0}, cost=0.05 if not c["valid"] else 5.0
+            ),
             cost_prior=5.0,
             hard_min=0.5,
             is_validation=True,
@@ -492,15 +568,31 @@ def test_validation_and_invalid_candidates_do_not_inflate_savings(tmp_path: Path
     # B. Mixed probe (AST crash -> invalid=True; slow-kernel timeout -> failed=True, invalid=False)
     def _mixed_contract(c: dict[str, object], _st: object) -> ProbeOutput:
         if c["kind"] == "ast_crash":
-            return ProbeOutput({"contract": 0.0}, cost=0.01, failed=True, invalid=True, fail_reason="Forbidden call")
+            return ProbeOutput(
+                {"contract": 0.0}, cost=0.01, failed=True, invalid=True, fail_reason="Forbidden call"
+            )
         if c["kind"] == "timeout":
-            return ProbeOutput({"contract": 0.0}, cost=15.0, failed=True, invalid=False, fail_reason="Too slow >12s")
+            return ProbeOutput(
+                {"contract": 0.0}, cost=15.0, failed=True, invalid=False, fail_reason="Too slow >12s"
+            )
         return ProbeOutput({"contract": 1.0}, cost=5.0)
 
     probes_b = [
         Probe("contract", fn=_mixed_contract, cost_prior=5.0, hard_min=0.5),
-        Probe("s1", fn=lambda c, _: ProbeOutput({"s1": float(c["s1"])}, cost=20.0), cost_prior=20.0, shard_weight=0.5, depends_on=("contract",)),
-        Probe("s2", fn=lambda c, _: ProbeOutput({"s2": float(c["s2"])}, cost=80.0), cost_prior=80.0, shard_weight=0.5, depends_on=("s1",)),
+        Probe(
+            "s1",
+            fn=lambda c, _: ProbeOutput({"s1": float(c["s1"])}, cost=20.0),
+            cost_prior=20.0,
+            shard_weight=0.5,
+            depends_on=("contract",),
+        ),
+        Probe(
+            "s2",
+            fn=lambda c, _: ProbeOutput({"s2": float(c["s2"])}, cost=80.0),
+            cost_prior=80.0,
+            shard_weight=0.5,
+            depends_on=("s1",),
+        ),
     ]
     se_b = SpecEval(probes_b, min_warmup=6, audit_rate=0.0, alpha=0.10, score_bounds=(0.0, 100.0), seed=0)
     for i in range(6):
@@ -524,7 +616,9 @@ def test_validation_and_invalid_candidates_do_not_inflate_savings(tmp_path: Path
     # C. Lossless save/load resume preserves full stats (warmup + exits + invalid + audits)
     ledger = tmp_path / "mixed_ledger.jsonl"
     se_b.save(ledger)
-    resumed = SpecEval.load(ledger, probes=probes_b, min_warmup=6, audit_rate=0.0, alpha=0.10, score_bounds=(0.0, 100.0), seed=0)
+    resumed = SpecEval.load(
+        ledger, probes=probes_b, min_warmup=6, audit_rate=0.0, alpha=0.10, score_bounds=(0.0, 100.0), seed=0
+    )
     st_res = resumed.stats()
     for key in (
         "total_evaluated",
@@ -543,8 +637,152 @@ def test_validation_and_invalid_candidates_do_not_inflate_savings(tmp_path: Path
         assert st_res[key] == st_b[key], f"Mismatch on {key}: resumed={st_res[key]} vs live={st_b[key]}"
 
     # Warm-start load with include_in_stats=False keeps archive for conformal warmup without counting prior session in stats
-    warm_only = SpecEval.load(ledger, probes=probes_b, include_in_stats=False, min_warmup=6, audit_rate=0.0, alpha=0.10, score_bounds=(0.0, 100.0), seed=0)
+    warm_only = SpecEval.load(
+        ledger,
+        probes=probes_b,
+        include_in_stats=False,
+        min_warmup=6,
+        audit_rate=0.0,
+        alpha=0.10,
+        score_bounds=(0.0, 100.0),
+        seed=0,
+    )
     assert len(warm_only.records) == len(se_b.records)
     assert warm_only.stats()["total_evaluated"] == 0
     assert warm_only.stats()["archive_records"] == len(se_b.records)
     assert warm_only.stats()["uncounted_archive_records"] == len(se_b.records)
+
+
+def test_gate_only_probe_enforces_hard_bounds_without_conformal_exit_or_pollution() -> None:
+    """gate_only=True probes still enforce hard_min/hard_max yet never trigger conformal exits or enter X."""
+    from speceval.replay import ReplayItem, replay_archive
+
+    with pytest.raises(ValueError, match="gate_only"):
+        Probe("bad", is_target=True, gate_only=True)
+    with pytest.raises(ValueError, match="gate_only"):
+        Probe("bad_shard", shard_weight=0.5, gate_only=True)
+
+    probes = [
+        Probe("early_gate", fn=lambda c, _: c["early"], cost_prior=50.0, hard_min=-12.0, gate_only=True),
+        Probe("mid", fn=lambda c, _: c["mid"], cost_prior=60.0, depends_on=("early_gate",)),
+        Probe(
+            "fold_gate",
+            fn=lambda c, _: c["fold"],
+            cost_prior=100.0,
+            depends_on=("mid",),
+            hard_min=-0.05,
+            gate_only=True,
+        ),
+        Probe("target", fn=lambda c, _: c["y"], cost_prior=10.0, depends_on=("fold_gate",), is_target=True),
+    ]
+    pol = AdaptiveVOIPolicy(
+        alpha=0.05,
+        threshold=ThresholdSpec(mode="best_minus", margin=0.0),
+        min_warmup=8,
+        audit_rate=0.0,
+        score_bounds=(-50.0, 80.0),
+    )
+    se = SpecEval(probes, policy=pol, seed=0)
+
+    # Warmup: early_gate is tightly correlated on warmup seeds, while mid also predicts y well
+    for i in range(8):
+        v = float(i)
+        se.evaluate({"early": v, "mid": v, "fold": -0.001, "y": 1.0 + v}, candidate_id=f"w{i}")
+
+    # 1. Hard-bound catastrophe on early_gate STILL exits immediately
+    r_cat = se.evaluate({"early": -20.0, "mid": 0.0, "fold": 0.0, "y": -5.0}, candidate_id="catastrophe")
+    assert r_cat.exited_early and r_cat.hard_failed and r_cat.exit_stage == "early_gate"
+
+    # 2. High-upside winner that dips on early_gate (-8.0 > -12.0) MUST NOT be killed at early_gate!
+    r_win = se.evaluate({"early": -8.0, "mid": 8.5, "fold": -0.002, "y": 9.5}, candidate_id="winner_dip")
+    assert not r_win.exited_early, f"Winner was falsely killed at {r_win.exit_stage}: {r_win.exit_reason}"
+    assert r_win.score == pytest.approx(9.5)
+
+    # 3. Genuine dud that is weak at mid IS killed at mid (without early_gate polluting X)
+    r_dud = se.evaluate({"early": 5.0, "mid": -2.0, "fold": -0.001, "y": -1.0}, candidate_id="mid_dud")
+    assert r_dud.exited_early and not r_dud.hard_failed and r_dud.exit_stage == "mid"
+
+    # 4. probe_leaderboard marks gate_only cleanly & surrogate_blindspots excludes gate_only probes
+    lb = {row["probe"]: row for row in se.probe_leaderboard()}
+    assert lb["early_gate"]["gate_only"] is True
+    assert lb["fold_gate"]["gate_only"] is True
+    assert lb["mid"]["gate_only"] is False
+    spots = se.surrogate_blindspots(top_k=3)
+    assert spots and all("early_gate" not in s["observed_features"] for s in spots)
+
+    # 5. replay_archive preserves gate_only=True
+    items = [
+        ReplayItem(
+            f"r{i}",
+            None,
+            1.0 + i,
+            {"early_gate": float(i), "mid": float(i), "fold_gate": -0.001, "target": 1.0 + i},
+            {"early_gate": 50.0, "mid": 60.0, "fold_gate": 100.0, "target": 10.0},
+        )
+        for i in range(8)
+    ] + [
+        ReplayItem(
+            "dip_winner",
+            None,
+            9.5,
+            {"early_gate": -8.0, "mid": 8.5, "fold_gate": -0.001, "target": 9.5},
+            {"early_gate": 50.0, "mid": 60.0, "fold_gate": 100.0, "target": 10.0},
+        )
+    ]
+    rep = replay_archive(
+        items,
+        probes,
+        policy=AdaptiveVOIPolicy(
+            alpha=0.05, threshold=ThresholdSpec(mode="best_minus", margin=0.0), min_warmup=8, audit_rate=0.0
+        ),
+        top_k=1,
+    )
+    assert rep.top1_found
+
+
+def test_context_switch_at_six_and_stats_speedup_ceiling() -> None:
+    """Context surrogate activates at n_ctx=6 when R^2 beats global by >0.10, and stats() reports DAG ceiling."""
+    from speceval.types import EvaluationRecord
+
+    rng = random.Random(303)
+    recs: list[EvaluationRecord] = []
+    # 6 clean records in context "good" (R^2 ~ 0.99) + 10 inverted-slope records in "other" (global R^2 ~ 0)
+    for i in range(6):
+        x = float(i)
+        recs.append(
+            EvaluationRecord(f"g{i}", "good", {"m": x}, {"m": x}, {}, 2.0 + 1.5 * x + rng.gauss(0.0, 0.05))
+        )
+    for i in range(10):
+        x = float(i % 6)
+        recs.append(
+            EvaluationRecord(f"o{i}", "other", {"m": x}, {"m": x}, {}, 10.0 - 1.5 * x + rng.gauss(0.0, 0.05))
+        )
+
+    pol = AdaptiveVOIPolicy(min_warmup=10)
+    surr = pol._select_surrogate(["m"], recs, "good")
+    assert surr.n_samples == 6
+    assert surr.loo_r2 > 0.95
+
+    # Ceiling diagnostic on staged training DAG (early_gate=55 -> mid=68 -> fold_gate=112 -> shard1=1.5 -> shard2=1.5 -> rest=3.1)
+    staged_probes = [
+        Probe("early", cost_prior=55.0, gate_only=True),
+        Probe("mid", cost_prior=68.0, depends_on=("early",)),
+        Probe("fold", cost_prior=112.0, depends_on=("mid",), gate_only=True),
+        Probe("s1", cost_prior=1.5, shard_weight=0.25, depends_on=("fold",)),
+        Probe("s2", cost_prior=1.5, shard_weight=0.25, depends_on=("s1",)),
+        Probe("s3", cost_prior=3.1, shard_weight=0.50, depends_on=("s2",)),
+    ]
+    st_staged = SpecEval(staged_probes).stats()
+    # Full = 241.1; earliest non-gate screening probe is mid (55 + 68 = 123) -> skippable = 118.1 / 241.1 = 48.98%, ceiling = 1.96x
+    assert st_staged["skippable_cost_pct"] == pytest.approx(48.98, abs=0.1)
+    assert st_staged["max_speedup_ceiling"] == pytest.approx(1.96, abs=0.02)
+
+    # Pure shard cascade (16/16/32): earliest exit at 16 / 64 -> 75% skippable, 4.0x ceiling
+    shard_probes = [
+        Probe("s1", cost_prior=16.0, shard_weight=0.25),
+        Probe("s2", cost_prior=16.0, shard_weight=0.25, depends_on=("s1",)),
+        Probe("s3", cost_prior=32.0, shard_weight=0.50, depends_on=("s2",)),
+    ]
+    st_shards = SpecEval(shard_probes).stats()
+    assert st_shards["skippable_cost_pct"] == pytest.approx(75.0, abs=0.1)
+    assert st_shards["max_speedup_ceiling"] == pytest.approx(4.0, abs=0.02)

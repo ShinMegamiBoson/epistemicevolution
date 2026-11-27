@@ -58,6 +58,12 @@ class Probe:
         it records the candidate as ``invalid`` (unrunnable) rather than a valid candidate
         pruned early, so broken candidates do not inflate ``early_exits``,
         ``estimated_full_cost``, or ``speedup_x``.
+    gate_only:
+        If ``True``, marks this probe as a deterministic hard gate or prerequisite stage whose
+        outputs are excluded from ``ConformalSurrogate`` features and never trigger conformal
+        early-exit (only ``hard_min`` / ``hard_max`` / ``failed`` exits apply). Useful for
+        non-monotonic early training checkpoints or fold-drift sanity gates that would otherwise
+        pollute later surrogate fits or falsely prune high-upside structural candidates.
     description:
         Short human/LLM-readable explanation included in partial ASI diagnostic summaries.
     """
@@ -71,6 +77,7 @@ class Probe:
     hard_min: float | None = None
     hard_max: float | None = None
     is_validation: bool = False
+    gate_only: bool = False
     description: str = ""
 
     def __post_init__(self) -> None:
@@ -80,6 +87,8 @@ class Probe:
             raise ValueError(f"Probe '{self.name}' cost_prior must be > 0, got {self.cost_prior}")
         if self.shard_weight is not None and self.shard_weight <= 0:
             raise ValueError(f"Probe '{self.name}' shard_weight must be > 0, got {self.shard_weight}")
+        if self.gate_only and (self.is_target or self.shard_weight is not None):
+            raise ValueError(f"Probe '{self.name}' cannot be both gate_only and a target/shard probe")
 
 
 @dataclass
@@ -164,7 +173,9 @@ class CascadeResult:
 
     @property
     def is_full_eval(self) -> bool:
-        return self.score is not None and not self.exited_early and not self.accepted_early and not self.invalid
+        return (
+            self.score is not None and not self.exited_early and not self.accepted_early and not self.invalid
+        )
 
     @property
     def best_score_estimate(self) -> float:

@@ -101,6 +101,7 @@ def replay_archive(
                 hard_min=p.hard_min,
                 hard_max=p.hard_max,
                 is_validation=p.is_validation,
+                gate_only=p.gate_only,
                 description=p.description,
             )
         )
@@ -125,10 +126,7 @@ def replay_archive(
 
     # Compute ground-truth always-full target cost across items (including mandatory depends_on closure)
     req_closure = _required_target_closure({p.name: p for p in probe_specs})
-    always_full_cost = sum(
-        sum(float(item.probe_costs.get(tn, 0.0)) for tn in req_closure)
-        for item in items
-    )
+    always_full_cost = sum(sum(float(item.probe_costs.get(tn, 0.0)) for tn in req_closure) for item in items)
     total_cost = sum(r.total_cost for r in results)
     speedup = (always_full_cost / total_cost) if total_cost > 0 else 1.0
     saved_pct = (100.0 * (always_full_cost - total_cost) / always_full_cost) if always_full_cost > 0 else 0.0

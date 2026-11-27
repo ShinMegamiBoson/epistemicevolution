@@ -98,7 +98,9 @@ class SpecEval:
         shard_probes = [p for p in self.probes.values() if p.shard_weight is not None]
         target_probes = [p for p in self.probes.values() if p.is_target]
         if shard_probes and target_probes:
-            raise ValueError("Use either additive shard probes (shard_weight) OR explicit is_target=True probe, not both")
+            raise ValueError(
+                "Use either additive shard probes (shard_weight) OR explicit is_target=True probe, not both"
+            )
         if not shard_probes and len(target_probes) != 1:
             raise ValueError(
                 f"Expected exactly one probe with is_target=True (or >=1 shard_weight probes); found {len(target_probes)}"
@@ -133,7 +135,9 @@ class SpecEval:
         if probe.name in self.probes:
             raise ValueError(f"Probe '{probe.name}' is already registered")
         if probe.is_target or probe.shard_weight is not None:
-            raise ValueError("Dynamically registered probes must be auxiliary screening probes (is_target=False, shard_weight=None)")
+            raise ValueError(
+                "Dynamically registered probes must be auxiliary screening probes (is_target=False, shard_weight=None)"
+            )
         for dep in probe.depends_on:
             if dep not in self.probes:
                 raise ValueError(f"Probe '{probe.name}' depends on unknown probe '{dep}'")
@@ -177,7 +181,9 @@ class SpecEval:
                 scalar = out.values[probe_name]
                 rec.features[probe_name] = scalar
             else:
-                scalar = out.values[probe_name] if probe_name in out.values else next(iter(out.values.values()))
+                scalar = (
+                    out.values[probe_name] if probe_name in out.values else next(iter(out.values.values()))
+                )
                 for k, v in out.values.items():
                     fkey = k if k == probe_name or k.startswith(f"{probe_name}.") else f"{probe_name}.{k}"
                     rec.features[fkey] = v
@@ -187,7 +193,9 @@ class SpecEval:
             if rec.target_score is not None:
                 updated_labeled += 1
         if probe_name in self._probe_trials_remaining:
-            self._probe_trials_remaining[probe_name] = max(0, self._probe_trials_remaining[probe_name] - updated_labeled)
+            self._probe_trials_remaining[probe_name] = max(
+                0, self._probe_trials_remaining[probe_name] - updated_labeled
+            )
         return updated_total
 
     def surrogate_blindspots(self, *, top_k: int = 5) -> list[dict[str, Any]]:
@@ -203,15 +211,14 @@ class SpecEval:
         aux_names = {
             p.name
             for p in self.probes.values()
-            if not p.is_target and p.shard_weight is None and p.name not in self._retired_probes
+            if not p.is_target
+            and p.shard_weight is None
+            and not p.gate_only
+            and not p.is_validation
+            and p.name not in self._retired_probes
         }
         keys = sorted(
-            {
-                k
-                for r in full_recs
-                for k in r.features
-                if k in aux_names or k.split(".", 1)[0] in aux_names
-            }
+            {k for r in full_recs for k in r.features if k in aux_names or k.split(".", 1)[0] in aux_names}
         )
         if not keys:
             return []
@@ -226,9 +233,7 @@ class SpecEval:
             iv = surr.predict(r.features)
             err = float(r.target_score) - iv.predicted  # type: ignore[arg-type]
             obs_feats = {
-                k: round(r.features[k], 5)
-                for k in keys
-                if k in r.features and math.isfinite(r.features[k])
+                k: round(r.features[k], 5) for k in keys if k in r.features and math.isfinite(r.features[k])
             }
             spots.append(
                 {
@@ -252,7 +257,9 @@ class SpecEval:
         for p in self.probes.values():
             if p.is_target:
                 continue
-            keys = sorted({k for r in full_recs for k in r.features if k == p.name or k.startswith(f"{p.name}.")})
+            keys = sorted(
+                {k for r in full_recs for k in r.features if k == p.name or k.startswith(f"{p.name}.")}
+            )
             surr = ConformalSurrogate(keys).fit(full_recs) if keys else ConformalSurrogate([])
             c_est = self.cost_estimates.get(p.name, p.cost_prior)
             r2 = surr.loo_r2 if surr.n_samples >= 4 else 0.0
@@ -260,6 +267,8 @@ class SpecEval:
                 {
                     "probe": p.name,
                     "is_shard": p.shard_weight is not None,
+                    "gate_only": p.gate_only,
+                    "is_validation": p.is_validation,
                     "retired": p.name in self._retired_probes,
                     "trials_remaining": self._probe_trials_remaining.get(p.name, 0),
                     "n_labeled": surr.n_samples,
@@ -420,7 +429,9 @@ class SpecEval:
 
         if triggered_audit:
             session.audited = True
-            session.would_have_exited_at = session.state.completed_probes[-1] if session.state.completed_probes else None
+            session.would_have_exited_at = (
+                session.state.completed_probes[-1] if session.state.completed_probes else None
+            )
             if session.steps:
                 last = session.steps[-1]
                 session.steps[-1] = StepTrace(
@@ -438,7 +449,9 @@ class SpecEval:
         if act.kind == "finish":
             if act.decision == "early_exit":
                 session.exited_early = True
-                session.exit_stage = session.state.completed_probes[-1] if session.state.completed_probes else None
+                session.exit_stage = (
+                    session.state.completed_probes[-1] if session.state.completed_probes else None
+                )
                 session.exit_reason = act.reason
                 if session.steps:
                     last = session.steps[-1]
@@ -455,7 +468,9 @@ class SpecEval:
                     )
             elif act.decision == "early_accept":
                 session.accepted_early = True
-                session.exit_stage = session.state.completed_probes[-1] if session.state.completed_probes else None
+                session.exit_stage = (
+                    session.state.completed_probes[-1] if session.state.completed_probes else None
+                )
                 session.exit_reason = act.reason
                 if session.steps:
                     last = session.steps[-1]
@@ -534,7 +549,9 @@ class SpecEval:
         # Online cost EMA update (skip instant invalid/syntax crashes so probe cost priors stay honest)
         if measured_cost > 0 and not is_invalid:
             prev = self.cost_estimates[probe_name]
-            self.cost_estimates[probe_name] = (1.0 - self.cost_ema_alpha) * prev + self.cost_ema_alpha * measured_cost
+            self.cost_estimates[probe_name] = (
+                1.0 - self.cost_ema_alpha
+            ) * prev + self.cost_ema_alpha * measured_cost
 
         if is_invalid:
             decision = "invalid_exit"
@@ -774,7 +791,9 @@ class SpecEval:
             for pname, c in rec.probe_costs.items():
                 if pname in self.cost_estimates and c > 0:
                     prev = self.cost_estimates[pname]
-                    self.cost_estimates[pname] = (1.0 - self.cost_ema_alpha) * prev + self.cost_ema_alpha * float(c)
+                    self.cost_estimates[pname] = (
+                        1.0 - self.cost_ema_alpha
+                    ) * prev + self.cost_ema_alpha * float(c)
         self.records.append(rec)
         res = self._result_from_record(rec)
         if include_in_stats:
@@ -806,6 +825,7 @@ class SpecEval:
         invalid_cost = sum(r.total_cost for r in invalid_results)
         speedup = (est_full / tot_cost) if tot_cost > 0 else 1.0
         saved_pct = (100.0 * (est_full - tot_cost) / est_full) if est_full > 0 else 0.0
+        skippable_pct, max_ceiling = self._speedup_ceiling()
 
         return {
             "total_evaluated": n_total,
@@ -828,9 +848,56 @@ class SpecEval:
             "estimated_full_cost": round(est_full, 4),
             "speedup_x": round(speedup, 3),
             "cost_saved_pct": round(saved_pct, 2),
+            "skippable_cost_pct": round(skippable_pct, 2),
+            "max_speedup_ceiling": round(max_ceiling, 3),
             "cost_estimates": {k: round(v, 4) for k, v in self.cost_estimates.items()},
             "first_probe_by_context": {ctx: dict(cnt) for ctx, cnt in self._first_probe_counts.items()},
         }
+
+    def _speedup_ceiling(self) -> tuple[float, float]:
+        """Compute theoretical conformal speedup ceiling from the DAG's cheapest screening entry cost.
+
+        Returns ``(skippable_cost_pct, max_speedup_ceiling)`` where the unskippable floor is the
+        minimum transitive prerequisite cost required to reach any non-final, non-gate screening probe.
+        """
+        req = _required_target_closure(self.probes)
+        full_req = sum(self.cost_estimates.get(n, self.probes[n].cost_prior) for n in req if n in self.probes)
+        if full_req <= 0:
+            return 0.0, 1.0
+
+        def _ancestors_inclusive(name: str) -> set[str]:
+            seen: set[str] = set()
+            stack = [name]
+            while stack:
+                cur = stack.pop()
+                if cur in seen or cur not in self.probes:
+                    continue
+                seen.add(cur)
+                for dep in self.probes[cur].depends_on:
+                    if dep not in seen:
+                        stack.append(dep)
+            return seen
+
+        shard_names = {p.name for p in self.probes.values() if p.shard_weight is not None}
+        entry_costs: list[float] = []
+        for p in self.probes.values():
+            if p.is_target or p.gate_only or p.is_validation or p.name in self._retired_probes:
+                continue
+            anc = _ancestors_inclusive(p.name)
+            if p.shard_weight is not None and shard_names.issubset(anc):
+                # Completing this shard finishes all shards -> no remaining target cost to skip
+                continue
+            entry_costs.append(
+                sum(self.cost_estimates.get(a, self.probes[a].cost_prior) for a in anc if a in self.probes)
+            )
+
+        if not entry_costs:
+            return 0.0, 1.0
+        min_entry = min(min(entry_costs), full_req)
+        if min_entry <= 0:
+            return 100.0, float("inf")
+        skippable_pct = 100.0 * max(0.0, full_req - min_entry) / full_req
+        return skippable_pct, full_req / min_entry
 
     def save(self, path: str | Path) -> None:
         """Persist archive records & online cost estimates to JSONL for seamless resumption."""

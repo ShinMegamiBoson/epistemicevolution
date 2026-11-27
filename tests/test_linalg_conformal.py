@@ -37,7 +37,9 @@ def test_analytical_loo_matches_bruteforce_ridge() -> None:
         )
 
     lam = 1.5
-    surr = ConformalSurrogate(["x1", "x2"], ridge_grid=(lam,), use_leverage_scaling=False, robust_huber=False).fit(records)
+    surr = ConformalSurrogate(
+        ["x1", "x2"], ridge_grid=(lam,), use_leverage_scaling=False, robust_huber=False
+    ).fit(records)
     assert surr.n_samples == n
     assert surr.loo_r2 > 0.90
 
@@ -244,3 +246,58 @@ def test_sparse_and_unbackfilled_keys_do_not_blind_surrogate() -> None:
     assert s_disjoint.n_samples == 12
     assert s_disjoint.feature_keys == ("p_sharp",)
     assert s_disjoint.loo_r2 > 0.90
+
+
+def test_mallows_x_outlier_resists_leverage_collapse() -> None:
+    """A single extreme X-space outlier must not flatten slope or collapse LOO R^2 under robust_huber=True."""
+    rng = random.Random(101)
+    recs: list[EvaluationRecord] = []
+    for i in range(18):
+        x = rng.uniform(-1.0, 3.0)
+        y = 3.5 + 0.8 * x + rng.gauss(0.0, 0.25)
+        recs.append(EvaluationRecord(f"h{i}", "hybrid", {"early": x}, {"early": x}, {}, y))
+    # Inject a 10-MAD X-space leverage outlier with mild y (mirrors Inkling 3.9GB s09)
+    recs.append(EvaluationRecord("x_monster", "hybrid", {"early": -30.0}, {"early": -30.0}, {}, 1.0))
+
+    s_rob = ConformalSurrogate(["early"], robust_huber=True).fit(recs)
+    s_raw = ConformalSurrogate(["early"], robust_huber=False).fit(recs)
+    assert s_rob.loo_r2 > 0.70, f"Expected Mallows robust LOO R^2 > 0.70, got {s_rob.loo_r2}"
+    assert s_rob.loo_r2 > s_raw.loo_r2 + 0.25
+    # Verify healthy-cloud prediction accuracy under Mallows weights
+    iv_rob = s_rob.predict({"early": 2.5}, alpha=0.10)
+    iv_raw = s_raw.predict({"early": 2.5}, alpha=0.10)
+    assert abs(iv_rob.predicted - (3.5 + 0.8 * 2.5)) < 0.35
+    assert abs(iv_rob.predicted - (3.5 + 0.8 * 2.5)) < abs(iv_raw.predicted - (3.5 + 0.8 * 2.5))
+
+
+def test_noisy_feature_pruning_drops_superseded_probe_and_keeps_complementary() -> None:
+    """Dense superseded noise probes are pruned by LOO MSE, while complementary probes are retained."""
+    rng = random.Random(202)
+    # 1. Pure-noise early_probe + strong mid_probe (100% dense coverage on both)
+    recs: list[EvaluationRecord] = []
+    for i in range(22):
+        mid = rng.uniform(-2.0, 4.0)
+        early_noise = rng.uniform(-10.0, 10.0)
+        y = 4.0 + 1.2 * mid + rng.gauss(0.0, 0.25)
+        feats = {"early": early_noise, "mid": mid}
+        recs.append(EvaluationRecord(f"c{i}", None, feats, dict(feats), {}, y))
+
+    s_pruned = ConformalSurrogate(["early", "mid"], prune_noisy_features=True).fit(recs)
+    s_unpruned = ConformalSurrogate(["early", "mid"], prune_noisy_features=False).fit(recs)
+    assert s_pruned.feature_keys == ("mid",)
+    assert s_unpruned.feature_keys == ("early", "mid")
+    assert s_pruned.loo_r2 >= s_unpruned.loo_r2
+    iv_p = s_pruned.predict({"early": -9.0, "mid": 1.0}, alpha=0.10)
+    iv_u = s_unpruned.predict({"early": -9.0, "mid": 1.0}, alpha=0.10)
+    assert (iv_p.ucb - iv_p.lcb) < (iv_u.ucb - iv_u.lcb)
+
+    # 2. Two genuinely complementary features must both be kept
+    recs_comp: list[EvaluationRecord] = []
+    for i in range(24):
+        a = rng.uniform(-2.0, 2.0)
+        b = rng.uniform(-2.0, 2.0)
+        y = 5.0 + 2.0 * a + 2.0 * b + rng.gauss(0.0, 0.2)
+        recs_comp.append(EvaluationRecord(f"k{i}", None, {"a": a, "b": b}, {"a": a, "b": b}, {}, y))
+    s_comp = ConformalSurrogate(["a", "b"], prune_noisy_features=True).fit(recs_comp)
+    assert s_comp.feature_keys == ("a", "b")
+    assert s_comp.loo_r2 > 0.95
