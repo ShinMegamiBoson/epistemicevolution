@@ -118,6 +118,7 @@ def weighted_conformal_quantile(
     pairs = sorted(zip(values, ws), key=lambda p: p[0])
     total_w = sum(ws)
     test_w = (total_w / n) if w_test is None else max(1e-9, float(w_test))
+    n_eff = max(1.0, min(float(n), total_w / max(test_w, 1e-9)))
 
     if q >= 0.5:
         # Upper quantile: place test-point weight at +inf
@@ -129,7 +130,7 @@ def weighted_conformal_quantile(
             v_med = pairs[n // 2][0]
             spread = max(0.0, v_max - v_med)
             excess = min(1.0, max(0.0, (target_mass - total_w) / max(test_w, 1e-9)))
-            factor = excess / math.sqrt(max(1.0, float(n)))
+            factor = excess * (0.65 + 0.85 / math.sqrt(n_eff))
             return v_max + factor * spread
         cum = 0.0
         for val, w in pairs:
@@ -148,7 +149,7 @@ def weighted_conformal_quantile(
             v_med = pairs[n // 2][0]
             spread = max(0.0, v_med - v_min)
             excess = min(1.0, max(0.0, (test_w - target_mass) / max(test_w, 1e-9)))
-            factor = excess / math.sqrt(max(1.0, float(n)))
+            factor = excess * (0.65 + 0.85 / math.sqrt(n_eff))
             return v_min - factor * spread
         cum = test_w
         for val, w in pairs:

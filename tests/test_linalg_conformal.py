@@ -562,3 +562,16 @@ def test_changepoint_nexcp_adapts_to_regime_flip_and_ignores_crashes() -> None:
         recs_crash.append(EvaluationRecord(f"c{i}", None, {"x": z}, {"x": z}, {}, y))
     s_crash = ConformalSurrogate(["x"], drift_adaptation=True).fit(recs_crash)
     assert s_crash.drift_active is False
+
+
+def test_weighted_quantile_small_n_uses_effective_sample_size() -> None:
+    """When NexCP recency weights shrink total_w / w_test below 1/alpha - 1, small-n fallback
+    must scale with effective sample size n_eff = total_w / w_test rather than raw n."""
+    from speceval.linalg import weighted_conformal_quantile
+
+    vals = [float(i) for i in range(50)]
+    # 40 stale points downweighted to 0.05 + 10 fresh points at 1.0 -> total_w = 12.0 (< 19 for alpha=0.05)
+    rec_ws = [0.05] * 40 + [1.0] * 10
+    q_nexcp = weighted_conformal_quantile(vals, rec_ws, 0.95, w_test=1.0)
+    # Must exceed max(vals)=49.0 because total_w=12 < 19, with full student-t small-n safety margin
+    assert q_nexcp > 49.0 + 5.0
