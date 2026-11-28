@@ -80,6 +80,8 @@ class ConformalSurrogate:
         nl_r2_gain: float = 0.05,
         use_context_intercepts: bool = False,
         ctx_ridge: float = 1.5,
+        soft_z_cap: float = 5.0,
+        drift_adaptation: bool = True,
     ) -> None:
         self.requested_feature_keys: tuple[str, ...] = tuple(sorted(set(feature_keys)))
         self.feature_keys: tuple[str, ...] = self.requested_feature_keys
@@ -100,10 +102,13 @@ class ConformalSurrogate:
         self.nl_r2_gain = float(nl_r2_gain)
         self.use_context_intercepts = bool(use_context_intercepts)
         self.ctx_ridge = float(ctx_ridge)
+        self.soft_z_cap = max(0.0, float(soft_z_cap))
+        self.drift_adaptation = bool(drift_adaptation)
 
         self.use_remainder: bool = False
         self.w_obs_frac: float = 0.0
         self.w_rem_frac: float = 1.0
+        self.drift_active: bool = False
 
         self.n_samples: int = 0
         self.means: list[float] = []
@@ -150,13 +155,20 @@ class ConformalSurrogate:
         nl_transforms: Sequence[tuple[int, str]] = (),
         z_bounds: Sequence[tuple[float, float]] = (),
         ctx_levels: Sequence[str] = (),
+        apply_soft_z: bool = True,
     ) -> list[float]:
         zs: list[float] = []
+        cap = self.soft_z_cap if (self.robust_huber and apply_soft_z) else 0.0
         for k, mu, sd in zip(keys, means, stds):
             val = float(feats.get(k, mu))
             if not math.isfinite(val):
                 val = mu
-            zs.append((val - mu) / sd)
+            z = (val - mu) / sd
+            if cap > 0.0 and abs(z) > cap:
+                # Smooth soft-log compression outside [-cap, +cap] bounds extreme X-spike
+                # extrapolation without distorting in-distribution points or raw leverage/OOD.
+                z = math.copysign(cap + math.log1p(abs(z) - cap), z)
+            zs.append(z)
         row = [1.0] + zs
         for col_idx, kind in nl_transforms:
             z = zs[col_idx]
@@ -175,7 +187,9 @@ class ConformalSurrogate:
             row.append(1.0 if context == cl else 0.0)
         return row
 
-    def _encode_row(self, feats: dict[str, float], *, context: str | None = None) -> list[float]:
+    def _encode_row(
+        self, feats: dict[str, float], *, context: str | None = None, apply_soft_z: bool = True
+    ) -> list[float]:
         return self._encode_row_with(
             feats,
             self.feature_keys,
@@ -185,6 +199,7 @@ class ConformalSurrogate:
             nl_transforms=self.nl_transforms,
             z_bounds=self.z_bounds,
             ctx_levels=self.ctx_levels,
+            apply_soft_z=apply_soft_z,
         )
 
     def _fit_subset(
@@ -195,6 +210,7 @@ class ConformalSurrogate:
         *,
         nl_transforms: Sequence[tuple[int, str]] = (),
         ctx_levels: Sequence[str] = (),
+        recency_ws: Sequence[float] | None = None,
         need_resids: bool = True,
     ) -> dict[str, Any]:
         """Fit standardized (optionally Schweppe Huber-weighted) Ridge + analytical LOO."""
@@ -322,13 +338,34 @@ class ConformalSurrogate:
                     break
             irls_w = w_cur
 
-        means, stds, z_bounds, X, XtX, Xty, w_sum = _weighted_design(irls_w)
+        fit_w = (
+            [max(1e-6, rw * tw) for rw, tw in zip(irls_w, recency_ws)] if recency_ws is not None else irls_w
+        )
+        means, stds, z_bounds, X, XtX, Xty, w_sum = _weighted_design(fit_w)
+        X_raw = (
+            [
+                self._encode_row_with(
+                    r.features,
+                    keys,
+                    means,
+                    stds,
+                    context=r.context,
+                    nl_transforms=nl_transforms,
+                    z_bounds=z_bounds,
+                    ctx_levels=ctx_levels,
+                    apply_soft_z=False,
+                )
+                for r in usable
+            ]
+            if (self.robust_huber and self.soft_z_cap > 0.0 and need_resids and self.use_leverage_scaling)
+            else X
+        )
 
-        y_wmean = sum(rw * y for rw, y in zip(irls_w, y_vals)) / max(w_sum, 1e-12)
+        y_wmean = sum(rw * y for rw, y in zip(fit_w, y_vals)) / max(w_sum, 1e-12)
         err_cap = max(3.5 * scale_y, 1e-6) if (self.robust_huber and scale_y > 1e-6) else float("inf")
         r2_w: list[float] = []
         ss_tot_w = 0.0
-        for y, rw in zip(y_vals, irls_w):
+        for y, rw in zip(y_vals, fit_w):
             dev = abs(y - y_wmean)
             ew = rw * (err_cap / dev) ** 2 if (rw < 0.5 and dev > err_cap) else rw
             r2_w.append(ew)
@@ -354,7 +391,7 @@ class ConformalSurrogate:
             std_resids: list[float] = []
             loo_preds: list[float] = []
             loo_scales: list[float] = []
-            for row, y, rw, ew in zip(X, y_vals, irls_w, r2_w):
+            for row, raw_row, y, rw, ew in zip(X, X_raw, y_vals, fit_w, r2_w):
                 yhat = 0.0
                 for b, x in zip(beta, row):
                     yhat += b * x
@@ -371,7 +408,8 @@ class ConformalSurrogate:
                 if need_resids:
                     loo_preds.append(y - loo_err)
                     if self.use_leverage_scaling:
-                        s_loo = math.sqrt(1.0 + q_i / denom)
+                        q_raw = q_i if raw_row is row else max(q_i, forward_solve_norm_sq(L, raw_row))
+                        s_loo = math.sqrt(1.0 + q_raw / denom)
                         loo_scales.append(s_loo)
                         std_resids.append(loo_err / s_loo)
                     else:
@@ -410,7 +448,7 @@ class ConformalSurrogate:
         usable: Sequence[EvaluationRecord],
         ys: Sequence[float],
         base_pack: dict[str, Any],
-    ) -> tuple[dict[str, Any], float]:
+    ) -> tuple[dict[str, Any], float, bool]:
         """Optionally add LOO-gated hierarchical context intercepts and monotone-first nonlinearity.
 
         Returns ``(best_pack, probe_partial_r2)``. Whenever context intercepts are active,
@@ -525,7 +563,58 @@ class ConformalSurrogate:
                 else:
                     probe_partial_r2 = float(best_pack["r2"])
 
-        return best_pack, probe_partial_r2
+        # 3. Crash-immune Welch change-point & upward-drift NexCP adaptation (Barber et al. 2023)
+        drift_active = False
+        if self.drift_adaptation and n >= 18 and best_pack["std_resids"]:
+            res_s = best_pack["std_resids"]
+            r_med, r_sc = _robust_scale(res_s)
+            r_clean = (
+                [max(r_med - 3.0 * r_sc, min(r_med + 3.0 * r_sc, x)) for x in res_s]
+                if r_sc > 1e-9
+                else list(res_s)
+            )
+            best_t = 0.0
+            best_k = -1
+            for k in range(max(8, n - 26), n - 4):
+                old_r = r_clean[:k]
+                new_r = r_clean[k:]
+                m1 = sum(old_r) / len(old_r)
+                m2 = sum(new_r) / len(new_r)
+                v1 = sum((x - m1) ** 2 for x in old_r) / max(1, len(old_r) - 1)
+                v2 = sum((x - m2) ** 2 for x in new_r) / max(1, len(new_r) - 1)
+                t_val = (m2 - m1) / math.sqrt(v1 / len(old_r) + v2 / len(new_r) + 1e-9)
+                if t_val > best_t:
+                    best_t, best_k = t_val, k
+            rec_ws: list[float] | None = None
+            if best_t >= 3.0:
+                split_k = best_k
+                rec_ws = [
+                    0.08 * (0.94 ** (split_k - 1 - i)) if i < split_k else (0.97 ** (n - 1 - i))
+                    for i in range(n)
+                ]
+            else:
+                t_m = 0.5 * (n - 1)
+                r_m = sum(r_clean) / n
+                vt = sum((i - t_m) ** 2 for i in range(n))
+                vr = sum((r - r_m) ** 2 for r in r_clean)
+                if vt > 1e-12 and vr > 1e-12:
+                    corr_t = sum((i - t_m) * (r - r_m) for i, r in enumerate(r_clean)) / math.sqrt(vt * vr)
+                    if corr_t >= 0.32:
+                        rec_ws = [0.94 ** (n - 1 - i) for i in range(n)]
+            if rec_ws is not None:
+                best_pack = self._fit_subset(
+                    keys,
+                    usable,
+                    ys,
+                    nl_transforms=best_pack["nl_transforms"],
+                    ctx_levels=ctx_levels,
+                    recency_ws=rec_ws,
+                    need_resids=True,
+                )
+                best_pack["ws"] = [w * rw for w, rw in zip(best_pack["ws"], rec_ws)]
+                drift_active = True
+
+        return best_pack, probe_partial_r2, drift_active
 
     def _apply_hetero_bounds(self, std_resids: list[float], loo_preds: list[float]) -> list[float]:
         """Empirically-gated bounded-variance residual scaling for bounded targets [lo, hi]."""
@@ -566,6 +655,7 @@ class ConformalSurrogate:
         usable: Sequence[EvaluationRecord],
         pack: dict[str, Any],
         probe_partial_r2: float | None = None,
+        drift_active: bool = False,
     ) -> ConformalSurrogate:
         self.feature_keys = keys
         self.usable_records = list(usable)
@@ -586,6 +676,7 @@ class ConformalSurrogate:
         self.probe_partial_r2 = self.loo_r2 if probe_partial_r2 is None else float(probe_partial_r2)
         self.sample_weights = pack["ws"]
         self.y_mean = pack["y_mean"]
+        self.drift_active = bool(drift_active)
 
         if self.use_remainder:
             tot_ys = [float(r.target_score) for r in usable]  # type: ignore[arg-type]
@@ -627,6 +718,7 @@ class ConformalSurrogate:
         self.w_obs_frac = 0.0
         self.w_rem_frac = 1.0
         self._hetero_active = False
+        self.drift_active = False
 
         labeled = [
             r
@@ -686,10 +778,10 @@ class ConformalSurrogate:
         if len(present_keys) == 1:
             usable = [labeled[i] for i in sorted(joint_idxs)]
             ys = _extract_ys(usable)
-            pack, pr2 = self._maybe_upgrade_basis_and_ctx(
+            pack, pr2, da = self._maybe_upgrade_basis_and_ctx(
                 present_keys, usable, ys, self._fit_subset(present_keys, usable, ys)
             )
-            return self._apply_fitted_subset(present_keys, usable, pack, pr2)
+            return self._apply_fitted_subset(present_keys, usable, pack, pr2, da)
 
         if len(joint_idxs) >= max_cov:
             usable = [labeled[i] for i in sorted(joint_idxs)]
@@ -698,8 +790,8 @@ class ConformalSurrogate:
             win_ks, win_pack = self._prune_dense_features(
                 pf_ks, usable, ys, self._fit_subset(pf_ks, usable, ys)
             )
-            win_pack, pr2 = self._maybe_upgrade_basis_and_ctx(win_ks, usable, ys, win_pack)
-            return self._apply_fitted_subset(win_ks, usable, win_pack, pr2)
+            win_pack, pr2, da = self._maybe_upgrade_basis_and_ctx(win_ks, usable, ys, win_pack)
+            return self._apply_fitted_subset(win_ks, usable, win_pack, pr2, da)
 
         grouped: dict[tuple[str, frozenset[int]], list[str]] = {}
         for k in present_keys:
@@ -788,8 +880,8 @@ class ConformalSurrogate:
         win_ks, win_pack = self._prune_dense_features(win_ks, win_usable, win_ys, win_pack)
         if not win_pack["std_resids"]:
             win_pack = self._fit_subset(win_ks, win_usable, win_ys, need_resids=True)
-        win_pack, pr2 = self._maybe_upgrade_basis_and_ctx(win_ks, win_usable, win_ys, win_pack)
-        return self._apply_fitted_subset(win_ks, win_usable, win_pack, pr2)
+        win_pack, pr2, da = self._maybe_upgrade_basis_and_ctx(win_ks, win_usable, win_ys, win_pack)
+        return self._apply_fitted_subset(win_ks, win_usable, win_pack, pr2, da)
 
     def _prefilter_highdim(
         self,
@@ -902,24 +994,32 @@ class ConformalSurrogate:
                 feature_keys=self.feature_keys,
             )
 
-        row = self._encode_row(features, context=context)
+        row = self._encode_row(features, context=context, apply_soft_z=True)
+        raw_row = (
+            self._encode_row(features, context=context, apply_soft_z=False)
+            if (self.robust_huber and self.soft_z_cap > 0.0)
+            else row
+        )
         pred_core = sum(b * x for b, x in zip(self.beta, row))
-        lev_quad = max(0.0, forward_solve_norm_sq(self.L_chol, row))
+        lev_quad = max(0.0, forward_solve_norm_sq(self.L_chol, raw_row))
         scale = (math.sqrt(1.0 + lev_quad) if self.use_leverage_scaling else 1.0) * self._hetero_mult(
             pred_core
         )
 
+        wt_ov = 1.0 if self.drift_active else None
         q_hi = weighted_conformal_quantile(
             self.loo_residuals_std,
             self.sample_weights,
             1.0 - alpha,
             strict_finite_sample=self.strict_finite_sample,
+            w_test=wt_ov,
         )
         q_lo = weighted_conformal_quantile(
             self.loo_residuals_std,
             self.sample_weights,
             alpha,
             strict_finite_sample=self.strict_finite_sample,
+            w_test=wt_ov,
         )
 
         ucb_core = pred_core + q_hi * scale if math.isfinite(q_hi) else float("inf")
@@ -981,9 +1081,14 @@ class ConformalSurrogate:
         """Continuous empirical conformal probability ``P(Y < tau | S, x)`` from LOO residuals."""
         if self.n_samples < 6 or not self.beta or not self.loo_residuals_std:
             return None
-        row = self._encode_row(features, context=context)
+        row = self._encode_row(features, context=context, apply_soft_z=True)
+        raw_row = (
+            self._encode_row(features, context=context, apply_soft_z=False)
+            if (self.robust_huber and self.soft_z_cap > 0.0)
+            else row
+        )
         pred_core = sum(b * x for b, x in zip(self.beta, row))
-        lev_quad = max(0.0, forward_solve_norm_sq(self.L_chol, row))
+        lev_quad = max(0.0, forward_solve_norm_sq(self.L_chol, raw_row))
         scale = (math.sqrt(1.0 + lev_quad) if self.use_leverage_scaling else 1.0) * self._hetero_mult(
             pred_core
         )
@@ -1028,17 +1133,20 @@ class ConformalSurrogate:
             return self.y_mean, float("-inf"), float("inf")
         r_excl = self.loo_residuals_std[:idx] + self.loo_residuals_std[idx + 1 :]
         w_excl = self.sample_weights[:idx] + self.sample_weights[idx + 1 :]
+        wt_ov = 1.0 if self.drift_active else None
         q_hi = weighted_conformal_quantile(
             r_excl,
             w_excl,
             1.0 - alpha,
             strict_finite_sample=self.strict_finite_sample,
+            w_test=wt_ov,
         )
         q_lo = weighted_conformal_quantile(
             r_excl,
             w_excl,
             alpha,
             strict_finite_sample=self.strict_finite_sample,
+            w_test=wt_ov,
         )
         return q_lo, q_hi, self.loo_r2
 
@@ -1051,6 +1159,7 @@ class ConformalSurrogate:
             self.sample_weights,
             1.0 - alpha,
             strict_finite_sample=self.strict_finite_sample,
+            w_test=1.0 if self.drift_active else None,
         )
 
     def in_small_sample_fallback(self, alpha: float = 0.05) -> bool:
@@ -1059,8 +1168,8 @@ class ConformalSurrogate:
             return True
         ws = [max(1e-9, float(w)) for w in self.sample_weights]
         total_w = sum(ws)
-        mean_w = total_w / len(ws)
-        return (1.0 - alpha) * (total_w + mean_w) > total_w * (1.0 + 1e-12)
+        test_w = 1.0 if self.drift_active else (total_w / len(ws))
+        return (1.0 - alpha) * (total_w + test_w) > total_w * (1.0 + 1e-12)
 
     def typical_upper_margin(self, alpha: float = 0.05) -> float:
         """Expected archive-mean conformal upper margin ``q_{1-alpha} * sqrt(1 + d/n)``."""

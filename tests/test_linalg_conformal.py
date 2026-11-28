@@ -513,3 +513,52 @@ def test_highdim_robust_prefilter_recovers_signal_in_noisy_20d_bag() -> None:
     assert len(surr.feature_keys) <= 8
     assert "bag.f00" in surr.feature_keys and "bag.f01" in surr.feature_keys
     assert surr.loo_r2 > 0.90
+
+
+def test_soft_z_compression_prevents_x_spike_conformal_poisoning() -> None:
+    """Extreme negative X-spikes on normal-Y calibration points must not explode linear
+    extrapolation or poison q95, while raw max_abs_z still detects OOD inputs."""
+    rng = random.Random(808)
+    recs: list[EvaluationRecord] = []
+    for i in range(44):
+        z = rng.gauss(0.0, 1.0)
+        y = 55.0 + 10.0 * z + rng.gauss(0.0, 1.5)
+        px = z + rng.gauss(0.0, 0.15)
+        if i in (6, 17, 28, 38):
+            # Extreme negative X-spike with normal Y (would yield r = +350 without soft_z_cap!)
+            px = -35.0
+        recs.append(EvaluationRecord(f"x{i}", None, {"px": px}, {"px": px}, {}, y))
+    surr = ConformalSurrogate(["px"], robust_huber=True, soft_z_cap=4.0).fit(recs)
+    # Conformal half-width on clean in-distribution point stays tight (not poisoned to +100+)
+    iv_clean = surr.predict({"px": -1.5}, alpha=0.05)
+    assert iv_clean.ucb - iv_clean.predicted < 25.0
+    # Raw max_abs_z remains uncompressed so OOD guard still detects extreme inputs
+    assert surr.max_abs_z({"px": -35.0}) > 20.0
+
+
+def test_changepoint_nexcp_adapts_to_regime_flip_and_ignores_crashes() -> None:
+    """Crash-immune Welch change-point NexCP triggers on genuine regime shifts (lifting post-flip
+    predictions) while staying inactive under stationary extreme negative crashes."""
+    rng = random.Random(909)
+    # 1. Abrupt +20 upward regime shift after candidate 24
+    recs_shift: list[EvaluationRecord] = []
+    for i in range(42):
+        z = rng.gauss(0.0, 1.0)
+        y = (45.0 if i < 24 else 65.0) + 8.0 * z + rng.gauss(0.0, 1.5)
+        recs_shift.append(EvaluationRecord(f"s{i}", None, {"x": z}, {"x": z}, {}, y))
+    s_adapt = ConformalSurrogate(["x"], drift_adaptation=True).fit(recs_shift)
+    s_static = ConformalSurrogate(["x"], drift_adaptation=False).fit(recs_shift)
+    assert s_adapt.drift_active is True
+    assert s_adapt.predict({"x": 0.0}).predicted > s_static.predict({"x": 0.0}).predicted + 8.0
+    assert s_adapt.predict({"x": 0.0}).predicted > 60.0
+
+    # 2. Stationary sweep with severe -350 crashes must NOT trigger a fake change-point
+    recs_crash: list[EvaluationRecord] = []
+    for i in range(42):
+        z = rng.gauss(0.0, 1.0)
+        y = 50.0 + 8.0 * z + rng.gauss(0.0, 1.5)
+        if i in (3, 9, 14):
+            y = -350.0
+        recs_crash.append(EvaluationRecord(f"c{i}", None, {"x": z}, {"x": z}, {}, y))
+    s_crash = ConformalSurrogate(["x"], drift_adaptation=True).fit(recs_crash)
+    assert s_crash.drift_active is False

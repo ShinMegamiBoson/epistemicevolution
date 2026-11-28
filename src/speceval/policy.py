@@ -397,6 +397,8 @@ class AdaptiveVOIPolicy:
         heteroscedastic_bounds: bool = True,
         ood_z_thresh: float = 4.0,
         cost_floor_frac: float = 0.01,
+        stage_alpha_power: float = 0.25,
+        drift_adaptation: bool = True,
     ) -> None:
         if not (0.0 < alpha < 0.5):
             raise ValueError(f"alpha must be in (0, 0.5), got {alpha}")
@@ -425,6 +427,8 @@ class AdaptiveVOIPolicy:
         self.heteroscedastic_bounds = bool(heteroscedastic_bounds)
         self.ood_z_thresh = float(ood_z_thresh)
         self.cost_floor_frac = float(cost_floor_frac)
+        self.stage_alpha_power = max(0.0, float(stage_alpha_power))
+        self.drift_adaptation = bool(drift_adaptation)
 
         # Epoch-level surrogate cache (invalidated whenever archive labeled-set signature changes)
         self._cache_epoch: tuple[int, str, int] | None = None
@@ -453,6 +457,7 @@ class AdaptiveVOIPolicy:
             nl_r2_gain=self.nl_r2_gain,
             use_context_intercepts=(self.use_context_intercepts and allow_ctx_intercepts),
             ctx_ridge=self.ctx_ridge,
+            drift_adaptation=self.drift_adaptation,
         ).fit(records)
 
     def _select_surrogate(
@@ -507,8 +512,10 @@ class AdaptiveVOIPolicy:
         cur_surr: ConformalSurrogate | None,
         next_surr: ConformalSurrogate,
         cur_loo_ucbs: dict[str, float],
+        alpha: float | None = None,
     ) -> tuple[float, float]:
         """Estimate P(probe kills dud | survived S, context) and overall P(dud | S) using analytical LOO UCBs."""
+        eff_alpha = self.alpha if alpha is None else float(alpha)
         dud_global_n = 0.0
         dud_global_kills = 0.0
         dud_ctx_n = 0.0
@@ -520,7 +527,7 @@ class AdaptiveVOIPolicy:
 
         next_active = next_surr.feature_keys if next_surr.n_samples >= 4 else ()
         next_has_probe = any(k == probe.name or k.startswith(f"{probe.name}.") for k in next_active)
-        next_loo_ucbs = next_surr.loo_ucb_for_records(self.alpha) if next_has_probe else {}
+        next_loo_ucbs = next_surr.loo_ucb_for_records(eff_alpha) if next_has_probe else {}
         next_probe_r2 = next_surr.probe_partial_r2 if next_surr.ctx_levels else next_surr.loo_r2
         next_trusted = (
             next_probe_r2 >= self.min_surrogate_r2 or next_surr.total_effective_r2 >= self.min_surrogate_r2
@@ -715,6 +722,18 @@ class AdaptiveVOIPolicy:
                     return c_surr, g_surr
             return g_surr, g_surr
 
+        # Multi-stage sequential alpha-spending: controls familywise FNR across deep multi-probe
+        # cascades while preserving exact alpha when only one screening stage remains before target.
+        rem_screening = [
+            p for p in probes.values() if p.name not in done_set and not p.is_validation and not p.gate_only
+        ]
+        n_rem_stages = max(1, len(rem_screening))
+        stage_alpha = (
+            max(1e-4, self.alpha / (float(n_rem_stages) ** self.stage_alpha_power))
+            if (self.stage_alpha_power > 0.0 and n_rem_stages >= 2)
+            else self.alpha
+        )
+
         cur_keys = _feature_keys_for_probes(state.completed_probes, full_recs, state, probes=probes)
         cur_surr: ConformalSurrogate | None = None
         cur_global_r2 = 0.0
@@ -725,7 +744,7 @@ class AdaptiveVOIPolicy:
             cur_global_r2 = cur_g.loo_r2
             interval = cur_surr.predict(
                 state.features,
-                alpha=self.alpha,
+                alpha=stage_alpha,
                 hard_bounds=det_bounds,
                 context=state.context,
                 probe_scalars=state.probe_scalars,
@@ -861,7 +880,7 @@ class AdaptiveVOIPolicy:
             if p.name not in done_set and p.name in req_closure
         )
         total_obs_count = max(1, sum(len(r.probe_scalars) for r in records))
-        cur_loo_ucbs = cur_surr.loo_ucb_for_records(self.alpha) if cur_surr is not None else {}
+        cur_loo_ucbs = cur_surr.loo_ucb_for_records(stage_alpha) if cur_surr is not None else {}
         inst_p_dud = (
             cur_surr.predict_dud_probability(
                 state.features, tau, context=state.context, probe_scalars=state.probe_scalars
@@ -898,7 +917,15 @@ class AdaptiveVOIPolicy:
                 delta_r2 = dr2_global
 
             q_kill, p_dud = self._estimate_conditional_kill_rate(
-                p, records, full_recs, tau, state.context, cur_surr, next_surr, cur_loo_ucbs
+                p,
+                records,
+                full_recs,
+                tau,
+                state.context,
+                cur_surr,
+                next_surr,
+                cur_loo_ucbs,
+                alpha=stage_alpha,
             )
             n_seen_j = sum(
                 1

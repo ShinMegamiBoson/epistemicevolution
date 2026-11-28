@@ -1109,3 +1109,54 @@ def test_concave_net_ev_skips_near_zero_cost_distractors_and_empty_probe_values(
     se.record_probe(sess, "real_sig", ProbeOutput({}, cost=0.1, invalid=True, fail_reason="empty"))
     res_emp = se.finish(sess)
     assert res_emp.invalid is True and res_emp.score is None
+
+
+def test_multistage_alpha_spending_controls_deep_cascade_fnr() -> None:
+    """Deep 6-stage sequential cascade with stage_alpha_power > 0 preserves Top-1 and tight FNR
+    while achieving strong speedup."""
+    rng = random.Random(2027)
+    costs = [1.5, 3.0, 6.0, 12.0, 24.0, 50.0]
+    probes = [
+        Probe(
+            f"st{k}",
+            fn=(lambda c, _, kk=f"st{k}": ProbeOutput({kk: c[kk]}, cost=c[f"c{kk}"])),
+            cost_prior=costs[k],
+            depends_on=(f"st{k - 1}",) if k > 0 else (),
+        )
+        for k in range(5)
+    ]
+    probes.append(
+        Probe(
+            "target",
+            fn=lambda c, _: ProbeOutput({"target": c["y"]}, cost=costs[5]),
+            cost_prior=costs[5],
+            depends_on=("st4",),
+            is_target=True,
+        )
+    )
+    se = SpecEval(
+        probes,
+        policy=AdaptiveVOIPolicy(
+            alpha=0.05,
+            threshold=ThresholdSpec(mode="top_k", top_k=5),
+            min_warmup=14,
+            audit_rate=0.05,
+            stage_alpha_power=0.25,
+        ),
+        seed=3,
+    )
+    items = []
+    for i in range(75):
+        q = rng.gauss(50.0, 12.0)
+        cand: dict[str, float] = {}
+        for k in range(5):
+            cand[f"st{k}"] = q + rng.gauss(0.0, 5.5 - 0.9 * k)
+            cand[f"cst{k}"] = costs[k]
+        cand["y"] = q + rng.gauss(0.0, 1.2)
+        items.append((f"m{i:02d}", cand))
+
+    results = [se.evaluate(cand, candidate_id=cid) for cid, cand in items]
+    best_true_cid = max(items, key=lambda x: x[1]["y"])[0]
+    best_res = next(r for r in results if r.candidate_id == best_true_cid)
+    assert not best_res.exited_early, "Deep cascade alpha-spending falsely exited the Top-1 winner"
+    assert se.stats()["speedup_x"] > 1.8
