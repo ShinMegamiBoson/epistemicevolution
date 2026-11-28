@@ -98,10 +98,10 @@ Run `python benchmarks/run_benchmarks.py` to reproduce all three regimes:
 | **1. Context-flipping failure modes** (`n=120`) | `AlwaysFullPolicy` | `1.00x` | `0.0%` | Yes | `1.00` | — |
 | | `FixedCascade (A -> B)` | `1.42x` | `29.5%` | Yes | `1.00` | `0.000` |
 | | `FixedCascade (B -> A)` | `1.21x` | `17.5%` | Yes | `1.00` | `0.000` |
-| | **`AdaptiveVOIPolicy`** | **`2.15x`** | **`53.6%`** | **Yes** | **`1.00`** | **`0.000`** |
+| | **`AdaptiveVOIPolicy`** | **`2.12x`** | **`52.8%`** | **Yes** | **`1.00`** | **`0.000`** |
 | **2. Zero-overhead 64-item sharding** (`n=100`, causal IRT) | `AlwaysFullPolicy` | `1.00x` | `0.0%` | Yes | `1.00` | — |
-| | `AdaptiveVOI (naive order)` | `1.23x` | `18.5%` | Yes | `1.00` | `0.000` |
-| | **`AdaptiveVOI (causal IRT)`** | **`1.90x`** | **`47.5%`** | **Yes** | **`1.00`** | **`0.000`** |
+| | `AdaptiveVOI (naive order)` | `1.26x` | `20.5%` | Yes | `0.60` | `0.095` |
+| | **`AdaptiveVOI (causal IRT)`** | **`1.91x`** | **`47.8%`** | **Yes** | **`1.00`** | **`0.000`** |
 | **3. OOD breakthrough survival** (`n=100`, OOD top-1 at `i=75`) | `FixedCascade (no OOD guard)` | `2.94x` | `66.0%` | **No** | `0.67` | `0.056` |
 | | `AdaptiveVOI (no leverage / ctx guard)` | `2.94x` | `66.0%` | **No** | `0.67` | `0.056` |
 | | **`AdaptiveVOI (full guard)`** | **`2.38x`** | **`58.0%`** | **Yes** | **`1.00`** | **`0.000`** |
@@ -131,9 +131,7 @@ se.retire_probe("weak_proxy")
 
 ## How It Works
 
-1. **Analytical LOO Conformal Surrogate (`ConformalSurrogate`):** For any subset of observed probes $S$, fits standardized Ridge regression and computes exact leave-one-out residuals $e_i^{\text{LOO}} = (y_i - \hat{y}_i) / (1 - h_{ii})$ via Sherman-Morrison hat diagonals. Studentized residuals $r_i^{\text{std}} = (y_i - \hat{y}_i) / \sqrt{1 - h_{ii}}$ and test-point scale $\sqrt{1 + x^T A^{-1} x}$ widen bounds automatically on OOD inputs.
-2. **Shift-Corrected Conformal Quantiles:** Audited early-exits receive Horvitz-Thompson weight $w_i = 1 / p_{\text{audit}}$ in weighted conformal quantiles (Tibshirani et al. 2019), keeping miscoverage calibrated under selection.
-3. **Contextual Probe Ordering (`AdaptiveVOIPolicy`):** Selects the next eligible probe maximizing
-   $$\frac{\hat{q}_j(\text{ctx} \mid S) + \lambda \cdot \Delta R^2_{S \to S \cup \{j\}}(\text{ctx}) + \epsilon_{\text{UCB}}(j)}{\hat{c}_j}$$
-   with Empirical-Bayes shrinkage toward global statistics and a direct expected-cost check against jumping straight to target verification.
-4. **Offline Counterfactual Replay (`replay_archive` / `compare_policies`):** Validate policies chronologically on existing completed logs before enabling early-exit in production.
+1. **Analytical LOO Conformal Surrogate (`ConformalSurrogate`):** For any subset of observed probes $S$, fits standardized Schweppe-Huber Ridge regression using exact $O(d^2/2)$ triangular forward-solve leverage (`||L^{-1} x||^2`), analytical Sherman-Morrison LOO residuals, and empirically-gated bounded-variance heteroscedasticity. When partial additive shards are observed, predicts only the unobserved remainder with zero shrinkage on observed shards; supports monotone-first natural-boundary nonlinearity (`signed_log1p` first, interior-vertex support-clamped quadratic only when genuinely non-monotone) and hierarchical context intercepts guarded by partial-probe $R^2$ + upper-bound width checks.
+2. **Shift-Corrected & In-Context OOD-Safe Conformal Bounds:** Audited early-exits receive Horvitz-Thompson weighting in Tibshirani weighted conformal quantiles with smooth finite-sample small-$n$ ramps, paired with new-context protection and dimensionless in-context Mahalanobis $|z|$ OOD guarding on indirect proxies.
+3. **Concave Net-EV Contextual Probe Ordering (`AdaptiveVOIPolicy`):** Selects the next eligible probe via analytical LOO conditional kill rates, continuous instance-aware conformal dud probabilities $\hat{P}(Y < \tau \mid S, x)$, concave diminishing-returns marginal $\Delta R^2$, zero-overhead shard vs auxiliary net-EV accounting, and a smooth additive cost floor (with epoch-level surrogate caching).
+4. **Diversity- & Cost-Aware Sharding (`AdaptiveShardSplitter`) & Offline Replay (`replay_archive` / `compare_policies`):** Partitions item benchmarks by corrected rest-of-total discrimination, damped greedy orthogonal residual diversity, and optional per-item cost (`item_costs`), and validates policies chronologically on historical archives before production deployment.

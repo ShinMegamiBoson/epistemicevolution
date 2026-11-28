@@ -11,14 +11,19 @@ def cholesky_decompose(mat: list[list[float]]) -> list[list[float]]:
     n = len(mat)
     L = [[0.0] * n for _ in range(n)]
     for i in range(n):
+        row_i = mat[i]
+        L_i = L[i]
         for j in range(i + 1):
-            s = sum(L[i][k] * L[j][k] for k in range(j))
+            L_j = L[j]
+            s = 0.0
+            for k in range(j):
+                s += L_i[k] * L_j[k]
             if i == j:
-                diag = mat[i][i] - s
+                diag = row_i[i] - s
                 diag = max(1e-12, diag)
-                L[i][j] = math.sqrt(diag)
+                L_i[j] = math.sqrt(diag)
             else:
-                L[i][j] = (mat[i][j] - s) / L[j][j]
+                L_i[j] = (row_i[j] - s) / L_j[j]
     return L
 
 
@@ -27,13 +32,34 @@ def cholesky_solve(L: list[list[float]], b: Sequence[float]) -> list[float]:
     n = len(L)
     y = [0.0] * n
     for i in range(n):
-        s = b[i] - sum(L[i][k] * y[k] for k in range(i))
-        y[i] = s / L[i][i]
+        L_i = L[i]
+        s = b[i]
+        for k in range(i):
+            s -= L_i[k] * y[k]
+        y[i] = s / L_i[i]
     x = [0.0] * n
     for i in range(n - 1, -1, -1):
-        s = y[i] - sum(L[k][i] * x[k] for k in range(i + 1, n))
+        s = y[i]
+        for k in range(i + 1, n):
+            s -= L[k][i] * x[k]
         x[i] = s / L[i][i]
     return x
+
+
+def forward_solve_norm_sq(L: list[list[float]], v: Sequence[float]) -> float:
+    """Compute ``v^T (L @ L.T)^{-1} v = ||L^{-1} v||_2^2`` in ``O(d^2 / 2)`` without matrix inversion."""
+    n = len(L)
+    y = [0.0] * n
+    total = 0.0
+    for i in range(n):
+        L_i = L[i]
+        s = v[i]
+        for k in range(i):
+            s -= L_i[k] * y[k]
+        yi = s / L_i[i]
+        y[i] = yi
+        total += yi * yi
+    return total
 
 
 def cholesky_inverse(L: list[list[float]]) -> list[list[float]]:
@@ -76,7 +102,8 @@ def weighted_conformal_quantile(
     extra test-point mass ``w_{n+1} = mean(weights)`` at ``+inf`` so the quantile satisfies
     exact finite-sample coverage ``>= q``. When ``strict_finite_sample=False`` and the
     finite-sample rank exceeds the total calibration mass (small ``n < 1/alpha - 1``),
-    returns the empirical maximum with a conservative finite-sample margin instead of ``+inf``.
+    returns the empirical maximum plus a smooth excess-mass finite-sample tail margin
+    that vanishes continuously as ``n`` approaches ``ceil((1 - alpha) / alpha)``.
     """
     n = len(values)
     if n == 0:
@@ -96,11 +123,12 @@ def weighted_conformal_quantile(
         if target_mass > total_w * (1.0 + 1e-12):
             if strict_finite_sample:
                 return float("inf")
-            # Conservative small-sample fallback: max + spread / sqrt(n)
             v_max = pairs[-1][0]
             v_med = pairs[n // 2][0]
             spread = max(0.0, v_max - v_med)
-            return v_max + spread / math.sqrt(max(1.0, float(n)))
+            excess = min(1.0, max(0.0, (target_mass - total_w) / max(mean_w, 1e-9)))
+            factor = excess * (0.65 + 0.85 / math.sqrt(max(1.0, float(n))))
+            return v_max + factor * spread
         cum = 0.0
         for val, w in pairs:
             cum += w
@@ -117,7 +145,9 @@ def weighted_conformal_quantile(
             v_min = pairs[0][0]
             v_med = pairs[n // 2][0]
             spread = max(0.0, v_med - v_min)
-            return v_min - spread / math.sqrt(max(1.0, float(n)))
+            excess = min(1.0, max(0.0, (mean_w - target_mass) / max(mean_w, 1e-9)))
+            factor = excess * (0.65 + 0.85 / math.sqrt(max(1.0, float(n))))
+            return v_min - factor * spread
         cum = mean_w
         for val, w in pairs:
             cum += w

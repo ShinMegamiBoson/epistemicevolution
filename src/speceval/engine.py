@@ -561,7 +561,9 @@ class SpecEval:
         session.total_cost += measured_cost
         st.meta.update(out.meta)
 
-        if len(out.values) == 1 and probe_name in out.values:
+        if not out.values:
+            scalar = float("nan")
+        elif len(out.values) == 1 and probe_name in out.values:
             scalar = out.values[probe_name]
             st.features[probe_name] = scalar
         else:

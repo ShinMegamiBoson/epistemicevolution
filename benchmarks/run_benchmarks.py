@@ -60,9 +60,15 @@ def bench_context_flip(n: int = 120, seed: int = 1) -> None:
         probes,
         {
             "always_full": AlwaysFullPolicy(),
-            "fixed_A_then_B": FixedCascadePolicy(["probe_a", "probe_b", "full"], use_conformal=True, alpha=0.05, threshold=tau, min_warmup=16),
-            "fixed_B_then_A": FixedCascadePolicy(["probe_b", "probe_a", "full"], use_conformal=True, alpha=0.05, threshold=tau, min_warmup=16),
-            "adaptive_voi": AdaptiveVOIPolicy(alpha=0.05, threshold=tau, min_warmup=16, audit_rate=0.08, context_prior_strength=2.0),
+            "fixed_A_then_B": FixedCascadePolicy(
+                ["probe_a", "probe_b", "full"], use_conformal=True, alpha=0.05, threshold=tau, min_warmup=16
+            ),
+            "fixed_B_then_A": FixedCascadePolicy(
+                ["probe_b", "probe_a", "full"], use_conformal=True, alpha=0.05, threshold=tau, min_warmup=16
+            ),
+            "adaptive_voi": AdaptiveVOIPolicy(
+                alpha=0.05, threshold=tau, min_warmup=16, audit_rate=0.08, context_prior_strength=2.0
+            ),
         },
         top_k=5,
         seed=seed,
@@ -125,7 +131,9 @@ def bench_irt_sharded_eval(n: int = 100, seed: int = 2) -> None:
         probes,
         {
             "always_full": AlwaysFullPolicy(),
-            "adaptive_seq_shards": AdaptiveVOIPolicy(alpha=0.05, threshold=tau, min_warmup=20, audit_rate=0.08, score_bounds=(0.0, 100.0)),
+            "adaptive_seq_shards": AdaptiveVOIPolicy(
+                alpha=0.05, threshold=tau, min_warmup=20, audit_rate=0.08, score_bounds=(0.0, 100.0)
+            ),
         },
         top_k=5,
         seed=seed,
@@ -134,7 +142,9 @@ def bench_irt_sharded_eval(n: int = 100, seed: int = 2) -> None:
         _build_items(irt_shards),
         probes,
         {
-            "adaptive_irt_shards": AdaptiveVOIPolicy(alpha=0.05, threshold=tau, min_warmup=20, audit_rate=0.08, score_bounds=(0.0, 100.0)),
+            "adaptive_irt_shards": AdaptiveVOIPolicy(
+                alpha=0.05, threshold=tau, min_warmup=20, audit_rate=0.08, score_bounds=(0.0, 100.0)
+            ),
         },
         top_k=5,
         seed=seed,
@@ -183,9 +193,25 @@ def bench_ood_breakthrough_safety(n: int = 100, seed: int = 3) -> None:
         probes,
         {
             "always_full": AlwaysFullPolicy(),
-            "fixed_no_ood_guard": FixedCascadePolicy(["proxy", "full"], use_conformal=True, alpha=0.05, threshold=tau, min_warmup=15),
-            "adaptive_no_lev_no_ctx": AdaptiveVOIPolicy(alpha=0.05, threshold=tau, min_warmup=15, audit_rate=0.0, protect_new_context=False, use_leverage_scaling=False),
-            "adaptive_full_guard": AdaptiveVOIPolicy(alpha=0.05, threshold=tau, min_warmup=15, audit_rate=0.10, protect_new_context=True, use_leverage_scaling=True),
+            "fixed_no_ood_guard": FixedCascadePolicy(
+                ["proxy", "full"], use_conformal=True, alpha=0.05, threshold=tau, min_warmup=15
+            ),
+            "adaptive_no_lev_no_ctx": AdaptiveVOIPolicy(
+                alpha=0.05,
+                threshold=tau,
+                min_warmup=15,
+                audit_rate=0.0,
+                protect_new_context=False,
+                use_leverage_scaling=False,
+            ),
+            "adaptive_full_guard": AdaptiveVOIPolicy(
+                alpha=0.05,
+                threshold=tau,
+                min_warmup=15,
+                audit_rate=0.10,
+                protect_new_context=True,
+                use_leverage_scaling=True,
+            ),
         },
         top_k=3,
         seed=seed,

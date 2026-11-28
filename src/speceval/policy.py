@@ -1,10 +1,12 @@
 """Probe-ordering and early-exit policies for SpecEval cascades.
 
 Implements:
-- ``AdaptiveVOIPolicy``: Instance-adaptive probe ordering (Empirical-Bayes contextual
-  Smith's rule ``q_j / c_j`` + marginal analytical LOO ``R^2`` gain per unit cost) paired
-  with Studentized Jackknife+ conformal early-exit, new-context protection, and audit-floor
-  calibration against informative missingness.
+- ``AdaptiveVOIPolicy``: Instance-adaptive probe ordering (Concave Net-EV + analytical LOO
+  conditional kill-rate + continuous instance-aware dud probability + zero-overhead shard
+  accounting) paired with Studentized Jackknife+ conformal early-exit, exact additive-shard
+  remainder surrogates, hierarchical context intercepts with partial-probe R^2 guarding,
+  monotone-first natural-boundary nonlinearity, in-context OOD protection, and audit-floor
+  calibration.
 - ``FixedCascadePolicy``: Static user-defined probe order with either conformal or fixed thresholds
   (mirrors AlphaEvolve / OpenEvolve cascades for direct benchmarking).
 - ``AlwaysFullPolicy``: Runs all probes / full target with zero early exits (ground-truth baseline).
@@ -56,7 +58,6 @@ class ThresholdSpec:
             idx = min(len(scores) - 1, max(0, int(self.top_k) - 1))
             return scores[idx] - float(self.margin)
         if self.mode == "quantile":
-            # scores sorted descending; quantile 0.75 means top 25%
             asc = list(reversed(scores))
             pos = min(len(asc) - 1, max(0, math.floor(self.quantile * (len(asc) - 1))))
             return asc[pos] - float(self.margin)
@@ -113,6 +114,20 @@ def _shard_deterministic_bounds(
     return (obs_sum + rem_w * b_lo, obs_sum + rem_w * b_hi)
 
 
+def _obs_shard_info(
+    probe_names: Sequence[str],
+    probes: dict[str, Probe],
+) -> tuple[dict[str, float], float]:
+    """Return observed additive shard weights and total shard weight across the DAG."""
+    tot_w = sum(float(p.shard_weight) for p in probes.values() if p.shard_weight is not None)
+    obs = {
+        pn: float(probes[pn].shard_weight)  # type: ignore[arg-type]
+        for pn in probe_names
+        if pn in probes and probes[pn].shard_weight is not None
+    }
+    return obs, tot_w
+
+
 def _feature_keys_for_probes(
     probe_names: Sequence[str],
     records: Sequence[EvaluationRecord],
@@ -131,7 +146,6 @@ def _feature_keys_for_probes(
         p_set = set(probe_names)
     if not p_set:
         return []
-    # Match exact probe names and prefixed keys ("<probe>.<subkey>")
     for k in state.features:
         prefix = k.split(".", 1)[0]
         if k in p_set or prefix in p_set:
@@ -254,7 +268,6 @@ class FixedCascadePolicy:
         already_audited: bool,
         rng: random.Random,
     ) -> tuple[StepAction, PredictionInterval | None, float | None, bool]:
-        # Static cutoff check on most recent probe
         if state.completed_probes:
             last = state.completed_probes[-1]
             if last in self.static_cutoffs and last in state.probe_scalars:
@@ -272,7 +285,6 @@ class FixedCascadePolicy:
                         False,
                     )
 
-        # Optional conformal exit (skipped immediately after gate_only / validation probes)
         interval = None
         tau = self.threshold.resolve(records)
         full_recs = [r for r in records if not r.invalid and r.target_score is not None]
@@ -287,9 +299,20 @@ class FixedCascadePolicy:
         ):
             keys = _feature_keys_for_probes(state.completed_probes, full_recs, state, probes=probes)
             if keys:
-                surr = ConformalSurrogate(keys, score_bounds=self.score_bounds).fit(full_recs)
+                obs_sh, tot_sw = _obs_shard_info(state.completed_probes, probes)
+                surr = ConformalSurrogate(
+                    keys,
+                    score_bounds=self.score_bounds,
+                    shard_weights_obs=obs_sh,
+                    total_shard_weight=tot_sw,
+                ).fit(full_recs)
                 det = _shard_deterministic_bounds(state, probes, self.score_bounds)
-                interval = surr.predict(state.features, alpha=self.alpha, hard_bounds=det)
+                interval = surr.predict(
+                    state.features,
+                    alpha=self.alpha,
+                    hard_bounds=det,
+                    probe_scalars=state.probe_scalars,
+                )
                 if interval.ucb < tau:
                     return (
                         StepAction(
@@ -337,13 +360,15 @@ class AdaptiveVOIPolicy:
     """Instance-adaptive probe-ordering + Studentized conformal early-exit policy.
 
     At each step of evaluating a candidate:
-    1. Fits a fast Studentized LOO Conformal Surrogate over observed probes ``S``.
-    2. Early-exits if ``UCB_S(x) < tau`` (unless in warmup, a brand-new context/niche,
-       or selected by the ``audit_rate`` calibration coin flip).
-    3. Otherwise picks the next eligible probe maximizing contextual Value-of-Information
-       per unit cost (Empirical-Bayes Smith's rule ``q_j(context | S) / c_j`` plus
-       marginal analytical LOO ``R^2`` gain per unit cost), skipping auxiliary probes that
-       cannot pay back their cost against the remaining target evaluation.
+    1. Fits (or retrieves from epoch cache) a Studentized LOO Conformal Surrogate over observed
+       probes ``S`` — using exact additive-shard remainder regression when partial target shards
+       are present, hierarchical context intercepts guarded by partial-probe ``R^2``, monotone-first
+       natural-boundary nonlinearity, and empirically-gated bounded-variance heteroscedasticity.
+    2. Early-exits if ``UCB_S(x) < tau`` (unless in warmup, a brand-new context/niche, an
+       in-context extreme-OOD point on an indirect proxy, or selected by the ``audit_rate`` flip).
+    3. Otherwise picks the next eligible probe maximizing Concave Net-EV per unit smoothed cost
+       using analytical LOO conditional kill rates, continuous instance-aware conformal dud
+       probabilities, and exact zero-overhead shard vs extra-overhead auxiliary cost accounting.
     """
 
     def __init__(
@@ -356,15 +381,22 @@ class AdaptiveVOIPolicy:
         protect_new_context: bool = True,
         allow_early_accept: bool = False,
         accept_threshold: ThresholdSpec | None = None,
-        context_prior_strength: float = 5.0,
-        info_weight: float = 0.35,
-        explore_bonus: float = 0.08,
+        context_prior_strength: float = 2.5,
+        info_weight: float = 0.25,
+        explore_bonus: float = 0.10,
         use_leverage_scaling: bool = True,
         strict_finite_sample: bool = False,
         score_bounds: tuple[float, float] | None = None,
         min_surrogate_r2: float = 0.15,
         robust_huber: bool = True,
         prune_noisy_features: bool = True,
+        use_context_intercepts: bool = True,
+        ctx_ridge: float = 1.5,
+        nonlinear_basis: bool = True,
+        nl_r2_gain: float = 0.05,
+        heteroscedastic_bounds: bool = True,
+        ood_z_thresh: float = 4.0,
+        cost_floor_frac: float = 0.01,
     ) -> None:
         if not (0.0 < alpha < 0.5):
             raise ValueError(f"alpha must be in (0, 0.5), got {alpha}")
@@ -386,8 +418,27 @@ class AdaptiveVOIPolicy:
         self.min_surrogate_r2 = float(min_surrogate_r2)
         self.robust_huber = bool(robust_huber)
         self.prune_noisy_features = bool(prune_noisy_features)
+        self.use_context_intercepts = bool(use_context_intercepts)
+        self.ctx_ridge = float(ctx_ridge)
+        self.nonlinear_basis = bool(nonlinear_basis)
+        self.nl_r2_gain = float(nl_r2_gain)
+        self.heteroscedastic_bounds = bool(heteroscedastic_bounds)
+        self.ood_z_thresh = float(ood_z_thresh)
+        self.cost_floor_frac = float(cost_floor_frac)
 
-    def _fit_surrogate(self, keys: Sequence[str], records: Sequence[EvaluationRecord]) -> ConformalSurrogate:
+        # Epoch-level surrogate cache (invalidated whenever archive labeled-set signature changes)
+        self._cache_epoch: tuple[int, str, int] | None = None
+        self._fit_cache: dict[tuple[tuple[str, ...], str | None, tuple[str, ...]], ConformalSurrogate] = {}
+
+    def _fit_surrogate(
+        self,
+        keys: Sequence[str],
+        records: Sequence[EvaluationRecord],
+        *,
+        shard_weights_obs: dict[str, float] | None = None,
+        total_shard_weight: float = 0.0,
+        allow_ctx_intercepts: bool = False,
+    ) -> ConformalSurrogate:
         return ConformalSurrogate(
             keys,
             use_leverage_scaling=self.use_leverage_scaling,
@@ -395,6 +446,13 @@ class AdaptiveVOIPolicy:
             score_bounds=self.score_bounds,
             robust_huber=self.robust_huber,
             prune_noisy_features=self.prune_noisy_features,
+            shard_weights_obs=shard_weights_obs,
+            total_shard_weight=total_shard_weight,
+            heteroscedastic_bounds=self.heteroscedastic_bounds,
+            nonlinear_basis=self.nonlinear_basis,
+            nl_r2_gain=self.nl_r2_gain,
+            use_context_intercepts=(self.use_context_intercepts and allow_ctx_intercepts),
+            ctx_ridge=self.ctx_ridge,
         ).fit(records)
 
     def _select_surrogate(
@@ -402,21 +460,33 @@ class AdaptiveVOIPolicy:
         keys: Sequence[str],
         full_records: Sequence[EvaluationRecord],
         context: str | None,
+        *,
+        shard_weights_obs: dict[str, float] | None = None,
+        total_shard_weight: float = 0.0,
     ) -> ConformalSurrogate:
-        """Fit global surrogate and switch to context-specific surrogate when data, LOO R^2, and
-        conformal interval tightness warrant it (preventing small-n fallback width blowups)."""
-        global_surr = self._fit_surrogate(keys, full_records)
+        """Fit global (optionally context-intercept) surrogate and switch to isolated context
+        surrogate when data, LOO R^2, and conformal interval tightness warrant it."""
+        global_surr = self._fit_surrogate(
+            keys,
+            full_records,
+            shard_weights_obs=shard_weights_obs,
+            total_shard_weight=total_shard_weight,
+            allow_ctx_intercepts=True,
+        )
         if context is None:
             return global_surr
         ctx_recs = [r for r in full_records if r.context == context]
         min_ctx_n = max(6, min(8, self.min_warmup // 2))
         if len(ctx_recs) >= min_ctx_n:
-            ctx_surr = self._fit_surrogate(keys, ctx_recs)
+            ctx_surr = self._fit_surrogate(
+                keys,
+                ctx_recs,
+                shard_weights_obs=shard_weights_obs,
+                total_shard_weight=total_shard_weight,
+                allow_ctx_intercepts=False,
+            )
             r2_margin = 0.10 if ctx_surr.n_samples < 8 else 0.05
             if ctx_surr.n_samples >= min_ctx_n and ctx_surr.loo_r2 > global_surr.loo_r2 + r2_margin:
-                # If global_surr is already usable and ctx_surr sits in small-sample fallback
-                # (n_ctx < 1/alpha - 1), only switch when ctx_surr's upper conformal margin is
-                # actually at least as tight as global_surr's.
                 if (
                     global_surr.loo_r2 >= self.min_surrogate_r2
                     and ctx_surr.in_small_sample_fallback(self.alpha)
@@ -427,42 +497,18 @@ class AdaptiveVOIPolicy:
                 return ctx_surr
         return global_surr
 
-    def _blended_delta_r2(
-        self,
-        cur_keys: list[str],
-        next_keys: list[str],
-        full_records: Sequence[EvaluationRecord],
-        context: str | None,
-        cur_global_r2: float,
-        next_global_r2: float,
-    ) -> float:
-        """Empirical-Bayes shrinkage of context-specific LOO dR^2 toward global LOO dR^2."""
-        dr2_global = max(0.0, next_global_r2 - cur_global_r2)
-        if context is None:
-            return dr2_global
-        ctx_recs = [r for r in full_records if r.context == context]
-        n_ctx = len(ctx_recs)
-        if n_ctx < 6:
-            return dr2_global
-        cur_ctx_r2 = self._fit_surrogate(cur_keys, ctx_recs).loo_r2 if cur_keys else 0.0
-        next_ctx_r2 = self._fit_surrogate(next_keys, ctx_recs).loo_r2 if next_keys else 0.0
-        dr2_ctx = max(0.0, next_ctx_r2 - cur_ctx_r2)
-        m0 = self.context_prior_strength
-        return (n_ctx * dr2_ctx + m0 * dr2_global) / (n_ctx + m0)
-
     def _estimate_conditional_kill_rate(
         self,
         probe: Probe,
-        current_keys: list[str],
-        next_keys: list[str],
         all_records: Sequence[EvaluationRecord],
         full_records: Sequence[EvaluationRecord],
         tau: float,
         context: str | None,
         cur_surr: ConformalSurrogate | None,
         next_surr: ConformalSurrogate,
+        cur_loo_ucbs: dict[str, float],
     ) -> tuple[float, float]:
-        """Estimate P(probe kills dud | survived S, context) and overall P(dud | S)."""
+        """Estimate P(probe kills dud | survived S, context) and overall P(dud | S) using analytical LOO UCBs."""
         dud_global_n = 0.0
         dud_global_kills = 0.0
         dud_ctx_n = 0.0
@@ -472,10 +518,14 @@ class AdaptiveVOIPolicy:
         surv_ctx_total_w = 0.0
         surv_ctx_dud_w = 0.0
 
-        # 1. Count completed records (duds that survived S and whether S U {probe} kills them)
-        cur_active = cur_surr.feature_keys if (cur_surr is not None and cur_surr.n_samples >= 4) else ()
         next_active = next_surr.feature_keys if next_surr.n_samples >= 4 else ()
         next_has_probe = any(k == probe.name or k.startswith(f"{probe.name}.") for k in next_active)
+        next_loo_ucbs = next_surr.loo_ucb_for_records(self.alpha) if next_has_probe else {}
+        next_probe_r2 = next_surr.probe_partial_r2 if next_surr.ctx_levels else next_surr.loo_r2
+        next_trusted = (
+            next_probe_r2 >= self.min_surrogate_r2 or next_surr.total_effective_r2 >= self.min_surrogate_r2
+        )
+
         for r in full_records:
             if r.target_score is None or r.invalid:
                 continue
@@ -486,14 +536,9 @@ class AdaptiveVOIPolicy:
             if not probe_observed and not (next_has_probe and has_next):
                 continue
             w = float(r.audit_weight)
-            if (
-                cur_surr is not None
-                and cur_active
-                and all(k in r.features and math.isfinite(r.features[k]) for k in cur_active)
-            ):
-                pred_s = cur_surr.predict(r.features, alpha=self.alpha)
-                if pred_s.ucb < tau:
-                    continue
+            if r.candidate_id in cur_loo_ucbs and cur_loo_ucbs[r.candidate_id] < tau:
+                continue
+
             surv_total_w += w
             is_ctx = context is not None and r.context == context
             if is_ctx:
@@ -513,20 +558,25 @@ class AdaptiveVOIPolicy:
                     probe.hard_max is not None and v > probe.hard_max
                 ):
                     killed = True
-            if not killed and next_has_probe and has_next:
-                pred_next = next_surr.predict(r.features, alpha=self.alpha)
-                if pred_next.ucb < tau:
-                    killed = True
+            if not killed and next_has_probe and has_next and next_trusted:
+                if r.candidate_id in next_loo_ucbs:
+                    if next_loo_ucbs[r.candidate_id] < tau:
+                        killed = True
+                else:
+                    pred_next = next_surr.predict(
+                        r.features, alpha=self.alpha, context=r.context, probe_scalars=r.probe_scalars
+                    )
+                    if pred_next.ucb < tau:
+                        killed = True
 
             dud_global_n += w
             if killed:
                 dud_global_kills += w
-            if context is not None and r.context == context:
+            if is_ctx:
                 dud_ctx_n += w
                 if killed:
                     dud_ctx_kills += w
 
-        # 2. Also count early hard-bound failures on `probe` (which never ran target)
         for r in all_records:
             if r.target_score is not None or r.invalid:
                 continue
@@ -553,7 +603,6 @@ class AdaptiveVOIPolicy:
             m0 = self.context_prior_strength
             q_blended = (dud_ctx_n * q_ctx + m0 * q_global) / (dud_ctx_n + m0)
         elif context is not None and surv_ctx_total_w >= 4 and dud_ctx_n == 0:
-            # Surviving records in this context are almost all winners -> negligible extra kill utility
             q_blended = 0.05 * q_global
         else:
             q_blended = q_global
@@ -583,7 +632,6 @@ class AdaptiveVOIPolicy:
         tau = self.threshold.resolve(full_recs)
         done_set = set(state.completed_probes)
 
-        # Check if we are still in warmup -> collect full calibration features cheaply-first
         if n_full < self.min_warmup or tau is None:
             nxt = min(
                 elig,
@@ -606,20 +654,84 @@ class AdaptiveVOIPolicy:
                 False,
             )
 
-        # Compute conformal interval from currently observed non-gate probes S
+        # Invalidate epoch cache whenever the labeled archive changes (including backfill edits)
+        total_feat_entries = sum(len(r.features) for r in full_recs)
+        epoch_sig = (n_full, full_recs[-1].candidate_id, total_feat_entries)
+        if epoch_sig != self._cache_epoch:
+            self._cache_epoch = epoch_sig
+            self._fit_cache.clear()
+
+        ctx_recs_cache: list[EvaluationRecord] | None = None
+
+        def _get_ctx_recs() -> list[EvaluationRecord]:
+            nonlocal ctx_recs_cache
+            if ctx_recs_cache is None:
+                ctx_recs_cache = (
+                    [r for r in full_recs if r.context == state.context] if state.context is not None else []
+                )
+            return ctx_recs_cache
+
+        def _fit_cached(
+            keys: Sequence[str],
+            pnames_for_shards: Sequence[str],
+            scope_ctx: str | None,
+        ) -> ConformalSurrogate:
+            obs_sh, tot_sw = _obs_shard_info(pnames_for_shards, probes)
+            sh_sig = tuple(sorted(obs_sh.keys()))
+            ck = (tuple(keys), scope_ctx, sh_sig)
+            cached = self._fit_cache.get(ck)
+            if cached is not None:
+                return cached
+            recs_use = full_recs if scope_ctx is None else _get_ctx_recs()
+            s = self._fit_surrogate(
+                keys,
+                recs_use,
+                shard_weights_obs=obs_sh,
+                total_shard_weight=tot_sw,
+                allow_ctx_intercepts=(scope_ctx is None),
+            )
+            self._fit_cache[ck] = s
+            return s
+
+        def _select_cached(
+            keys: Sequence[str],
+            pnames_for_shards: Sequence[str],
+        ) -> tuple[ConformalSurrogate, ConformalSurrogate]:
+            g_surr = _fit_cached(keys, pnames_for_shards, None)
+            if state.context is None:
+                return g_surr, g_surr
+            c_recs = _get_ctx_recs()
+            min_ctx_n = max(6, min(8, self.min_warmup // 2))
+            if len(c_recs) >= min_ctx_n:
+                c_surr = _fit_cached(keys, pnames_for_shards, state.context)
+                r2_margin = 0.10 if c_surr.n_samples < 8 else 0.05
+                if c_surr.n_samples >= min_ctx_n and c_surr.loo_r2 > g_surr.loo_r2 + r2_margin:
+                    if (
+                        g_surr.loo_r2 >= self.min_surrogate_r2
+                        and c_surr.in_small_sample_fallback(self.alpha)
+                        and c_surr.typical_upper_margin(self.alpha) > g_surr.typical_upper_margin(self.alpha)
+                    ):
+                        return g_surr, g_surr
+                    return c_surr, g_surr
+            return g_surr, g_surr
+
         cur_keys = _feature_keys_for_probes(state.completed_probes, full_recs, state, probes=probes)
         cur_surr: ConformalSurrogate | None = None
         cur_global_r2 = 0.0
         det_bounds = _shard_deterministic_bounds(state, probes, self.score_bounds)
         interval: PredictionInterval | None = None
         if cur_keys:
-            cur_surr = self._select_surrogate(cur_keys, full_recs, state.context)
-            cur_global_r2 = self._fit_surrogate(cur_keys, full_recs).loo_r2
-            interval = cur_surr.predict(state.features, alpha=self.alpha, hard_bounds=det_bounds)
+            cur_surr, cur_g = _select_cached(cur_keys, state.completed_probes)
+            cur_global_r2 = cur_g.loo_r2
+            interval = cur_surr.predict(
+                state.features,
+                alpha=self.alpha,
+                hard_bounds=det_bounds,
+                context=state.context,
+                probe_scalars=state.probe_scalars,
+            )
 
         seen_contexts = {r.context for r in full_recs if r.context is not None}
-        # New-context protection shields novel niches from indirect proxy probes (e.g. KL/NLL),
-        # while allowing direct additive target shards (real benchmark items) to still prune clear duds.
         has_direct_shard = any(
             probes[pn].shard_weight is not None for pn in state.completed_probes if pn in probes
         )
@@ -629,12 +741,21 @@ class AdaptiveVOIPolicy:
             and state.context is not None
             and state.context not in seen_contexts
         )
+        # Dimensionless in-context OOD protection: protects extreme out-of-distribution inputs
+        # (|z| > ood_z_thresh) on indirect proxies once n >= 16 (where 1/n leverage shrinks) unless
+        # the proxy is near-exact (LOO R^2 >= 0.99).
+        is_ood_protected = (
+            self.use_leverage_scaling
+            and self.ood_z_thresh > 0.0
+            and cur_surr is not None
+            and cur_surr.n_samples >= 16
+            and cur_surr.loo_r2 < 0.99
+            and (not has_direct_shard)
+            and cur_surr.max_abs_z(state.features) > self.ood_z_thresh
+        )
         last_probe = probes.get(state.completed_probes[-1]) if state.completed_probes else None
         last_is_gate = last_probe is not None and (last_probe.gate_only or last_probe.is_validation)
 
-        # 1. Early-exit check (Studentized conformal UCB < tau, gated on minimum surrogate LOO R^2
-        # so weakly correlated probes cannot trigger outlier-driven false kills; skipped after gate_only
-        # probes. Only deterministic shard impossibility bypasses min_surrogate_r2.)
         det_impossible = det_bounds is not None and det_bounds[1] < tau
         surrogate_trusted = interval is not None and (
             (interval.n_samples >= 4 and interval.loo_r2 >= self.min_surrogate_r2) or det_impossible
@@ -645,10 +766,10 @@ class AdaptiveVOIPolicy:
             and not last_is_gate
             and not already_audited
             and not is_new_ctx
+            and not is_ood_protected
             and interval.ucb < tau
         ):
             if not det_impossible and self.audit_rate > 0.0 and rng.random() < self.audit_rate:
-                # Audit coin landed heads: keep evaluating to calibrate empirical FNR!
                 triggered_audit = True
             else:
                 return (
@@ -672,7 +793,6 @@ class AdaptiveVOIPolicy:
         else:
             triggered_audit = False
 
-        # 2. Optional early-accept check (for satisficing / threshold-passing workflows)
         if self.allow_early_accept and interval is not None and not already_audited and not triggered_audit:
             tau_acc = self.accept_threshold.resolve(full_recs) if self.accept_threshold is not None else tau
             if tau_acc is not None and interval.lcb > tau_acc:
@@ -694,7 +814,6 @@ class AdaptiveVOIPolicy:
                     False,
                 )
 
-        # If audited, jump straight to remaining target/shards to get ground-truth label cheaply
         if already_audited or triggered_audit:
             direct = [p for p in elig if p.is_target or p.shard_weight is not None]
             nxt = min(direct or elig, key=lambda p: cost_estimates.get(p.name, p.cost_prior))
@@ -714,7 +833,6 @@ class AdaptiveVOIPolicy:
                 triggered_audit,
             )
 
-        # 3. Choose next probe by Contextual Smith's Rule + Marginal VOI per unit cost
         target_elig = [p for p in elig if _is_final_target(p, probes, done_set)]
         screening_elig = [p for p in elig if not _is_final_target(p, probes, done_set)]
 
@@ -736,7 +854,6 @@ class AdaptiveVOIPolicy:
                 False,
             )
 
-        # Remaining mandatory target + prerequisite cost if we completed target verification
         req_closure = _required_target_closure(probes)
         rem_target_cost = sum(
             cost_estimates.get(p.name, p.cost_prior)
@@ -744,29 +861,45 @@ class AdaptiveVOIPolicy:
             if p.name not in done_set and p.name in req_closure
         )
         total_obs_count = max(1, sum(len(r.probe_scalars) for r in records))
+        cur_loo_ucbs = cur_surr.loo_ucb_for_records(self.alpha) if cur_surr is not None else {}
+        inst_p_dud = (
+            cur_surr.predict_dud_probability(
+                state.features, tau, context=state.context, probe_scalars=state.probe_scalars
+            )
+            if (cur_surr is not None and interval is not None and interval.loo_r2 >= self.min_surrogate_r2)
+            else None
+        )
 
         utilities: dict[str, float] = {}
         beneficial: list[tuple[float, Probe, float, float]] = []
 
         for p in screening_elig:
             c_j = max(1e-6, cost_estimates.get(p.name, p.cost_prior))
-            next_keys = _feature_keys_for_probes(
-                list(state.completed_probes) + [p.name], full_recs, state, probes=probes
-            )
-            next_surr = (
-                self._select_surrogate(next_keys, full_recs, state.context)
-                if next_keys
-                else ConformalSurrogate([])
-            )
-            next_global_r2 = self._fit_surrogate(next_keys, full_recs).loo_r2 if next_keys else 0.0
-            delta_r2 = self._blended_delta_r2(
-                cur_keys, next_keys, full_recs, state.context, cur_global_r2, next_global_r2
-            )
+            next_pnames = list(state.completed_probes) + [p.name]
+            next_keys = _feature_keys_for_probes(next_pnames, full_recs, state, probes=probes)
+            if next_keys:
+                next_surr, next_g = _select_cached(next_keys, next_pnames)
+                next_global_r2 = next_g.loo_r2
+            else:
+                next_surr = ConformalSurrogate([])
+                next_global_r2 = 0.0
+
+            dr2_global = max(0.0, next_global_r2 - cur_global_r2)
+            if state.context is not None and len(_get_ctx_recs()) >= 6:
+                c_cur_r2 = (
+                    _fit_cached(cur_keys, state.completed_probes, state.context).loo_r2 if cur_keys else 0.0
+                )
+                c_nxt_r2 = _fit_cached(next_keys, next_pnames, state.context).loo_r2 if next_keys else 0.0
+                dr2_ctx = max(0.0, c_nxt_r2 - c_cur_r2)
+                n_c = len(_get_ctx_recs())
+                m0 = self.context_prior_strength
+                delta_r2 = (n_c * dr2_ctx + m0 * dr2_global) / (n_c + m0)
+            else:
+                delta_r2 = dr2_global
 
             q_kill, p_dud = self._estimate_conditional_kill_rate(
-                p, cur_keys, next_keys, records, full_recs, tau, state.context, cur_surr, next_surr
+                p, records, full_recs, tau, state.context, cur_surr, next_surr, cur_loo_ucbs
             )
-            # UCB exploration bonus for probes rarely tried in this context
             n_seen_j = sum(
                 1
                 for r in records
@@ -774,21 +907,39 @@ class AdaptiveVOIPolicy:
             )
             exp_bonus = self.explore_bonus * math.sqrt(math.log(total_obs_count + 2.0) / (n_seen_j + 1.0))
 
-            # Instance-aware dud probability: if current LCB is already above tau, this candidate is
-            # almost certainly a winner (at most alpha risk of being a dud), so skip extra screening!
-            p_dud_eff = self.alpha if (interval is not None and interval.lcb > tau) else p_dud
+            if inst_p_dud is not None:
+                w_inst = min(0.90, max(0.25, interval.loo_r2 if interval is not None else 0.0))
+                p_dud_eff = w_inst * inst_p_dud + (1.0 - w_inst) * p_dud
+                if interval is not None and interval.lcb > tau:
+                    p_dud_eff = min(p_dud_eff, self.alpha)
+            else:
+                p_dud_eff = self.alpha if (interval is not None and interval.lcb > tau) else p_dud
+
             unlocks_dep = any(
                 p.name in other.depends_on and other.name not in done_set for other in probes.values()
             )
-            expected_savings = p_dud_eff * q_kill * rem_target_cost
             is_shard = p.shard_weight is not None
-            net_positive = (
-                is_shard
-                or unlocks_dep
-                or (expected_savings + self.info_weight * delta_r2 * rem_target_cost > c_j)
-            )
+            in_req = p.name in req_closure
 
-            util = (q_kill + self.info_weight * delta_r2 + exp_bonus) / c_j
+            # Concave Net-EV VOI: separates zero-overhead additive shards (avoidable = rem - cost)
+            # from extra-overhead auxiliary probes (5% net-EV hurdle) with smooth additive cost floor.
+            p_exit = max(0.0, min(1.0, q_kill)) * max(0.0, min(1.0, p_dud_eff))
+            info_term = (
+                (max(0.0, delta_r2) ** 0.80) * self.info_weight
+                + exp_bonus * 0.15
+                + (0.14 if unlocks_dep else 0.0)
+            )
+            info_val = rem_target_cost * info_term
+            if is_shard and in_req:
+                avoidable = max(0.0, rem_target_cost - c_j)
+                net_ev = p_exit * avoidable + info_val
+                net_positive = True
+            else:
+                net_ev = p_exit * rem_target_cost + info_val - c_j
+                net_positive = unlocks_dep or (net_ev > 0.05 * c_j)
+
+            denom = c_j + self.cost_floor_frac * max(1.0, rem_target_cost)
+            util = net_ev / denom
             utilities[p.name] = round(util, 6)
             if net_positive:
                 beneficial.append((util, p, q_kill, delta_r2))

@@ -3,12 +3,18 @@
 Key properties:
 1. Analytical Sherman-Morrison LOO residuals — uses 100% of the archive without wasting a
    holdout split and avoids optimistic in-sample residual bias.
-2. Leverage-scaled (Studentized) prediction intervals — out-of-distribution candidates far
-   from the archive automatically receive wider conformal bounds, preventing false early-exits
-   on novel discoveries.
-3. Importance-weighted conformal quantiles (Tibshirani et al. 2019) — combines naturally
-   passing full evaluations with audited early-exits without informative-missingness bias.
-4. Zero external dependencies — solves Ridge + LOO + R^2 in sub-millisecond pure Python.
+2. Leverage-scaled (Studentized) prediction intervals with optional empirically-gated
+   bounded-variance heteroscedasticity — out-of-distribution candidates far from the archive
+   automatically receive wider conformal bounds, preventing false early-exits on novel discoveries.
+3. Exact additive-shard remainder regression — when partial target shards are observed,
+   predicts only the unobserved remainder with zero Ridge shrinkage on observed shards.
+4. Monotone-first, natural-boundary LOO-gated nonlinearity — prefers strictly monotone
+   ``signed_log1p(z)`` for saturating/exponential proxies and permits interior-vertex
+   quadratic basis terms only with support-clamped boundaries.
+5. Hierarchical ridge-penalized context intercepts with partial-probe ``R^2`` guarding so
+   context offsets improve accuracy without letting uninformative probes borrow context ``R^2``.
+6. Zero external dependencies — solves Ridge + LOO + R^2 in sub-millisecond pure Python using
+   ``O(d^2 / 2)`` triangular forward-solve leverage computation.
 """
 
 from __future__ import annotations
@@ -22,7 +28,7 @@ from .linalg import (
     cholesky_decompose,
     cholesky_inverse,
     cholesky_solve,
-    quad_form,
+    forward_solve_norm_sq,
     weighted_conformal_quantile,
 )
 from .types import EvaluationRecord
@@ -41,8 +47,17 @@ class PredictionInterval:
     feature_keys: tuple[str, ...]
 
 
+def _robust_scale(vals: Sequence[float]) -> tuple[float, float]:
+    s = sorted(vals)
+    m = len(s)
+    med = s[m // 2]
+    mad = sorted(abs(v - med) for v in s)[m // 2] * 1.4826
+    iqr_s = (s[(3 * m) // 4] - s[m // 4]) / 1.349
+    return med, max(mad, iqr_s)
+
+
 class ConformalSurrogate:
-    """Regularized linear surrogate with analytical LOO conformal intervals over feature subset K."""
+    """Regularized linear/monotone-nonlinear surrogate with analytical LOO conformal intervals."""
 
     def __init__(
         self,
@@ -55,7 +70,15 @@ class ConformalSurrogate:
         robust_huber: bool = True,
         huber_k: float = 2.5,
         prune_noisy_features: bool = True,
+        prune_max_checks: int = 3,
         exclude_in_sample: bool = True,
+        shard_weights_obs: dict[str, float] | None = None,
+        total_shard_weight: float = 0.0,
+        heteroscedastic_bounds: bool = True,
+        nonlinear_basis: bool = True,
+        nl_r2_gain: float = 0.05,
+        use_context_intercepts: bool = False,
+        ctx_ridge: float = 1.5,
     ) -> None:
         self.requested_feature_keys: tuple[str, ...] = tuple(sorted(set(feature_keys)))
         self.feature_keys: tuple[str, ...] = self.requested_feature_keys
@@ -66,18 +89,53 @@ class ConformalSurrogate:
         self.robust_huber = bool(robust_huber)
         self.huber_k = float(huber_k)
         self.prune_noisy_features = bool(prune_noisy_features)
+        self.prune_max_checks = max(0, int(prune_max_checks))
         self.exclude_in_sample = bool(exclude_in_sample)
+        self.shard_weights_obs: dict[str, float] = dict(shard_weights_obs or {})
+        self.total_shard_weight: float = float(total_shard_weight)
+        self.heteroscedastic_bounds = bool(heteroscedastic_bounds)
+        self.nonlinear_basis = bool(nonlinear_basis)
+        self.nl_r2_gain = float(nl_r2_gain)
+        self.use_context_intercepts = bool(use_context_intercepts)
+        self.ctx_ridge = float(ctx_ridge)
+
+        self.use_remainder: bool = False
+        self.w_obs_frac: float = 0.0
+        self.w_rem_frac: float = 1.0
 
         self.n_samples: int = 0
         self.means: list[float] = []
         self.stds: list[float] = []
+        self.z_bounds: list[tuple[float, float]] = []
+        self.nl_transforms: list[tuple[int, str]] = []
+        self.ctx_levels: list[str] = []
         self.beta: list[float] = []
+        self.L_chol: list[list[float]] = []
         self.A_inv: list[list[float]] = []
         self.best_lambda: float = 1.0
         self.loo_r2: float = 0.0
+        self.total_effective_r2: float = 0.0
+        self.probe_partial_r2: float = 0.0
         self.loo_residuals_std: list[float] = []
+        self.loo_preds: list[float] = []
+        self.loo_scales: list[float] = []
         self.sample_weights: list[float] = []
+        self.usable_records: list[EvaluationRecord] = []
         self.y_mean: float = 0.0
+
+        self._hetero_active: bool = False
+        self._hetero_lo: float = 0.0
+        self._hetero_span: float = 1.0
+
+    def _compute_y_obs(self, probe_scalars: dict[str, float]) -> float | None:
+        if not self.shard_weights_obs or self.total_shard_weight <= 0.0:
+            return None
+        s = 0.0
+        for pname, w in self.shard_weights_obs.items():
+            if pname not in probe_scalars or not math.isfinite(probe_scalars[pname]):
+                return None
+            s += (w / self.total_shard_weight) * float(probe_scalars[pname])
+        return s
 
     def _encode_row_with(
         self,
@@ -85,91 +143,134 @@ class ConformalSurrogate:
         keys: Sequence[str],
         means: Sequence[float],
         stds: Sequence[float],
+        *,
+        context: str | None = None,
+        nl_transforms: Sequence[tuple[int, str]] = (),
+        z_bounds: Sequence[tuple[float, float]] = (),
+        ctx_levels: Sequence[str] = (),
     ) -> list[float]:
-        row = [1.0]
+        zs: list[float] = []
         for k, mu, sd in zip(keys, means, stds):
             val = float(feats.get(k, mu))
             if not math.isfinite(val):
                 val = mu
-            row.append((val - mu) / sd)
+            zs.append((val - mu) / sd)
+        row = [1.0] + zs
+        for col_idx, kind in nl_transforms:
+            z = zs[col_idx]
+            if kind == "slog":
+                zc = max(-8.0, min(8.0, z))
+                row.append(math.copysign(math.log1p(abs(zc)), zc))
+            elif kind == "sq":
+                # Natural-spline boundary clamping: never extrapolate quadratic curvature beyond calibration support
+                if col_idx < len(z_bounds):
+                    zlo, zhi = z_bounds[col_idx]
+                    zc = max(zlo, min(zhi, z))
+                else:
+                    zc = max(-4.0, min(4.0, z))
+                row.append((zc * zc - 1.0) / 1.41421356)
+        for cl in ctx_levels:
+            row.append(1.0 if context == cl else 0.0)
         return row
 
-    def _encode_row(self, feats: dict[str, float]) -> list[float]:
-        return self._encode_row_with(feats, self.feature_keys, self.means, self.stds)
+    def _encode_row(self, feats: dict[str, float], *, context: str | None = None) -> list[float]:
+        return self._encode_row_with(
+            feats,
+            self.feature_keys,
+            self.means,
+            self.stds,
+            context=context,
+            nl_transforms=self.nl_transforms,
+            z_bounds=self.z_bounds,
+            ctx_levels=self.ctx_levels,
+        )
 
     def _fit_subset(
         self,
         keys: tuple[str, ...],
         usable: Sequence[EvaluationRecord],
-    ) -> tuple[
-        float,
-        float,
-        list[float],
-        list[float],
-        list[float],
-        list[list[float]],
-        float,
-        list[float],
-        list[float],
-        float,
-    ]:
-        """Fit standardized (optionally Huber-weighted) Ridge + analytical LOO on an exact complete subset."""
+        ys: Sequence[float] | None = None,
+        *,
+        nl_transforms: Sequence[tuple[int, str]] = (),
+        ctx_levels: Sequence[str] = (),
+        need_resids: bool = True,
+    ) -> dict[str, Any]:
+        """Fit standardized (optionally Schweppe Huber-weighted) Ridge + analytical LOO."""
         n = len(usable)
-        ys = [float(r.target_score) for r in usable]  # type: ignore[arg-type]
+        y_vals = [float(r.target_score) for r in usable] if ys is None else list(ys)  # type: ignore[arg-type]
         ws = [max(1e-6, float(r.audit_weight)) for r in usable]
-        y_mean = sum(ys) / n
-        p = len(keys)
+        y_mean = sum(y_vals) / n
+        p_lin = len(keys)
+        p_nl = len(nl_transforms)
+        p_ctx = len(ctx_levels)
+        p = p_lin + p_nl + p_ctx
+        d = p + 1
+        ctx_start = 1 + p_lin + p_nl
 
         raw_cols: list[list[float]] = [[float(r.features[k]) for r in usable] for k in keys]
 
-        # Optional Schweppe/Huber-Mallows IRLS sample weights (downweights true residual/leverage
-        # outliers when standardizing, fitting beta, and selecting lambda/LOO R^2, while preserving
-        # genuine inlier duds in winner-heavy truncated archives AND keeping exact unclipped y_i
-        # and residuals for finite-sample conformal quantile calibration!).
-        def _robust_scale(vals: Sequence[float]) -> tuple[float, float]:
-            s = sorted(vals)
-            m = len(s)
-            med = s[m // 2]
-            mad = sorted(abs(v - med) for v in s)[m // 2] * 1.4826
-            iqr_s = (s[(3 * m) // 4] - s[m // 4]) / 1.349
-            return med, max(mad, iqr_s)
-
         def _weighted_design(
             wts: Sequence[float],
-        ) -> tuple[list[float], list[float], list[list[float]], list[list[float]], list[float], float]:
+        ) -> tuple[
+            list[float],
+            list[float],
+            list[tuple[float, float]],
+            list[list[float]],
+            list[list[float]],
+            list[float],
+            float,
+        ]:
             ws_tot = max(sum(wts), 1e-12)
             ms: list[float] = []
             sds: list[float] = []
+            zbs: list[tuple[float, float]] = []
             for col in raw_cols:
                 mu = sum(rw * v for rw, v in zip(wts, col)) / ws_tot
                 var = sum(rw * (v - mu) ** 2 for rw, v in zip(wts, col)) / ws_tot
+                sd = math.sqrt(var) if var > 1e-12 else 1.0
                 ms.append(mu)
-                sds.append(math.sqrt(var) if var > 1e-12 else 1.0)
-            X_mat = [self._encode_row_with(r.features, keys, ms, sds) for r in usable]
-            d_dim = p + 1
-            xtx = [[0.0] * d_dim for _ in range(d_dim)]
-            xty = [0.0] * d_dim
-            for row, y_val, rw in zip(X_mat, ys, wts):
-                for i in range(d_dim):
+                sds.append(sd)
+                if nl_transforms:
+                    z_col = [(v - mu) / sd for v in col]
+                    zbs.append((min(z_col), max(z_col)))
+            X_mat = [
+                self._encode_row_with(
+                    r.features,
+                    keys,
+                    ms,
+                    sds,
+                    context=r.context,
+                    nl_transforms=nl_transforms,
+                    z_bounds=zbs,
+                    ctx_levels=ctx_levels,
+                )
+                for r in usable
+            ]
+            xtx = [[0.0] * d for _ in range(d)]
+            xty = [0.0] * d
+            for row, y_val, rw in zip(X_mat, y_vals, wts):
+                for i in range(d):
                     ri = row[i] * rw
+                    if ri == 0.0:
+                        continue
                     xty[i] += ri * y_val
-                    for j in range(i, d_dim):
-                        xtx[i][j] += ri * row[j]
-            for i in range(d_dim):
+                    xtx_i = xtx[i]
+                    for j in range(i, d):
+                        xtx_i[j] += ri * row[j]
+            for i in range(d):
                 for j in range(i):
                     xtx[i][j] = xtx[j][i]
-            return ms, sds, X_mat, xtx, xty, ws_tot
+            return ms, sds, zbs, X_mat, xtx, xty, ws_tot
 
         irls_w = [1.0] * n
         scale_y = 0.0
-        if self.robust_huber and n >= 8 and p > 0:
-            y_med, scale_y = _robust_scale(ys)
+        if self.robust_huber and n >= 8 and p_lin > 0:
+            y_med, scale_y = _robust_scale(y_vals)
             w_y0 = [1.0] * n
             if scale_y > 1e-6:
                 thresh_y = self.huber_k * scale_y
-                w_y0 = [1.0 if abs(y - y_med) <= thresh_y else (thresh_y / abs(y - y_med)) for y in ys]
+                w_y0 = [1.0 if abs(y - y_med) <= thresh_y else (thresh_y / abs(y - y_med)) for y in y_vals]
 
-            # Mallows X-space robust scale weights (leaves discrete/binary columns untouched)
             col_stats = [_robust_scale(col) for col in raw_cols]
             thresh_x = max(self.huber_k, 3.0)
             w_x = [1.0] * n
@@ -177,7 +278,7 @@ class ConformalSurrogate:
             if active_dims > 0:
                 for i in range(n):
                     sq = 0.0
-                    for j in range(p):
+                    for j in range(p_lin):
                         cm, csc = col_stats[j]
                         if csc > 1e-6:
                             z = abs(raw_cols[j][i] - cm) / csc
@@ -187,17 +288,16 @@ class ConformalSurrogate:
                         w_x[i] = (thresh_x / rx) ** 2
 
             w0 = [max(1e-4, wy * wx) for wy, wx in zip(w_y0, w_x)]
-            # 1-step Schweppe residual IRLS: fit robust seed beta, then restore weight 1.0 to
-            # genuine regression inliers (e.g. warmup duds in winner-heavy truncated archives)
-            # while keeping true residual + leverage outliers downweighted.
-            _, _, X0, XtX0, Xty0, _ = _weighted_design(w0)
+            _, _, _, X0, XtX0, Xty0, _ = _weighted_design(w0)
             lam0 = min(self.ridge_grid) if self.ridge_grid else 0.1
             A0 = [row[:] for row in XtX0]
             A0[0][0] += 1e-8
-            for j in range(1, p + 1):
+            for j in range(1, ctx_start):
                 A0[j][j] += lam0
+            for j in range(ctx_start, d):
+                A0[j][j] += max(lam0, self.ctx_ridge)
             beta0 = cholesky_solve(cholesky_decompose(A0), Xty0)
-            res0 = [y - sum(b * x for b, x in zip(beta0, row)) for row, y in zip(X0, ys)]
+            res0 = [y - sum(b * x for b, x in zip(beta0, row)) for row, y in zip(X0, y_vals)]
             _, scale_r = _robust_scale(res0)
             scale_r = max(scale_r, 0.05 * scale_y) if scale_y > 1e-6 else scale_r
             if scale_r > 1e-6:
@@ -209,17 +309,13 @@ class ConformalSurrogate:
             else:
                 irls_w = w0
 
-        means, stds, X, XtX, Xty, w_sum = _weighted_design(irls_w)
-        d = p + 1
+        means, stds, z_bounds, X, XtX, Xty, w_sum = _weighted_design(irls_w)
 
-        y_wmean = sum(rw * y for rw, y in zip(irls_w, ys)) / max(w_sum, 1e-12)
+        y_wmean = sum(rw * y for rw, y in zip(irls_w, y_vals)) / max(w_sum, 1e-12)
         err_cap = max(3.5 * scale_y, 1e-6) if (self.robust_huber and scale_y > 1e-6) else float("inf")
-        # Bounded-influence LOO R^2 weights: scale extreme residual outliers identically in BOTH
-        # ss_tot_w and loo_errs_sq_w so one crash outlier can neither inflate constant/noise probes
-        # nor swamp healthy signal probes, while keeping regression inliers at full weight 1.0.
         r2_w: list[float] = []
         ss_tot_w = 0.0
-        for y, rw in zip(ys, irls_w):
+        for y, rw in zip(y_vals, irls_w):
             dev = abs(y - y_wmean)
             ew = rw * (err_cap / dev) ** 2 if (rw < 0.5 and dev > err_cap) else rw
             r2_w.append(ew)
@@ -227,103 +323,297 @@ class ConformalSurrogate:
         r2_w_sum = sum(r2_w)
 
         best_mse = float("inf")
-        best_state: tuple[float, list[float], list[list[float]], list[float], float] | None = None
+        best_state: (
+            tuple[float, list[float], list[list[float]], list[float], list[float], list[float], float] | None
+        ) = None
         grid = self.ridge_grid if p > 0 else (1.0,)
         for lam in grid:
             A = [row[:] for row in XtX]
-            A[0][0] += 1e-8  # tiny numerical stabilizer on intercept only
-            for j in range(1, d):
+            A[0][0] += 1e-8
+            for j in range(1, ctx_start):
                 A[j][j] += lam
+            for j in range(ctx_start, d):
+                A[j][j] += max(lam, self.ctx_ridge)
             L = cholesky_decompose(A)
             beta = cholesky_solve(L, Xty)
-            A_inv = cholesky_inverse(L)
 
             loo_errs_sq_w = 0.0
             std_resids: list[float] = []
-            for row, y, rw, ew in zip(X, ys, irls_w, r2_w):
-                yhat = sum(b * x for b, x in zip(beta, row))
-                h_ii = min(0.95, max(0.0, rw * quad_form(row, A_inv)))
+            loo_preds: list[float] = []
+            loo_scales: list[float] = []
+            for row, y, rw, ew in zip(X, y_vals, irls_w, r2_w):
+                yhat = 0.0
+                for b, x in zip(beta, row):
+                    yhat += b * x
+                q_i = max(0.0, forward_solve_norm_sq(L, row))
+                h_ii = min(0.95, rw * q_i)
                 denom = max(0.05, 1.0 - h_ii)
                 loo_err = (y - yhat) / denom
-                # Cap extreme-leverage extrapolation blowups in robust lambda/R^2 scoring without ever
-                # capping below |y - y_wmean| (which would inflate R^2 on constant/zero-signal probes);
-                # std_resids stays unclipped for exact conformal calibration!
                 if rw < 0.5:
                     point_cap = max(err_cap, abs(y - y_wmean))
                     score_err = max(-point_cap, min(point_cap, loo_err))
                 else:
                     score_err = loo_err
                 loo_errs_sq_w += ew * score_err * score_err
-                if self.use_leverage_scaling:
-                    # Exact LOO predictive std scale: sqrt(1 + q_i / (1 - rw * q_i))
-                    q_i = max(0.0, quad_form(row, A_inv))
-                    s_loo = math.sqrt(1.0 + q_i / denom)
-                    std_resids.append(loo_err / s_loo)
-                else:
-                    std_resids.append(loo_err)
+                if need_resids:
+                    loo_preds.append(y - loo_err)
+                    if self.use_leverage_scaling:
+                        s_loo = math.sqrt(1.0 + q_i / denom)
+                        loo_scales.append(s_loo)
+                        std_resids.append(loo_err / s_loo)
+                    else:
+                        loo_scales.append(1.0)
+                        std_resids.append(loo_err)
 
             mse = loo_errs_sq_w / max(r2_w_sum, 1e-12)
             if mse < best_mse:
                 best_mse = mse
                 r2 = 0.0 if ss_tot_w <= 1e-12 else max(0.0, min(1.0, 1.0 - loo_errs_sq_w / ss_tot_w))
-                best_state = (lam, beta, A_inv, std_resids, r2)
+                best_state = (lam, beta, L, std_resids, loo_preds, loo_scales, r2)
 
         assert best_state is not None
-        best_lam, beta, A_inv, std_resids, r2 = best_state
-        return best_mse, r2, means, stds, beta, A_inv, best_lam, std_resids, ws, y_mean
+        best_lam, beta, L, std_resids, loo_preds, loo_scales, r2 = best_state
+        return {
+            "mse": best_mse,
+            "r2": r2,
+            "means": means,
+            "stds": stds,
+            "z_bounds": z_bounds,
+            "beta": beta,
+            "L_chol": L,
+            "lam": best_lam,
+            "std_resids": std_resids,
+            "loo_preds": loo_preds,
+            "loo_scales": loo_scales,
+            "ws": ws,
+            "y_mean": y_mean,
+            "nl_transforms": list(nl_transforms),
+            "ctx_levels": list(ctx_levels),
+        }
+
+    def _maybe_upgrade_basis_and_ctx(
+        self,
+        keys: tuple[str, ...],
+        usable: Sequence[EvaluationRecord],
+        ys: Sequence[float],
+        base_pack: dict[str, Any],
+    ) -> tuple[dict[str, Any], float]:
+        """Optionally add LOO-gated hierarchical context intercepts and monotone-first nonlinearity.
+
+        Returns ``(best_pack, probe_partial_r2)``. Whenever context intercepts are active,
+        ``probe_partial_r2`` measures variance explained by the probe *controlling for context*,
+        preventing an uninformative probe from borrowing ``R^2`` from context labels.
+        """
+        best_pack = base_pack
+        probe_partial_r2 = float(base_pack["r2"])
+        n = len(usable)
+        ctx_levels: list[str] = []
+
+        # 1. Optional ridge-penalized context intercepts (requires >=2 contexts with >=3 samples)
+        if self.use_context_intercepts and n >= 12 and len(keys) >= 1:
+            counts: dict[str, int] = {}
+            for r in usable:
+                if r.context is not None:
+                    counts[r.context] = counts.get(r.context, 0) + 1
+            elig_ctx = sorted(c for c, cnt in counts.items() if cnt >= 3)
+            if len(elig_ctx) >= 2 and len(elig_ctx) <= max(2, n // 5):
+                cand_pack = self._fit_subset(keys, usable, ys, ctx_levels=elig_ctx, need_resids=True)
+                if cand_pack["mse"] < best_pack["mse"] * 0.96 and cand_pack["r2"] > best_pack["r2"] + 0.02:
+                    # Guard against slope-mismatch contexts where an intercept-only shift inflates upper tail width
+                    q_base = weighted_conformal_quantile(
+                        best_pack["std_resids"], best_pack["ws"], 0.95, strict_finite_sample=False
+                    )
+                    q_cand = weighted_conformal_quantile(
+                        cand_pack["std_resids"], cand_pack["ws"], 0.95, strict_finite_sample=False
+                    )
+                    if not (
+                        math.isfinite(q_base)
+                        and math.isfinite(q_cand)
+                        and q_cand > max(q_base * 1.15, q_base + 1e-6)
+                    ):
+                        ctx_only = self._fit_subset((), usable, ys, ctx_levels=elig_ctx, need_resids=False)
+                        ctx_mse = max(1e-12, float(ctx_only["mse"]))
+                        probe_partial_r2 = max(0.0, min(1.0, 1.0 - float(cand_pack["mse"]) / ctx_mse))
+                        best_pack = cand_pack
+                        ctx_levels = elig_ctx
+
+        # 2. Monotone-first, natural-boundary LOO-gated nonlinearity
+        if self.nonlinear_basis and n >= 16 and 1 <= len(keys) <= 5:
+            best_nl: list[tuple[int, str]] = []
+            cur_pack = best_pack
+
+            # Phase A: Try strictly monotone signed_log1p(z) first (never bends downward in extreme tails!)
+            for _ in range(min(2, len(keys))):
+                best_mono = None
+                for col_idx in range(len(keys)):
+                    if (col_idx, "slog") in best_nl:
+                        continue
+                    trial_nl = best_nl + [(col_idx, "slog")]
+                    if len(keys) + len(trial_nl) + len(ctx_levels) + 2 >= n // 2:
+                        continue
+                    tp = self._fit_subset(
+                        keys, usable, ys, nl_transforms=trial_nl, ctx_levels=ctx_levels, need_resids=False
+                    )
+                    if (
+                        tp["r2"] - cur_pack["r2"] >= self.nl_r2_gain
+                        and tp["mse"] < cur_pack["mse"] * 0.92
+                        and (best_mono is None or tp["mse"] < best_mono[0])
+                    ):
+                        best_mono = (tp["mse"], trial_nl)
+                if best_mono is None:
+                    break
+                best_nl = best_mono[1]
+                cur_pack = self._fit_subset(
+                    keys, usable, ys, nl_transforms=best_nl, ctx_levels=ctx_levels, need_resids=True
+                )
+
+            # Phase B: Permit non-monotone natural-boundary quadratic (z_clamped^2 - 1)/sqrt(2) ONLY when
+            # it beats the best monotone fit by >= max(0.06, nl_r2_gain + 0.01) LOO R^2 AND its fitted
+            # parabola vertex sits strictly inside the interior [q15, q85] of calibration z-values.
+            sq_gain_req = max(0.06, self.nl_r2_gain + 0.01)
+            if len(best_nl) < min(2, len(keys)):
+                best_sq = None
+                for col_idx in range(len(keys)):
+                    if any(ci == col_idx for ci, _ in best_nl):
+                        continue
+                    trial_nl = best_nl + [(col_idx, "sq")]
+                    if len(keys) + len(trial_nl) + len(ctx_levels) + 2 >= n // 2:
+                        continue
+                    tp = self._fit_subset(
+                        keys, usable, ys, nl_transforms=trial_nl, ctx_levels=ctx_levels, need_resids=False
+                    )
+                    if tp["r2"] - cur_pack["r2"] >= sq_gain_req and tp["mse"] < cur_pack["mse"] * 0.90:
+                        # Interior-vertex check: ensure genuine non-monotone sweet spot, not monotone edge fit
+                        b_lin = tp["beta"][1 + col_idx]
+                        b_sq = tp["beta"][1 + len(keys) + len(best_nl)]
+                        if abs(b_sq) > 1e-6:
+                            vertex_z = -b_lin / (math.sqrt(2.0) * b_sq)
+                            mu_c, sd_c = tp["means"][col_idx], tp["stds"][col_idx]
+                            z_sorted = sorted(
+                                (float(r.features[keys[col_idx]]) - mu_c) / sd_c for r in usable
+                            )
+                            z_lo_in = z_sorted[max(0, int(0.15 * n))]
+                            z_hi_in = z_sorted[min(n - 1, int(0.85 * n))]
+                            if z_lo_in <= vertex_z <= z_hi_in and (best_sq is None or tp["mse"] < best_sq[0]):
+                                best_sq = (tp["mse"], trial_nl)
+                if best_sq is not None:
+                    best_nl = best_sq[1]
+                    cur_pack = self._fit_subset(
+                        keys, usable, ys, nl_transforms=best_nl, ctx_levels=ctx_levels, need_resids=True
+                    )
+
+            if cur_pack is not best_pack:
+                best_pack = cur_pack
+                if ctx_levels:
+                    ctx_only = self._fit_subset((), usable, ys, ctx_levels=ctx_levels, need_resids=False)
+                    probe_partial_r2 = max(
+                        0.0, min(1.0, 1.0 - float(best_pack["mse"]) / max(1e-12, float(ctx_only["mse"])))
+                    )
+                else:
+                    probe_partial_r2 = float(best_pack["r2"])
+
+        return best_pack, probe_partial_r2
+
+    def _apply_hetero_bounds(self, std_resids: list[float], loo_preds: list[float]) -> list[float]:
+        """Empirically-gated bounded-variance residual scaling for bounded targets [lo, hi]."""
+        self._hetero_active = False
+        n = len(std_resids)
+        if not self.heteroscedastic_bounds or self.score_bounds is None or n < 16 or not loo_preds:
+            return std_resids
+        b_lo, b_hi = self.score_bounds
+        span = max(1e-6, b_hi - b_lo)
+        abs_r = [abs(r) for r in std_resids]
+        raw_sig: list[float] = []
+        for yp in loo_preds:
+            p_hat = min(0.96, max(0.04, (yp - b_lo) / span))
+            raw_sig.append(math.sqrt(max(0.15, p_hat * (1.0 - p_hat) / 0.25)))
+        m_s = sum(raw_sig) / n
+        m_r = sum(abs_r) / n
+        v_s = sum((x - m_s) ** 2 for x in raw_sig)
+        v_r = sum((x - m_r) ** 2 for x in abs_r)
+        if v_s > 1e-12 and v_r > 1e-12:
+            corr = sum((x - m_s) * (y - m_r) for x, y in zip(raw_sig, abs_r)) / math.sqrt(v_s * v_r)
+            if corr >= 0.20:
+                self._hetero_active = True
+                self._hetero_lo = b_lo
+                self._hetero_span = span
+                return [r / (0.35 + 0.65 * s) for r, s in zip(std_resids, raw_sig)]
+        return std_resids
+
+    def _hetero_mult(self, pred: float) -> float:
+        if not self._hetero_active:
+            return 1.0
+        p_hat = min(0.96, max(0.04, (pred - self._hetero_lo) / self._hetero_span))
+        s = math.sqrt(max(0.15, p_hat * (1.0 - p_hat) / 0.25))
+        return 0.35 + 0.65 * s
 
     def _apply_fitted_subset(
         self,
         keys: tuple[str, ...],
         usable: Sequence[EvaluationRecord],
-        fitted: tuple[
-            float,
-            float,
-            list[float],
-            list[float],
-            list[float],
-            list[list[float]],
-            float,
-            list[float],
-            list[float],
-            float,
-        ],
+        pack: dict[str, Any],
+        probe_partial_r2: float | None = None,
     ) -> ConformalSurrogate:
-        _, r2, means, stds, beta, A_inv, best_lam, std_resids, ws, y_mean = fitted
         self.feature_keys = keys
+        self.usable_records = list(usable)
         self.n_samples = len(usable)
-        self.means = means
-        self.stds = stds
-        self.beta = beta
-        self.A_inv = A_inv
-        self.best_lambda = best_lam
-        self.loo_residuals_std = std_resids
-        self.loo_r2 = r2
-        self.sample_weights = ws
-        self.y_mean = y_mean
+        self.means = pack["means"]
+        self.stds = pack["stds"]
+        self.z_bounds = pack["z_bounds"]
+        self.nl_transforms = pack["nl_transforms"]
+        self.ctx_levels = pack["ctx_levels"]
+        self.beta = pack["beta"]
+        self.L_chol = pack["L_chol"]
+        self.A_inv = cholesky_inverse(self.L_chol)
+        self.best_lambda = pack["lam"]
+        self.loo_preds = pack["loo_preds"]
+        self.loo_scales = pack["loo_scales"]
+        self.loo_residuals_std = self._apply_hetero_bounds(pack["std_resids"], pack["loo_preds"])
+        self.loo_r2 = float(pack["r2"])
+        self.probe_partial_r2 = self.loo_r2 if probe_partial_r2 is None else float(probe_partial_r2)
+        self.sample_weights = pack["ws"]
+        self.y_mean = pack["y_mean"]
+
+        if self.use_remainder:
+            tot_ys = [float(r.target_score) for r in usable]  # type: ignore[arg-type]
+            t_mean = sum(tot_ys) / len(tot_ys)
+            ss_tot = sum((y - t_mean) ** 2 for y in tot_ys)
+            ss_err = 0.0
+            for r, lp in zip(usable, self.loo_preds):
+                y_obs = self._compute_y_obs(r.probe_scalars)
+                assert y_obs is not None
+                ss_err += (float(r.target_score) - (y_obs + self.w_rem_frac * lp)) ** 2  # type: ignore[arg-type]
+            self.total_effective_r2 = 0.0 if ss_tot <= 1e-12 else max(0.0, min(1.0, 1.0 - ss_err / ss_tot))
+        else:
+            self.total_effective_r2 = self.loo_r2
         return self
 
     def fit(self, records: Sequence[EvaluationRecord]) -> ConformalSurrogate:
-        """Fit standardized Ridge over labeled archive records, pruning uncalibrated sparse keys.
-
-        When a newly registered or rarely run probe has zero or sparse historical coverage
-        compared to other observed probes, naive complete-case intersection can collapse
-        ``n_samples`` to 0 and blind conformal bounds. Instead, we drop zero-coverage keys
-        immediately and only adopt a lower-coverage feature subset (``< 75%`` of maximum
-        available samples) when it has ``>= 8`` labeled samples and beats the best dense
-        subset's analytical LOO ``R^2`` by more than ``0.05``.
-        """
+        """Fit standardized Ridge over labeled archive records, pruning uncalibrated sparse keys."""
         self.feature_keys = self.requested_feature_keys
         self.n_samples = 0
         self.means = []
         self.stds = []
+        self.z_bounds = []
+        self.nl_transforms = []
+        self.ctx_levels = []
         self.beta = []
+        self.L_chol = []
         self.A_inv = []
         self.best_lambda = 1.0
         self.loo_r2 = 0.0
+        self.total_effective_r2 = 0.0
+        self.probe_partial_r2 = 0.0
         self.loo_residuals_std = []
+        self.loo_preds = []
+        self.loo_scales = []
         self.sample_weights = []
+        self.usable_records = []
         self.y_mean = 0.0
+        self.use_remainder = False
+        self.w_obs_frac = 0.0
+        self.w_rem_frac = 1.0
+        self._hetero_active = False
 
         labeled = [
             r
@@ -333,8 +623,28 @@ class ConformalSurrogate:
         if not labeled:
             return self
 
+        # Enable exact additive-shard remainder regression when partial target shards are observed
+        if self.shard_weights_obs and self.total_shard_weight > 0.0:
+            w_obs = sum(self.shard_weights_obs.values()) / self.total_shard_weight
+            if 0.01 < w_obs < 0.99:
+                rem_labeled = [r for r in labeled if self._compute_y_obs(r.probe_scalars) is not None]
+                if len(rem_labeled) >= 4:
+                    labeled = rem_labeled
+                    self.use_remainder = True
+                    self.w_obs_frac = w_obs
+                    self.w_rem_frac = 1.0 - w_obs
+
+        def _extract_ys(recs: Sequence[EvaluationRecord]) -> list[float]:
+            if not self.use_remainder:
+                return [float(r.target_score) for r in recs]  # type: ignore[arg-type]
+            return [
+                (float(r.target_score) - self._compute_y_obs(r.probe_scalars)) / self.w_rem_frac  # type: ignore[operator,arg-type]
+                for r in recs
+            ]
+
         if not self.requested_feature_keys:
-            return self._apply_fitted_subset((), labeled, self._fit_subset((), labeled))
+            ys = _extract_ys(labeled)
+            return self._apply_fitted_subset((), labeled, self._fit_subset((), labeled, ys))
 
         key_idxs: dict[str, frozenset[int]] = {}
         for k in self.requested_feature_keys:
@@ -360,23 +670,27 @@ class ConformalSurrogate:
         max_cov = max(len(s) for s in key_idxs.values())
         joint_idxs = frozenset.intersection(*(key_idxs[k] for k in present_keys))
 
-        # Fast path: single key or full joint coverage across all present keys
         if len(present_keys) == 1:
             usable = [labeled[i] for i in sorted(joint_idxs)]
-            return self._apply_fitted_subset(present_keys, usable, self._fit_subset(present_keys, usable))
+            ys = _extract_ys(usable)
+            pack, pr2 = self._maybe_upgrade_basis_and_ctx(
+                present_keys, usable, ys, self._fit_subset(present_keys, usable, ys)
+            )
+            return self._apply_fitted_subset(present_keys, usable, pack, pr2)
+
         if len(joint_idxs) >= max_cov:
             usable = [labeled[i] for i in sorted(joint_idxs)]
-            win_ks, win_fitted = self._prune_dense_features(
-                present_keys, usable, self._fit_subset(present_keys, usable)
+            ys = _extract_ys(usable)
+            win_ks, win_pack = self._prune_dense_features(
+                present_keys, usable, ys, self._fit_subset(present_keys, usable, ys)
             )
-            return self._apply_fitted_subset(win_ks, usable, win_fitted)
+            win_pack, pr2 = self._maybe_upgrade_basis_and_ctx(win_ks, usable, ys, win_pack)
+            return self._apply_fitted_subset(win_ks, usable, win_pack, pr2)
 
-        # Group sibling subkeys that share both probe prefix and exact coverage pattern
         grouped: dict[tuple[str, frozenset[int]], list[str]] = {}
         for k in present_keys:
-            grp_id = (k.split(".", 1)[0], key_idxs[k])
-            grouped.setdefault(grp_id, []).append(k)
-        groups: list[tuple[str, frozenset[int], tuple[str, ...]]] = sorted(
+            grouped.setdefault((k.split(".", 1)[0], key_idxs[k]), []).append(k)
+        groups = sorted(
             ((pref, idxs, tuple(sorted(ks))) for (pref, idxs), ks in grouped.items()),
             key=lambda g: (g[0], g[2]),
         )
@@ -392,30 +706,13 @@ class ConformalSurrogate:
         cur_groups = list(groups)
         ks, idxs = _joint(cur_groups)
         cand_map[ks] = idxs
-
         while len(cur_groups) > 1 and len(idxs) < max_cov:
-            scored_drops: list[
-                tuple[
-                    int,
-                    int,
-                    str,
-                    list[tuple[str, frozenset[int], tuple[str, ...]]],
-                    tuple[str, ...],
-                    frozenset[int],
-                ]
-            ] = []
+            scored_drops = []
             for drop_i in range(len(cur_groups)):
                 rem = cur_groups[:drop_i] + cur_groups[drop_i + 1 :]
                 rem_ks, rem_idxs = _joint(rem)
                 scored_drops.append(
-                    (
-                        len(rem_idxs),
-                        -len(cur_groups[drop_i][1]),
-                        cur_groups[drop_i][0],
-                        rem,
-                        rem_ks,
-                        rem_idxs,
-                    )
+                    (len(rem_idxs), -len(cur_groups[drop_i][1]), cur_groups[drop_i][0], rem, rem_ks, rem_idxs)
                 )
             best_n = max(x[0] for x in scored_drops)
             for n_rem, _, _, _, rem_ks, rem_idxs in scored_drops:
@@ -425,7 +722,6 @@ class ConformalSurrogate:
             cur_groups = scored_drops[0][3]
             idxs = scored_drops[0][5]
 
-        # Ensure high-coverage individual probe groups are always considered (handles disjoint probes)
         dense_floor = max(4, math.ceil(0.75 * max_cov))
         for _, grp_idxs, grp_keys in groups:
             if len(grp_idxs) >= dense_floor and grp_keys not in cand_map:
@@ -439,7 +735,8 @@ class ConformalSurrogate:
                 return self
             best_ks, best_idxs = max(non_empty, key=lambda x: (len(x[1]), len(x[0])))
             usable = [labeled[i] for i in sorted(best_idxs)]
-            return self._apply_fitted_subset(best_ks, usable, self._fit_subset(best_ks, usable))
+            ys = _extract_ys(usable)
+            return self._apply_fitted_subset(best_ks, usable, self._fit_subset(best_ks, usable, ys))
 
         max_valid_n = max(len(c_idxs) for _, c_idxs in valid_cands)
         dense_thresh = max(4, math.ceil(0.75 * max_valid_n))
@@ -449,86 +746,87 @@ class ConformalSurrogate:
         best_dense = None
         for c_ks, c_idxs in dense_cands:
             usable = [labeled[i] for i in sorted(c_idxs)]
-            fitted = self._fit_subset(c_ks, usable)
-            mse, r2 = fitted[0], fitted[1]
-            rank = (round(r2, 6), -mse, len(usable), len(c_ks))
+            ys = _extract_ys(usable)
+            pack = self._fit_subset(c_ks, usable, ys, need_resids=False)
+            rank = (round(pack["r2"], 6), -pack["mse"], len(usable), len(c_ks))
             if best_dense is None or rank > best_dense[0]:
-                best_dense = (rank, c_ks, usable, fitted)
+                best_dense = (rank, c_ks, usable, ys, pack)
 
         assert best_dense is not None
         winner = best_dense
-        best_dense_r2 = best_dense[3][1]
+        best_dense_r2 = best_dense[4]["r2"]
 
         best_sparse = None
         for c_ks, c_idxs in sparse_cands:
             usable = [labeled[i] for i in sorted(c_idxs)]
-            fitted = self._fit_subset(c_ks, usable)
-            mse, r2 = fitted[0], fitted[1]
-            if r2 > best_dense_r2 + 0.05:
-                rank = (round(r2, 6), len(usable), -mse, len(c_ks))
+            ys = _extract_ys(usable)
+            pack = self._fit_subset(c_ks, usable, ys, need_resids=False)
+            if pack["r2"] > best_dense_r2 + 0.05:
+                rank = (round(pack["r2"], 6), len(usable), -pack["mse"], len(c_ks))
                 if best_sparse is None or rank > best_sparse[0]:
-                    best_sparse = (rank, c_ks, usable, fitted)
-
+                    best_sparse = (rank, c_ks, usable, ys, pack)
         if best_sparse is not None:
             winner = best_sparse
 
-        _, win_ks, win_usable, win_fitted = winner
-        win_ks, win_fitted = self._prune_dense_features(win_ks, win_usable, win_fitted)
-        return self._apply_fitted_subset(win_ks, win_usable, win_fitted)
+        _, win_ks, win_usable, win_ys, win_pack = winner
+        win_ks, win_pack = self._prune_dense_features(win_ks, win_usable, win_ys, win_pack)
+        if not win_pack["std_resids"]:
+            win_pack = self._fit_subset(win_ks, win_usable, win_ys, need_resids=True)
+        win_pack, pr2 = self._maybe_upgrade_basis_and_ctx(win_ks, win_usable, win_ys, win_pack)
+        return self._apply_fitted_subset(win_ks, win_usable, win_pack, pr2)
 
     def _prune_dense_features(
         self,
         keys: tuple[str, ...],
         usable: Sequence[EvaluationRecord],
-        fitted: tuple[
-            float,
-            float,
-            list[float],
-            list[float],
-            list[float],
-            list[list[float]],
-            float,
-            list[float],
-            list[float],
-            float,
-        ],
-    ) -> tuple[
-        tuple[str, ...],
-        tuple[
-            float,
-            float,
-            list[float],
-            list[float],
-            list[float],
-            list[list[float]],
-            float,
-            list[float],
-            list[float],
-            float,
-        ],
-    ]:
-        """Greedily drop noisy superseded probes when a smaller subset lowers LOO MSE on the same records."""
+        ys: Sequence[float],
+        pack: dict[str, Any],
+    ) -> tuple[tuple[str, ...], dict[str, Any]]:
+        """Greedily drop noisy superseded probes (testing weakest-|beta| candidates in O(p))."""
         if not self.prune_noisy_features or len(keys) < 2 or len(usable) < 8:
-            return keys, fitted
+            return keys, pack
         cur_ks = keys
-        cur_fit = fitted
+        cur_pack = pack
+        dropped = False
         while len(cur_ks) > 1:
-            cur_mse, cur_r2 = cur_fit[0], cur_fit[1]
-            best_drop: tuple[float, float, tuple[str, ...], Any] | None = None
-            for i in range(len(cur_ks)):
+            cur_mse, cur_r2 = cur_pack["mse"], cur_pack["r2"]
+            if (
+                self.prune_max_checks > 0
+                and len(cur_ks) > self.prune_max_checks
+                and len(cur_pack["beta"]) >= 1 + len(cur_ks)
+            ):
+                betas = cur_pack["beta"][1 : 1 + len(cur_ks)]
+                cand_indices = sorted(range(len(cur_ks)), key=lambda idx: abs(betas[idx]))[
+                    : self.prune_max_checks
+                ]
+            else:
+                cand_indices = list(range(len(cur_ks)))
+            best_drop: tuple[float, float, tuple[str, ...], dict[str, Any]] | None = None
+            for i in cand_indices:
                 sub_ks = cur_ks[:i] + cur_ks[i + 1 :]
-                sub_fit = self._fit_subset(sub_ks, usable)
-                sub_mse, sub_r2 = sub_fit[0], sub_fit[1]
-                # Require clear LOO improvement so genuinely complementary probes are preserved
-                if sub_mse < cur_mse * 0.99 or sub_r2 > cur_r2 + 0.01:
-                    cand = (sub_mse, -sub_r2, sub_ks, sub_fit)
+                sub_pack = self._fit_subset(sub_ks, usable, ys, need_resids=False)
+                if sub_pack["mse"] < cur_mse * 0.99 or sub_pack["r2"] > cur_r2 + 0.01:
+                    cand = (sub_pack["mse"], -sub_pack["r2"], sub_ks, sub_pack)
                     if best_drop is None or cand < best_drop:
                         best_drop = cand
             if best_drop is None:
                 break
             cur_ks = best_drop[2]
-            cur_fit = best_drop[3]
-        return cur_ks, cur_fit
+            cur_pack = best_drop[3]
+            dropped = True
+        if dropped and not cur_pack["std_resids"]:
+            cur_pack = self._fit_subset(cur_ks, usable, ys, need_resids=True)
+        return cur_ks, cur_pack
+
+    def max_abs_z(self, features: dict[str, float]) -> float:
+        """Maximum standardized deviation |z| across active linear features (dimensionless OOD metric)."""
+        if not self.feature_keys:
+            return 0.0
+        mz = 0.0
+        for k, mu, sd in zip(self.feature_keys, self.means, self.stds):
+            if k in features and math.isfinite(features[k]) and sd > 1e-9:
+                mz = max(mz, abs(float(features[k]) - mu) / sd)
+        return mz
 
     def predict(
         self,
@@ -536,6 +834,8 @@ class ConformalSurrogate:
         *,
         alpha: float = 0.05,
         hard_bounds: tuple[float, float] | None = None,
+        context: str | None = None,
+        probe_scalars: dict[str, float] | None = None,
     ) -> PredictionInterval:
         """Predict point estimate and [lcb, ucb] conformal bounds at miscoverage risk alpha."""
         if self.n_samples == 0 or not self.beta:
@@ -551,10 +851,12 @@ class ConformalSurrogate:
                 feature_keys=self.feature_keys,
             )
 
-        row = self._encode_row(features)
-        pred = sum(b * x for b, x in zip(self.beta, row))
-        lev_quad = max(0.0, quad_form(row, self.A_inv))
-        scale = math.sqrt(1.0 + lev_quad) if self.use_leverage_scaling else 1.0
+        row = self._encode_row(features, context=context)
+        pred_core = sum(b * x for b, x in zip(self.beta, row))
+        lev_quad = max(0.0, forward_solve_norm_sq(self.L_chol, row))
+        scale = (math.sqrt(1.0 + lev_quad) if self.use_leverage_scaling else 1.0) * self._hetero_mult(
+            pred_core
+        )
 
         q_hi = weighted_conformal_quantile(
             self.loo_residuals_std,
@@ -569,9 +871,35 @@ class ConformalSurrogate:
             strict_finite_sample=self.strict_finite_sample,
         )
 
-        ucb = pred + q_hi * scale if math.isfinite(q_hi) else float("inf")
-        lcb = pred + q_lo * scale if math.isfinite(q_lo) else float("-inf")
+        ucb_core = pred_core + q_hi * scale if math.isfinite(q_hi) else float("inf")
+        lcb_core = pred_core + q_lo * scale if math.isfinite(q_lo) else float("-inf")
 
+        if self.use_remainder and probe_scalars is not None:
+            y_obs = self._compute_y_obs(probe_scalars)
+            if y_obs is not None:
+                if self.score_bounds is not None:
+                    b_lo, b_hi = self.score_bounds
+                    pred_core = min(b_hi, max(b_lo, pred_core))
+                    lcb_core = max(b_lo, lcb_core)
+                    ucb_core = min(b_hi, ucb_core)
+                pred = y_obs + self.w_rem_frac * pred_core
+                lcb = y_obs + self.w_rem_frac * lcb_core
+                ucb = y_obs + self.w_rem_frac * ucb_core
+                if hard_bounds is not None:
+                    pred = min(hard_bounds[1], max(hard_bounds[0], pred))
+                    lcb = max(hard_bounds[0], lcb)
+                    ucb = min(hard_bounds[1], ucb)
+                return PredictionInterval(
+                    predicted=pred,
+                    lcb=lcb,
+                    ucb=ucb,
+                    leverage=lev_quad,
+                    n_samples=self.n_samples,
+                    loo_r2=self.total_effective_r2,
+                    feature_keys=self.feature_keys,
+                )
+
+        pred, lcb, ucb = pred_core, lcb_core, ucb_core
         bounds = hard_bounds or self.score_bounds
         if bounds is not None:
             b_lo, b_hi = bounds
@@ -579,21 +907,74 @@ class ConformalSurrogate:
             lcb = max(b_lo, lcb)
             ucb = min(b_hi, ucb)
 
+        # Report partial probe R^2 when context intercepts are active so dead probes cannot borrow context R^2
+        reported_r2 = self.probe_partial_r2 if self.ctx_levels else self.loo_r2
         return PredictionInterval(
             predicted=pred,
             lcb=lcb,
             ucb=ucb,
             leverage=lev_quad,
             n_samples=self.n_samples,
-            loo_r2=self.loo_r2,
+            loo_r2=reported_r2,
             feature_keys=self.feature_keys,
         )
 
+    def predict_dud_probability(
+        self,
+        features: dict[str, float],
+        tau: float,
+        *,
+        context: str | None = None,
+        probe_scalars: dict[str, float] | None = None,
+    ) -> float | None:
+        """Continuous empirical conformal probability ``P(Y < tau | S, x)`` from LOO residuals."""
+        if self.n_samples < 6 or not self.beta or not self.loo_residuals_std:
+            return None
+        row = self._encode_row(features, context=context)
+        pred_core = sum(b * x for b, x in zip(self.beta, row))
+        lev_quad = max(0.0, forward_solve_norm_sq(self.L_chol, row))
+        scale = (math.sqrt(1.0 + lev_quad) if self.use_leverage_scaling else 1.0) * self._hetero_mult(
+            pred_core
+        )
+        if self.use_remainder and probe_scalars is not None:
+            y_obs = self._compute_y_obs(probe_scalars)
+            if y_obs is None:
+                return None
+            tau_core = (tau - y_obs) / self.w_rem_frac
+        else:
+            tau_core = tau
+        below = sum(1 for r in self.loo_residuals_std if pred_core + scale * r < tau_core)
+        return (below + 0.5) / (self.n_samples + 1.0)
+
+    def loo_ucb_for_records(self, alpha: float = 0.05) -> dict[str, float]:
+        """Analytical LOO upper bounds per archive record (avoids in-sample optimism in VOI estimation)."""
+        if self.n_samples < 5 or not self.usable_records:
+            return {}
+        q_hi = self.upper_quantile(alpha)
+        if not math.isfinite(q_hi):
+            return {r.candidate_id: float("inf") for r in self.usable_records}
+        out: dict[str, float] = {}
+        for r, lp, sc in zip(self.usable_records, self.loo_preds, self.loo_scales):
+            ucb_core = lp + q_hi * sc * self._hetero_mult(lp)
+            if self.use_remainder:
+                y_obs = self._compute_y_obs(r.probe_scalars)
+                if y_obs is not None:
+                    if self.score_bounds is not None:
+                        ucb_core = min(self.score_bounds[1], ucb_core)
+                    ucb = y_obs + self.w_rem_frac * ucb_core
+                else:
+                    ucb = ucb_core
+            else:
+                ucb = ucb_core
+                if self.score_bounds is not None:
+                    ucb = min(self.score_bounds[1], ucb)
+            out[r.candidate_id] = ucb
+        return out
+
     def predict_loo_record(self, idx: int, alpha: float = 0.05) -> tuple[float, float, float]:
-        """Fast leave-one-out (pred, lcb, ucb) for archive record idx (used by VOI policy)."""
+        """Fast leave-one-out (q_lo, q_hi, loo_r2) for archive record idx."""
         if self.n_samples <= 2:
             return self.y_mean, float("-inf"), float("inf")
-        # Approximate LOO quantile cleanly by excluding idx from residuals
         r_excl = self.loo_residuals_std[:idx] + self.loo_residuals_std[idx + 1 :]
         w_excl = self.sample_weights[:idx] + self.sample_weights[idx + 1 :]
         q_hi = weighted_conformal_quantile(
@@ -631,23 +1012,21 @@ class ConformalSurrogate:
         return (1.0 - alpha) * (total_w + mean_w) > total_w * (1.0 + 1e-12)
 
     def typical_upper_margin(self, alpha: float = 0.05) -> float:
-        """Expected archive-mean conformal upper margin ``q_{1-alpha} * sqrt(1 + (p+1)/n)``."""
+        """Expected archive-mean conformal upper margin ``q_{1-alpha} * sqrt(1 + d/n)``."""
         q_hi = self.upper_quantile(alpha)
         if not math.isfinite(q_hi):
             return float("inf")
-        scale = (
-            math.sqrt(1.0 + (len(self.feature_keys) + 1) / max(1, self.n_samples))
-            if self.use_leverage_scaling
-            else 1.0
-        )
-        return q_hi * scale
+        scale = math.sqrt(1.0 + len(self.beta) / max(1, self.n_samples)) if self.use_leverage_scaling else 1.0
+        return q_hi * scale * (self.w_rem_frac if self.use_remainder else 1.0)
 
     def feature_contributions(self, features: dict[str, float]) -> dict[str, float]:
-        """Return signed contribution of each standardized feature to (pred - intercept)."""
+        """Return signed contribution of each standardized linear feature to (pred - intercept)."""
         if not self.beta or not self.feature_keys:
             return {}
         row = self._encode_row(features)
         out: dict[str, float] = {}
-        for k, b, z in zip(self.feature_keys, self.beta[1:], row[1:]):
+        for k, b, z in zip(
+            self.feature_keys, self.beta[1 : 1 + len(self.feature_keys)], row[1 : 1 + len(self.feature_keys)]
+        ):
             out[k] = round(b * z, 4)
         return out

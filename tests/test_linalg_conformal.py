@@ -10,6 +10,7 @@ from speceval.linalg import (
     cholesky_decompose,
     cholesky_inverse,
     cholesky_solve,
+    forward_solve_norm_sq,
     quad_form,
     weighted_conformal_quantile,
 )
@@ -376,3 +377,101 @@ def test_huber_loo_r2_is_zero_for_constant_and_noise_probes_under_outliers() -> 
         for i in range(4)
     ]
     assert ConformalSurrogate(["kl"], robust_huber=True).fit(recs_trunc).loo_r2 > 0.90
+
+
+def test_forward_solve_norm_sq_matches_quad_form_inverse() -> None:
+    """Triangular forward-solve norm ||L^{-1} v||^2 must match v^T (L L^T)^{-1} v to < 1e-11."""
+    A = [[5.0, 1.3, -0.7, 0.2], [1.3, 4.1, 0.6, -0.4], [-0.7, 0.6, 3.2, 0.5], [0.2, -0.4, 0.5, 2.8]]
+    L = cholesky_decompose(A)
+    inv = cholesky_inverse(L)
+    for v in ([1.0, -2.0, 0.5, 3.0], [0.1, 0.2, -0.3, 0.4], [1.0, 0.0, 0.0, 0.0]):
+        assert abs(forward_solve_norm_sq(L, v) - quad_form(v, inv)) < 1e-11
+
+
+def test_additive_shard_remainder_surrogate_eliminates_observed_shrinkage() -> None:
+    """Remainder surrogate predicts unobserved remainder only, keeping observed shard weight exact."""
+    rng = random.Random(303)
+    recs: list[EvaluationRecord] = []
+    for i in range(24):
+        s1 = rng.uniform(10.0, 90.0)
+        s2 = 50.0 + rng.gauss(0.0, 4.0)  # completely independent remaining half
+        y = 0.5 * s1 + 0.5 * s2
+        recs.append(EvaluationRecord(f"r{i}", None, {"s1": s1}, {"s1": s1}, {}, y))
+
+    s_rem = ConformalSurrogate(
+        ["s1"],
+        score_bounds=(0.0, 100.0),
+        shard_weights_obs={"s1": 0.5},
+        total_shard_weight=1.0,
+    ).fit(recs)
+    assert s_rem.use_remainder is True
+    assert s_rem.total_effective_r2 > 0.85
+
+    iv_lo = s_rem.predict({"s1": 10.0}, alpha=0.05, probe_scalars={"s1": 10.0})
+    iv_hi = s_rem.predict({"s1": 90.0}, alpha=0.05, probe_scalars={"s1": 90.0})
+    # Exact 0.5 weight on s1: shifting s1 by +80 shifts predicted score by ~+40 with zero Ridge shrinkage
+    assert abs((iv_hi.predicted - iv_lo.predicted) - 40.0) < 3.0
+    assert iv_lo.ucb < 45.0
+
+
+def test_monotone_first_nonlinearity_handles_saturating_and_inverted_u_safely() -> None:
+    """Monotone saturating curves use signed_log1p (never bending downward in extreme tails),
+    while interior-vertex inverted-U curves unlock natural-boundary quadratic basis cleanly."""
+    rng = random.Random(404)
+
+    # 1. Heavy-tailed log-normal monotone saturating curve (must NOT suffer negative quadratic cliff!)
+    recs_sat: list[EvaluationRecord] = []
+    for i in range(40):
+        x = math.exp(rng.uniform(-3.5, 2.5))
+        y = 20.0 + 70.0 / (1.0 + math.exp(-1.2 * (math.log(x) - 0.5))) + rng.gauss(0.0, 1.5)
+        recs_sat.append(EvaluationRecord(f"s{i}", None, {"x": x}, {"x": x}, {}, y))
+    surr_sat = ConformalSurrogate(["x"], score_bounds=(0.0, 100.0)).fit(recs_sat)
+    assert all(kind != "sq" for _, kind in surr_sat.nl_transforms)
+    # Extreme high-x winner must stay high & cover the ceiling (~89), never dragged down by a parabola!
+    iv_low = surr_sat.predict({"x": 0.1}, alpha=0.05)
+    iv_top = surr_sat.predict({"x": 20.0}, alpha=0.05)
+    assert iv_top.predicted > iv_low.predicted + 40.0
+    assert iv_top.ucb >= 88.0
+
+    # 2. Genuine interior-vertex inverted-U curve (sweet spot at x=0) unlocks quadratic basis
+    recs_u: list[EvaluationRecord] = []
+    for i in range(40):
+        x = rng.uniform(-2.5, 2.5)
+        y = max(0.0, 85.0 - 14.0 * x * x + rng.gauss(0.0, 2.0))
+        recs_u.append(EvaluationRecord(f"u{i}", None, {"x": x}, {"x": x}, {}, y))
+    surr_u = ConformalSurrogate(["x"], score_bounds=(0.0, 100.0)).fit(recs_u)
+    assert (0, "sq") in surr_u.nl_transforms
+    assert surr_u.loo_r2 > 0.85
+    assert surr_u.predict({"x": 0.0}).predicted > surr_u.predict({"x": 2.2}).predicted + 40.0
+
+
+def test_hierarchical_context_intercepts_and_partial_probe_r2_guard() -> None:
+    """Context intercepts improve multi-context offset accuracy without letting dead probes
+    borrow context R^2 to pass min_surrogate_r2."""
+    rng = random.Random(505)
+    offsets = {"c0": -18.0, "c1": -6.0, "c2": 6.0, "c3": 18.0}
+    recs: list[EvaluationRecord] = []
+    for i in range(40):
+        ctx = f"c{i % 4}"
+        sig = rng.uniform(0.0, 1.0)
+        dead = rng.gauss(0.0, 1.0)
+        y = 50.0 + offsets[ctx] + 25.0 * sig + rng.gauss(0.0, 1.5)
+        recs.append(
+            EvaluationRecord(f"h{i}", ctx, {"sig": sig, "dead": dead}, {"sig": sig, "dead": dead}, {}, y)
+        )
+
+    # Informative probe gains huge accuracy & high partial probe R^2
+    s_plain = ConformalSurrogate(["sig"], use_context_intercepts=False).fit(recs)
+    s_hier = ConformalSurrogate(["sig"], use_context_intercepts=True).fit(recs)
+    assert len(s_hier.ctx_levels) == 4
+    assert s_hier.loo_r2 > s_plain.loo_r2 + 0.35
+    assert s_hier.probe_partial_r2 > 0.85
+    assert (
+        s_hier.predict({"sig": 0.5}, context="c3").predicted
+        > s_hier.predict({"sig": 0.5}, context="c0").predicted + 25.0
+    )
+
+    # Dead noise probe MUST report near-zero partial R^2 even when contexts have huge offsets!
+    s_dead = ConformalSurrogate(["dead"], use_context_intercepts=True).fit(recs)
+    iv_dead = s_dead.predict({"dead": 0.0}, context="c0")
+    assert iv_dead.loo_r2 < 0.10, f"Dead probe borrowed context R^2: {iv_dead.loo_r2}"

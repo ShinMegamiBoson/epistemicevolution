@@ -48,8 +48,7 @@ def format_asi(
         lines.append("Score: " + " | ".join(score_bits))
 
     lines.append(
-        f"Cost: {result.total_cost:.2f} / {result.full_cost_estimate:.2f} "
-        f"(probe_order={result.probe_order})"
+        f"Cost: {result.total_cost:.2f} / {result.full_cost_estimate:.2f} (probe_order={result.probe_order})"
     )
     if result.exit_reason:
         lines.append(f"Decision: {result.exit_reason}")
@@ -77,9 +76,19 @@ def format_batch_asi(results: Sequence[CascadeResult], *, max_items: int = 8) ->
         tag = (
             f"INVALID@{r.exit_stage}"
             if r.invalid
-            else (f"EXIT@{r.exit_stage}" if r.exited_early else ("ACC@" + str(r.exit_stage) if r.accepted_early else "FULL"))
+            else (
+                f"EXIT@{r.exit_stage}"
+                if r.exited_early
+                else ("ACC@" + str(r.exit_stage) if r.accepted_early else "FULL")
+            )
         )
-        sc = f"{r.score:.4g}" if r.score is not None else f"~{r.predicted_score:.4g} (UCB={r.ucb:.4g})" if r.predicted_score is not None else "N/A"
+        sc = (
+            f"{r.score:.4g}"
+            if r.score is not None
+            else f"~{r.predicted_score:.4g} (UCB={r.ucb:.4g})"
+            if r.predicted_score is not None
+            else "N/A"
+        )
         lines.append(
             f"- {r.candidate_id} [{r.context or 'default'}] {tag} score={sc} "
             f"cost={r.total_cost:.2f} order={r.probe_order} | {r.exit_reason}"

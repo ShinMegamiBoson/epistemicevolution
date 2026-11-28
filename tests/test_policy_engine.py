@@ -881,7 +881,11 @@ def test_in_sample_backfill_blocks_overfit_dynamic_probe_until_oos_calibrated(tm
         se.evaluate(cand, candidate_id=cand["id"])
 
     se.register_probe(
-        Probe("dyn_overfit", fn=lambda c, _: ProbeOutput({"dyn_overfit": c["overfit"]}, cost=0.1), cost_prior=0.1),
+        Probe(
+            "dyn_overfit",
+            fn=lambda c, _: ProbeOutput({"dyn_overfit": c["overfit"]}, cost=0.1),
+            cost_prior=0.1,
+        ),
         trial_budget=8,
     )
     se.backfill_probe("dyn_overfit", {c["id"]: c["overfit"] for c in hist})  # default in_sample=True
@@ -917,7 +921,10 @@ def test_in_sample_backfill_blocks_overfit_dynamic_probe_until_oos_calibrated(tm
     se.backfill_probe("dyn_true", {c["id"]: c["score"] for c in hist})
     for i in range(8):
         val = 52.0 + 2.0 * i
-        r = se.evaluate({"weak": rng.uniform(0.0, 1.0), "overfit": rng.uniform(0.0, 80.0), "true_sig": val, "score": val}, candidate_id=f"oos_{i}")
+        r = se.evaluate(
+            {"weak": rng.uniform(0.0, 1.0), "overfit": rng.uniform(0.0, 80.0), "true_sig": val, "score": val},
+            candidate_id=f"oos_{i}",
+        )
         assert not r.exited_early
     r_dud = se.evaluate(
         {"weak": 0.5, "overfit": 60.0, "true_sig": 20.0, "score": 20.0},
@@ -931,7 +938,9 @@ def test_direct_shard_requires_min_surrogate_r2_unless_deterministically_impossi
     unless deterministic score_bounds prove reaching tau is mathematically impossible."""
     rng = random.Random(77)
     probes = [
-        Probe("s1", fn=lambda c, _: ProbeOutput({"s1": c["s1"]}, cost=1.0), cost_prior=1.0, shard_weight=0.25),
+        Probe(
+            "s1", fn=lambda c, _: ProbeOutput({"s1": c["s1"]}, cost=1.0), cost_prior=1.0, shard_weight=0.25
+        ),
         Probe(
             "s2",
             fn=lambda c, _: ProbeOutput({"s2": c["s2"]}, cost=10.0),
@@ -963,7 +972,9 @@ def test_direct_shard_requires_min_surrogate_r2_unless_deterministically_impossi
 
     # 2. If s1 has weight 0.50 and scores 0.0 when tau > 50.0, deterministic max is 50.0 < tau -> MUST exit!
     probes_det = [
-        Probe("s1", fn=lambda c, _: ProbeOutput({"s1": c["s1"]}, cost=1.0), cost_prior=1.0, shard_weight=0.50),
+        Probe(
+            "s1", fn=lambda c, _: ProbeOutput({"s1": c["s1"]}, cost=1.0), cost_prior=1.0, shard_weight=0.50
+        ),
         Probe(
             "s2",
             fn=lambda c, _: ProbeOutput({"s2": c["s2"]}, cost=10.0),
@@ -1023,3 +1034,78 @@ def test_score_bounds_propagates_to_policy_and_invalidates_out_of_bounds_sentine
     assert st["invalid_candidates"] == 2
     assert st["labeled_records"] == 0
     assert st["total_evaluated"] == 0
+
+
+def test_in_context_mahalanobis_ood_guard_saves_known_context_breakthrough() -> None:
+    """Extreme OOD breakthroughs (|z| > 4) inside an already-known context must survive early-exit
+    on indirect proxies even at large n where 1/n leverage shrinks."""
+    rng = random.Random(606)
+    probes = [
+        Probe("proxy", fn=lambda c, _: ProbeOutput({"proxy": c["x"]}, cost=1.0), cost_prior=1.0),
+        Probe(
+            "full", fn=lambda c, _: ProbeOutput({"full": c["y"]}, cost=40.0), cost_prior=40.0, is_target=True
+        ),
+    ]
+    se = SpecEval(
+        probes,
+        policy=AdaptiveVOIPolicy(
+            alpha=0.05,
+            threshold=ThresholdSpec(mode="top_k", top_k=5),
+            min_warmup=15,
+            audit_rate=0.0,
+            score_bounds=(0.0, 100.0),
+        ),
+        seed=0,
+    )
+    for i in range(60):
+        x = rng.gauss(0.0, 1.0)
+        y = max(0.0, min(100.0, 50.0 + 10.0 * x + rng.gauss(0.0, 2.5)))
+        se.evaluate({"x": x, "y": y}, candidate_id=f"c{i:02d}", context="known")
+
+    # Breakthrough inside the SAME known context with extreme x=-4.8 yet true score 97.0
+    r_ood = se.evaluate({"x": -4.8, "y": 97.0}, candidate_id="ood_known", context="known")
+    assert not r_ood.exited_early, f"In-context OOD breakthrough was killed: {r_ood.exit_reason}"
+    assert r_ood.score == pytest.approx(97.0)
+
+
+def test_concave_net_ev_skips_near_zero_cost_distractors_and_empty_probe_values() -> None:
+    """Near-zero-cost noise probes must not hijack probe ordering, and empty ProbeOutput.values stays safe."""
+    rng = random.Random(707)
+    probes = [
+        Probe(
+            "junk_tiny", fn=lambda c, _: ProbeOutput({"junk_tiny": c["junk"]}, cost=0.001), cost_prior=0.001
+        ),
+        Probe("real_sig", fn=lambda c, _: ProbeOutput({"real_sig": c["x"]}, cost=2.0), cost_prior=2.0),
+        Probe(
+            "full", fn=lambda c, _: ProbeOutput({"full": c["y"]}, cost=50.0), cost_prior=50.0, is_target=True
+        ),
+    ]
+    se = SpecEval(
+        probes,
+        policy=AdaptiveVOIPolicy(
+            alpha=0.05,
+            threshold=ThresholdSpec(mode="top_k", top_k=5),
+            min_warmup=14,
+            audit_rate=0.0,
+            score_bounds=(0.0, 100.0),
+        ),
+        seed=1,
+    )
+    results = []
+    for i in range(55):
+        x = rng.uniform(0.0, 1.0)
+        y = max(0.0, min(100.0, 20.0 + 70.0 * x + rng.gauss(0.0, 3.0)))
+        results.append(se.evaluate({"junk": rng.gauss(0.0, 1.0), "x": x, "y": y}, candidate_id=f"d{i:02d}"))
+
+    # Post-warmup: real_sig must be chosen first overwhelmingly over junk_tiny despite 2000x higher cost
+    post_first = [r.probe_order[0] for r in results[20:]]
+    assert post_first.count("real_sig") >= int(0.85 * len(post_first)), (
+        f"junk_tiny hijacked order: {post_first}"
+    )
+    assert se.stats()["speedup_x"] > 1.7
+
+    # Empty ProbeOutput.values on an invalid probe cleanly records NaN without raising StopIteration
+    sess = se.start("empty_out")
+    se.record_probe(sess, "real_sig", ProbeOutput({}, cost=0.1, invalid=True, fail_reason="empty"))
+    res_emp = se.finish(sess)
+    assert res_emp.invalid is True and res_emp.score is None
