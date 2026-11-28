@@ -1160,3 +1160,82 @@ def test_multistage_alpha_spending_controls_deep_cascade_fnr() -> None:
     best_res = next(r for r in results if r.candidate_id == best_true_cid)
     assert not best_res.exited_early, "Deep cascade alpha-spending falsely exited the Top-1 winner"
     assert se.stats()["speedup_x"] > 1.8
+
+
+def test_default_passive_nexcp_protects_ood_without_stationary_online_resets() -> None:
+    """By default, AdaptiveVOIPolicy relies on passive NexCP (online_drift_adaptation=False),
+    protecting OOD breakthroughs and unseen contexts without spurious online CUSUM resets."""
+    rng = random.Random(5053)
+    probes = [
+        Probe("p0", fn=lambda c, _: ProbeOutput({"p0": c["p0"]}, cost=1.0), cost_prior=1.0),
+        Probe(
+            "target",
+            fn=lambda c, _: ProbeOutput({"target": c["y"]}, cost=20.0),
+            cost_prior=20.0,
+            is_target=True,
+        ),
+    ]
+    pol = AdaptiveVOIPolicy(
+        alpha=0.05,
+        threshold=ThresholdSpec(mode="top_k", top_k=3),
+        min_warmup=16,
+        audit_rate=0.0,
+        ood_z_thresh=3.5,
+    )
+    se = SpecEval(probes, policy=pol, seed=1)
+    for i in range(18):
+        x = rng.gauss(0.0, 1.0)
+        se.evaluate(
+            {"p0": x, "y": 50.0 + 10.0 * x + rng.gauss(0.0, 1.0)}, candidate_id=f"in_{i}", context="ctx_a"
+        )
+
+    r_ood = se.evaluate({"p0": -12.0, "y": 300.0}, candidate_id="ood_spike", context="ctx_a")
+    r_ctx = se.evaluate({"p0": -3.0, "y": 250.0}, candidate_id="new_ctx_spike", context="ctx_unseen")
+    assert not r_ood.exited_early
+    assert not r_ctx.exited_early
+    assert pol._forced_reset_cid is None
+    assert pol._aci_alpha == 0.05
+
+
+def test_persistent_and_subset_caches_preserve_exact_parity() -> None:
+    """Exact usable-subset and subset-fit caches must match uncached decisions bit for bit."""
+    from speceval.replay import ReplayItem, replay_archive
+
+    rng = random.Random(5055)
+    probes = [
+        Probe("good", cost_prior=1.0),
+        Probe("junk1", cost_prior=0.5),
+        Probe("junk2", cost_prior=0.5),
+        Probe("target", cost_prior=20.0, is_target=True),
+    ]
+    items = []
+    for i in range(48):
+        g = rng.gauss(0.0, 1.0)
+        y = 50.0 + 14.0 * g + rng.gauss(0.0, 2.0)
+        items.append(
+            ReplayItem(
+                f"c{i:02d}",
+                "ctx_a" if i % 2 == 0 else "ctx_b",
+                y,
+                {"good": g, "junk1": rng.gauss(0, 1), "junk2": rng.gauss(0, 1), "target": y},
+                {"good": 1.0, "junk1": 0.5, "junk2": 0.5, "target": 20.0},
+            )
+        )
+
+    pol_cached = AdaptiveVOIPolicy(alpha=0.05, threshold=ThresholdSpec(mode="top_k", top_k=4), min_warmup=12)
+
+    class UncachedPolicy(AdaptiveVOIPolicy):
+        def decide(self, *args, **kwargs):  # type: ignore[override]
+            self._persist_cache.clear()
+            self._subset_fit_cache.clear()
+            return super().decide(*args, **kwargs)
+
+    pol_uncached = UncachedPolicy(alpha=0.05, threshold=ThresholdSpec(mode="top_k", top_k=4), min_warmup=12)
+    rep_c = replay_archive(items, probes, policy=pol_cached, top_k=4, seed=5055)
+    rep_u = replay_archive(items, probes, policy=pol_uncached, top_k=4, seed=5055)
+    assert rep_c.early_exits == rep_u.early_exits
+    assert abs(rep_c.cost_saved_pct - rep_u.cost_saved_pct) < 1e-12
+    assert rep_c.top1_found == rep_u.top1_found
+    assert rep_c.topk_recall == rep_u.topk_recall
+    assert len(pol_cached._persist_cache) > 0
+    assert len(pol_cached._subset_fit_cache) > 0

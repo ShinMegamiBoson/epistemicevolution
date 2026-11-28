@@ -18,7 +18,7 @@ import math
 import random
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from .conformal import ConformalSurrogate, PredictionInterval
 from .types import EvaluationRecord, Probe, ProbeState, StepAction
@@ -401,7 +401,7 @@ class AdaptiveVOIPolicy:
         cost_floor_frac: float = 0.01,
         stage_alpha_power: float = 0.25,
         drift_adaptation: bool = True,
-        online_drift_adaptation: bool = True,
+        online_drift_adaptation: bool = False,
         warmup_aux_cost_cap: float = 0.45,
     ) -> None:
         if not (0.0 < alpha < 0.5):
@@ -438,11 +438,13 @@ class AdaptiveVOIPolicy:
         self.online_drift_adaptation = bool(online_drift_adaptation)
         self.warmup_aux_cost_cap = max(0.0, float(warmup_aux_cost_cap))
 
-        # Epoch-level surrogate cache (invalidated whenever archive labeled-set signature or reset changes)
+        # Epoch-level + exact usable-subset persistent surrogate caches
         self._cache_epoch: tuple[int, str, int, str | None] | None = None
         self._fit_cache: dict[tuple[tuple[str, ...], str | None, tuple[str, ...]], ConformalSurrogate] = {}
+        self._persist_cache: dict[tuple[Any, ...], ConformalSurrogate] = {}
+        self._subset_fit_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
 
-        # Online one-step-ahead OOS exceedance Page CUSUM & fast regime-reset state
+        # Opt-in online exceedance-only Page CUSUM & regime-reset state
         self._pending_oos: dict[str, tuple[float, float, float, float]] = {}
         self._processed_cids: set[str] = set()
         self._oos_errs: list[float] = []
@@ -454,7 +456,11 @@ class AdaptiveVOIPolicy:
         self._forced_reset_idx: int = -1
 
     def _update_oos_drift_tracker(self, full_recs: Sequence[EvaluationRecord]) -> None:
-        """Update sequential one-step-ahead OOS Page CUSUM & audit-triggered fast regime reset."""
+        """Update opt-in sequential exceedance-only Page CUSUM (Gibbs & Candes 2021 + Page 1954).
+
+        Isolated nominal alpha-rate exceedances leave alpha and calibration history untouched;
+        only genuinely clustered out-of-sample exceedances (y > ucb) tighten alpha or reset.
+        """
         if not (self.drift_adaptation and self.online_drift_adaptation):
             return
         for r in full_recs:
@@ -473,40 +479,29 @@ class AdaptiveVOIPolicy:
             self._oos_zs.append(z_oos)
             self._oos_cids.append(cid)
 
-            # One-sided Page CUSUM with Horvitz-Thompson jump on severe audited false-exit misses:
-            # zero tightening on isolated stationary alpha-rate draws (S_t <= 1.0); immediate
-            # alpha tightening + fast regime reset on clustered shifts or audited miss alarms.
-            audit_alarm = r.audited and err >= 1.0 and z_oos >= 1.2
-            w_jump = min(2.2, max(1.0, 0.35 * float(r.audit_weight))) if audit_alarm else 1.0
-            self._cusum_s = max(0.0, 0.92 * self._cusum_s + w_jump * (err - self.alpha))
+            # Pure binary exceedance CUSUM: a single nominal exceedance yields S_t = 1 - alpha <= 1.0.
+            self._cusum_s = max(0.0, 0.90 * self._cusum_s + (err - self.alpha))
             if self._cusum_s > 1.0:
                 self._aci_alpha = max(
-                    0.18 * self.alpha,
+                    0.20 * self.alpha,
                     self.alpha * math.exp(-0.85 * (self._cusum_s - 1.0)),
                 )
             else:
                 self._aci_alpha = self.alpha
 
-            if len(self._oos_errs) >= 2:
+            cur_n_oos = len(self._oos_cids)
+            if cur_n_oos >= 6:
                 recent_e = self._oos_errs[-5:]
-                recent_z = self._oos_zs[-4:]
-                n_ex = int(sum(recent_e))
-                mean_z = sum(recent_z) / len(recent_z)
-                cur_n_oos = len(self._oos_cids)
-                batch_alarm = len(self._oos_errs) >= 4 and (
-                    (n_ex >= 2 and mean_z > 0.70)
-                    or (mean_z >= 1.65 and sum(1 for z in recent_z if z > 0.5) >= 3)
-                )
-                if audit_alarm or batch_alarm:
+                recent_z = self._oos_zs[-5:]
+                if int(sum(recent_e)) >= 2 and (sum(recent_z) / len(recent_z)) > 0.5:
                     if self._forced_reset_cid is None or (cur_n_oos - self._forced_reset_idx) > 8:
-                        reset_idx = max(0, cur_n_oos - (2 if audit_alarm else 4))
+                        reset_idx = max(0, cur_n_oos - 5)
                         self._forced_reset_cid = self._oos_cids[reset_idx]
                         self._forced_reset_idx = reset_idx
                 elif (
                     self._forced_reset_cid is not None
                     and (cur_n_oos - self._forced_reset_idx) >= 12
                     and sum(self._oos_errs[-8:]) == 0
-                    and sum(self._oos_zs[-6:]) / 6.0 < 0.4
                 ):
                     self._forced_reset_cid = None
                     self._forced_reset_idx = -1
@@ -544,6 +539,7 @@ class AdaptiveVOIPolicy:
             drift_adaptation=self.drift_adaptation,
             forced_reset_cid=self._forced_reset_cid if self.online_drift_adaptation else None,
             forced_reset_after_cids=after_cids if self.online_drift_adaptation else frozenset(),
+            _subset_cache=self._subset_fit_cache,
         ).fit(records)
 
     def _select_surrogate(
@@ -808,11 +804,60 @@ class AdaptiveVOIPolicy:
         ) -> ConformalSurrogate:
             obs_sh, tot_sw = _obs_shard_info(pnames_for_shards, probes)
             sh_sig = tuple(sorted(obs_sh.keys()))
-            ck = (tuple(keys), scope_ctx, sh_sig)
+            tkeys = tuple(keys)
+            ck = (tkeys, scope_ctx, sh_sig)
             cached = self._fit_cache.get(ck)
             if cached is not None:
                 return cached
             recs_use = full_recs if scope_ctx is None else _get_ctx_recs()
+            # Exact bit-for-bit usable-subset fingerprint (avoids refitting untouched probes
+            # while tracking any key in tkeys since feature pruning may select subsets)
+            per_k_cnt = [0] * len(tkeys)
+            n_any = 0
+            first_cid: str | None = None
+            last_cid: str | None = None
+            sum_y = 0.0
+            sum_aw = 0.0
+            for r in recs_use:
+                if r.target_score is None or not math.isfinite(r.target_score):
+                    continue
+                fmap = r.features
+                hit = False
+                for ki, k in enumerate(tkeys):
+                    v = fmap.get(k)
+                    if v is not None and math.isfinite(v):
+                        per_k_cnt[ki] += 1
+                        hit = True
+                if not hit and tkeys:
+                    continue
+                if n_any == 0:
+                    first_cid = r.candidate_id
+                last_cid = r.candidate_id
+                n_any += 1
+                sum_y += float(r.target_score)
+                sum_aw += float(r.audit_weight)
+            n_after = (
+                len(self._oos_cids) - self._forced_reset_idx
+                if (self._forced_reset_cid is not None and self._forced_reset_idx >= 0)
+                else 0
+            )
+            pk = (
+                tkeys,
+                scope_ctx,
+                sh_sig,
+                self._forced_reset_cid,
+                n_after,
+                n_any,
+                tuple(per_k_cnt),
+                first_cid,
+                last_cid,
+                round(sum_y, 6),
+                round(sum_aw, 4),
+            )
+            pc = self._persist_cache.get(pk)
+            if pc is not None:
+                self._fit_cache[ck] = pc
+                return pc
             s = self._fit_surrogate(
                 keys,
                 recs_use,
@@ -820,6 +865,9 @@ class AdaptiveVOIPolicy:
                 total_shard_weight=tot_sw,
                 allow_ctx_intercepts=(scope_ctx is None),
             )
+            if len(self._persist_cache) >= 512:
+                self._persist_cache.clear()
+            self._persist_cache[pk] = s
             self._fit_cache[ck] = s
             return s
 
@@ -832,7 +880,7 @@ class AdaptiveVOIPolicy:
                 return g_surr, g_surr
             c_recs = _get_ctx_recs()
             min_ctx_n = max(6, min(8, self.min_warmup // 2))
-            if len(c_recs) >= min_ctx_n:
+            if min_ctx_n <= len(c_recs) < len(full_recs):
                 c_surr = _fit_cached(keys, pnames_for_shards, state.context)
                 r2_margin = 0.10 if c_surr.n_samples < 8 else 0.05
                 if c_surr.n_samples >= min_ctx_n and c_surr.loo_r2 > g_surr.loo_r2 + r2_margin:
@@ -872,34 +920,6 @@ class AdaptiveVOIPolicy:
                 context=state.context,
                 probe_scalars=state.probe_scalars,
             )
-            # Record sharpest pre-target trusted OOS prediction at nominal self.alpha
-            if (
-                self.drift_adaptation
-                and self.online_drift_adaptation
-                and interval.n_samples >= 4
-                and interval.loo_r2 >= self.min_surrogate_r2
-                and math.isfinite(interval.ucb)
-            ):
-                prev_oos = self._pending_oos.get(state.candidate_id)
-                if prev_oos is None or interval.loo_r2 > prev_oos[0] + 0.02:
-                    iv_nom = (
-                        interval
-                        if abs(stage_alpha - self.alpha) < 1e-9
-                        else cur_surr.predict(
-                            state.features,
-                            alpha=self.alpha,
-                            hard_bounds=det_bounds,
-                            context=state.context,
-                            probe_scalars=state.probe_scalars,
-                        )
-                    )
-                    hw = max(0.0, iv_nom.ucb - iv_nom.predicted)
-                    self._pending_oos[state.candidate_id] = (
-                        interval.loo_r2,
-                        iv_nom.predicted,
-                        iv_nom.ucb,
-                        hw,
-                    )
 
         seen_contexts = {r.context for r in full_recs if r.context is not None}
         has_direct_shard = any(
@@ -923,6 +943,38 @@ class AdaptiveVOIPolicy:
             and (not has_direct_shard)
             and cur_surr.max_abs_z(state.features) > self.ood_z_thresh
         )
+
+        # Record sharpest pre-target trusted OOS prediction at nominal self.alpha when online drift is enabled.
+        if (
+            interval is not None
+            and cur_surr is not None
+            and self.drift_adaptation
+            and self.online_drift_adaptation
+            and interval.n_samples >= 4
+            and interval.loo_r2 >= self.min_surrogate_r2
+            and math.isfinite(interval.ucb)
+        ):
+            prev_oos = self._pending_oos.get(state.candidate_id)
+            if prev_oos is None or interval.loo_r2 > prev_oos[0] + 0.02:
+                iv_nom = (
+                    interval
+                    if abs(stage_alpha - self.alpha) < 1e-9
+                    else cur_surr.predict(
+                        state.features,
+                        alpha=self.alpha,
+                        hard_bounds=det_bounds,
+                        context=state.context,
+                        probe_scalars=state.probe_scalars,
+                    )
+                )
+                hw = max(0.0, iv_nom.ucb - iv_nom.predicted)
+                self._pending_oos[state.candidate_id] = (
+                    interval.loo_r2,
+                    iv_nom.predicted,
+                    iv_nom.ucb,
+                    hw,
+                )
+
         last_probe = probes.get(state.completed_probes[-1]) if state.completed_probes else None
         last_is_gate = last_probe is not None and (last_probe.gate_only or last_probe.is_validation)
 
@@ -1055,7 +1107,7 @@ class AdaptiveVOIPolicy:
                 next_global_r2 = 0.0
 
             dr2_global = max(0.0, next_global_r2 - cur_global_r2)
-            if state.context is not None and len(_get_ctx_recs()) >= 6:
+            if state.context is not None and 6 <= len(_get_ctx_recs()) < len(full_recs):
                 c_cur_r2 = (
                     _fit_cached(cur_keys, state.completed_probes, state.context).loo_r2 if cur_keys else 0.0
                 )

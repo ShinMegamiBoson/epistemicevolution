@@ -608,33 +608,35 @@ def test_hierarchical_partial_pooling_context_slopes_handles_opposing_signs() ->
     assert p_pos > p_neg + 30.0
 
 
-def test_unbounded_asymmetric_log_scale_heteroscedasticity_is_scale_invariant() -> None:
-    """Asymmetric right-tail log-scale hetero widens high-variance predictions on unbounded targets,
-    ignores extreme negative crashes, and is invariant to rescaling y by 1000x."""
+def test_bounded_bernoulli_heteroscedasticity_and_homoscedastic_unbounded_default() -> None:
+    """Bounded targets [lo, hi] use the concave Bernoulli variance envelope (tight near bounds),
+    while unbounded targets stay cleanly homoscedastic without heuristic log-scale assumptions."""
     rng = random.Random(1002)
-    recs_1x: list[EvaluationRecord] = []
-    recs_1000x: list[EvaluationRecord] = []
+    recs_bounded: list[EvaluationRecord] = []
+    recs_unbounded: list[EvaluationRecord] = []
     for i in range(60):
-        x = rng.uniform(-2.0, 2.0)
-        sig = 0.5 + 3.5 * math.exp(0.7 * x)
-        y = 20.0 + 10.0 * x + sig * abs(rng.gauss(0.0, 1.0)) * (1.0 if rng.random() > 0.35 else -0.4)
-        if i in (5, 22, 41):
-            y = -350.0
-        recs_1x.append(EvaluationRecord(f"u{i}", None, {"x": x}, {"x": x}, {}, y))
-        recs_1000x.append(EvaluationRecord(f"u{i}", None, {"x": x}, {"x": x}, {}, y * 1000.0))
+        x = rng.uniform(-2.5, 2.5)
+        p = 1.0 / (1.0 + math.exp(-1.6 * x))
+        sig_b = 22.0 * math.sqrt(max(0.01, p * (1.0 - p)))
+        yb = min(100.0, max(0.0, 100.0 * p + rng.gauss(0.0, sig_b)))
+        recs_bounded.append(EvaluationRecord(f"b{i}", None, {"x": x}, {"x": x}, {}, yb))
 
-    s1 = ConformalSurrogate(["x"], heteroscedastic_bounds=True).fit(recs_1x)
-    s1k = ConformalSurrogate(["x"], heteroscedastic_bounds=True).fit(recs_1000x)
-    assert s1._hetero_active is True
-    assert s1k._hetero_active is True
-    # High-x interval is strictly wider than low-x interval
-    iv_lo = s1.predict({"x": -1.5}, alpha=0.05)
-    iv_hi = s1.predict({"x": 1.5}, alpha=0.05)
-    assert (iv_hi.ucb - iv_hi.predicted) > (iv_lo.ucb - iv_lo.predicted) * 1.4
-    # Exact scale-invariance: 1000x rescaling preserves relative multipliers to < 1e-6
-    m_lo_1 = s1._hetero_mult(iv_lo.predicted)
-    m_lo_1k = s1k._hetero_mult(iv_lo.predicted * 1000.0)
-    assert abs(m_lo_1 - m_lo_1k) < 1e-6
+        sig_u = 0.5 + 3.5 * math.exp(0.7 * x)
+        yu = 20.0 + 10.0 * x + rng.gauss(0.0, sig_u)
+        recs_unbounded.append(EvaluationRecord(f"u{i}", None, {"x": x}, {"x": x}, {}, yu))
+
+    sb = ConformalSurrogate(["x"], score_bounds=(0.0, 100.0), heteroscedastic_bounds=True).fit(recs_bounded)
+    assert sb._hetero_active is True
+    assert sb._hetero_kind == "bounded"
+    # Interior (p~0.5) has strictly larger multiplier than near the 0/100 boundaries
+    assert sb._hetero_mult(50.0) > sb._hetero_mult(5.0) * 1.3
+    assert sb._hetero_mult(50.0) > sb._hetero_mult(95.0) * 1.3
+
+    su = ConformalSurrogate(["x"], score_bounds=None, heteroscedastic_bounds=True).fit(recs_unbounded)
+    assert su._hetero_active is False
+    assert su._hetero_kind == "none"
+    assert su._hetero_mult(10.0) == 1.0
+    assert su._hetero_mult(100.0) == 1.0
 
 
 def test_anticollinear_pairwise_interaction_and_bounded_nystrom_rbf_basis() -> None:
@@ -723,18 +725,67 @@ def test_online_cusum_drift_reset_and_cost_rational_warmup_aux_guard() -> None:
     assert rep_g.top1_found
     assert rep_g.cost_saved_pct > rep_u.cost_saved_pct + 25.0
 
-    # 2. Online CUSUM stays at exact nominal alpha after 1 isolated stationary miss, then triggers on audited alarm
+    # 2. Default policy keeps online_drift_adaptation=False (passive NexCP only); opt-in CUSUM
+    # stays at exact nominal alpha after 1 isolated exceedance and triggers only on clustered misses.
+    assert AdaptiveVOIPolicy(alpha=0.05).online_drift_adaptation is False
     pol_cusum = AdaptiveVOIPolicy(alpha=0.05, online_drift_adaptation=True)
+    recs_hist: list[EvaluationRecord] = []
+    for i in range(5):
+        cid = f"n{i}"
+        pol_cusum._pending_oos[cid] = (0.8, 50.0, 56.0, 6.0)
+        recs_hist.append(EvaluationRecord(cid, None, {"x": 0.0}, {"x": 0.0}, {}, 51.0))
+    pol_cusum._update_oos_drift_tracker(recs_hist)
+    assert pol_cusum._aci_alpha == 0.05
+    assert pol_cusum._forced_reset_cid is None
+
+    # One isolated miss (even audited) must NOT tighten alpha or force a reset
     pol_cusum._pending_oos["c0"] = (0.8, 50.0, 56.0, 6.0)
     pol_cusum._update_oos_drift_tracker(
-        [EvaluationRecord("c0", None, {"x": 0.0}, {"x": 0.0}, {}, 58.0, audited=False, audit_weight=1.0)]
+        [EvaluationRecord("c0", None, {"x": 0.0}, {"x": 0.0}, {}, 60.0, audited=True, audit_weight=10.0)]
     )
     assert pol_cusum._aci_alpha == 0.05
     assert pol_cusum._forced_reset_cid is None
 
+    # A second consecutive OOS exceedance indicates genuine clustered shift -> tightens & resets
     pol_cusum._pending_oos["c1"] = (0.8, 50.0, 56.0, 6.0)
     pol_cusum._update_oos_drift_tracker(
-        [EvaluationRecord("c1", None, {"x": 0.0}, {"x": 0.0}, {}, 64.0, audited=True, audit_weight=10.0)]
+        [EvaluationRecord("c1", None, {"x": 0.0}, {"x": 0.0}, {}, 64.0, audited=False, audit_weight=1.0)]
     )
     assert pol_cusum._aci_alpha < 0.05
     assert pol_cusum._forced_reset_cid is not None
+
+
+def test_nexcp_basis_dof_guard_preserves_rbf_fit_under_small_post_reset_tail() -> None:
+    """When a drift reset leaves fewer post-reset points than RBF basis DoF, the NexCP DoF guard
+    preserves the stable nonlinear mean fit with recency-weighted conformal calibration instead of
+    collapsing LOO R^2 to 0."""
+    rng = random.Random(5051)
+    recs: list[EvaluationRecord] = []
+    for i in range(36):
+        u = rng.uniform(-2.0, 2.0)
+        v = rng.uniform(-2.0, 2.0)
+        y = 30.0 + 60.0 * math.exp(-0.7 * (u * u + v * v)) + rng.gauss(0.0, 2.0)
+        recs.append(EvaluationRecord(f"r{i:02d}", "default", {"u": u, "v": v}, {}, {}, y))
+
+    # Baseline without reset learns strong Nystrom RBF fit
+    s_base = ConformalSurrogate(["u", "v"], kernel_basis=True, nonlinear_basis=True).fit(recs)
+    assert s_base.loo_r2 > 0.60
+    assert len(s_base.rbf_centers) >= 4
+
+    # Append 3 post-reset points far in the flat skirt so naive 10-param RBF refit collapses R^2 -> 0
+    recs_reset = list(recs) + [
+        EvaluationRecord("r36", "default", {"u": 1.9, "v": 1.9}, {}, {}, 31.0),
+        EvaluationRecord("r37", "default", {"u": -1.9, "v": 1.8}, {}, {}, 30.2),
+        EvaluationRecord("r38", "default", {"u": 1.8, "v": -1.9}, {}, {}, 30.8),
+    ]
+    s_reset = ConformalSurrogate(
+        ["u", "v"],
+        kernel_basis=True,
+        nonlinear_basis=True,
+        drift_adaptation=True,
+        forced_reset_cid="r36",
+    ).fit(recs_reset)
+    assert s_reset.drift_active is True
+    assert s_reset.loo_r2 > 0.55
+    # NexCP recency weighting still downweights old records relative to recent ones
+    assert s_reset.sample_weights[-1] > s_reset.sample_weights[0] * 5.0
