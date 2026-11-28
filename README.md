@@ -173,14 +173,21 @@ SpecEval runs in **either mode**:
 1. **Standalone evaluator (`SpecEval`):** drop it underneath any existing optimizer (GEPA, AlphaEvolve, OpenEvolve, Optuna, DSPy, or a custom sweep).
 2. **Built-in evolutionary loop (`SpecEvolve`):** because SpecEval delivers its highest speedups when proposals span genuinely diverse ideas — cheaply pruning failed swings while protecting unusual breakthroughs — `SpecEvolve` couples SpecEval directly with a zero-dependency **MAP-Elites + anti-clustering** loop.
 
-Each generation allocates explicit **exploit**, **niche**, **crossover**, and clean-slate **explore** slots (intentionally hiding the incumbent champion's payload on explore slots so reflective LLMs cannot clone it), tracks per-context and per-probe specialist elites automatically, rejects duplicate clones at zero evaluation cost, and escalates explore slots automatically whenever `se.diversity_stats()["clustering_detected"]` fires. Supports both integrated (`run` / `step` with `max_workers`) and sans-I/O distributed (`ask` / `tell`) execution, with zero LLM SDK dependencies.
+Each generation allocates explicit **exploit**, **niche**, **crossover**, and clean-slate **explore** slots (intentionally hiding the incumbent champion's payload on explore slots so reflective LLMs cannot clone it), tracks per-context and per-probe specialist elites automatically, rejects duplicate clones at zero evaluation cost, and escalates explore slots automatically whenever `se.diversity_stats()["clustering_detected"]` fires. It also incorporates four battle-tested mechanisms from GEPA and Optuna without adding external dependencies:
+
+- **Per-item and multi-objective Pareto selection + complementary crossover:** Tracks per-item winners (`item_scores` / `item_scores_fn`) or multi-objective fronts (`objectives_fn`), samples Pareto specialists proportionally to coverage, and pairs `#1` with the Pareto candidate that solves the most items `#1` failed (`ctx.complementary_items`).
+- **Targeted failure-slice reflection:** Surfaces concrete failing examples (`failure_traces_fn` / `ProbeOutput.meta["failure_traces"]`) and lowest-scoring items (`ctx.worst_items`) directly inside `ctx.to_prompt_context()`.
+- **Component-focused mutation:** For multi-component `dict` payloads (e.g., `{"retriever": ..., "prompt": ...}`), cycles `ctx.focus_component` across mutation slots so credit assignment stays clean.
+- **Crash-safe resumable journaling, wall-clock timeouts, and exception guards:** Append-only JSONL `journal_path` (plus companion `SpecEval` ledger) restores seamlessly across restarts, `timeout_s` caps wall-clock runtime alongside `cost_budget`, and `catch_exceptions=True` turns proposer/eval crashes into reflective error feedback instead of aborting long runs.
+
+Supports both integrated (`run` / `step` with `max_workers`) and sans-I/O distributed (`ask` / `tell`) execution, with zero LLM SDK dependencies.
 
 ```python
 from speceval import Candidate, ProposalContext, SpecEvolve, ThresholdSpec
 
 def propose(ctx: ProposalContext) -> Candidate:
-    # Ready-to-use prompt block (automatically hides #1 payload on "explore" slots
-    # and injects SpecEval early-exit ASI + Diversity Alerts)
+    # Ready-to-use prompt block (hides #1 payload on "explore" slots, injects SpecEval
+    # early-exit ASI, Diversity Alerts, parent failure traces, and focus_component)
     prompt = ctx.to_prompt_context()
     code, family = call_your_llm_or_mutator(prompt)
     return Candidate(payload=code, context=family)
@@ -191,9 +198,10 @@ evo = SpecEvolve(
     batch_size=4,
     threshold=ThresholdSpec(mode="top_k", top_k=5),
     score_bounds=(0.0, 100.0),
+    journal_path="runs/evolve.jsonl",  # crash-safe resume across restarts
 )
-result = evo.run(propose, generations=20, cost_budget=500.0, max_workers=4)
-print(result.best_result.score, result.eval_stats["speedup_x"], len(result.elites))
+result = evo.run(propose, generations=20, cost_budget=500.0, timeout_s=3600, max_workers=4)
+print(result.best_result.score, result.eval_stats["speedup_x"], len(result.pareto_front))
 ```
 
 Run `python examples/builtin_evolution.py` to see `SpecEvolve` escape a deceptive local optimum (`67.7` → `95.0`, populating all 4 niches while cutting 57.5% / `2.35x` of evaluation cost).

@@ -183,3 +183,140 @@ def test_specevolve_clone_rejection_parallel_and_ask_tell_budget() -> None:
     snap = sans.summary()
     assert snap.generations == 1
     assert len(snap.history) == 4
+
+
+def test_gepa_pareto_frontier_complementary_crossover_and_failure_reflection() -> None:
+    # 4 items: A solves q1+q2+q3 (score 75), B solves q4 uniquely (score 25), C is weak copy of A (score 50)
+    score_table = {
+        "cand_A": {"q1": 1.0, "q2": 1.0, "q3": 1.0, "q4": 0.0},
+        "cand_B": {"q1": 0.0, "q2": 0.0, "q3": 0.0, "q4": 1.0},
+        "cand_C": {"q1": 1.0, "q2": 1.0, "q3": 0.0, "q4": 0.0},
+    }
+    fail_table = {
+        "cand_A": ["q4: missed 3-hop bridge entity"],
+        "cand_B": ["q1: dropped BM25 exact title", "q2: truncated passage"],
+        "cand_C": ["q3: timeout", "q4: missed bridge"],
+    }
+
+    def full_eval(name: str, _state) -> ProbeOutput:
+        items = score_table[name]
+        avg = 100.0 * sum(items.values()) / len(items)
+        return ProbeOutput(
+            {"full_eval": avg},
+            cost=10.0,
+            meta={"item_scores": items, "failure_traces": fail_table[name]},
+        )
+
+    probes = [Probe("full_eval", fn=full_eval, cost_prior=10.0, is_target=True)]
+    evo = SpecEvolve(probes, batch_size=4, seed=2)
+    evo.seed([Candidate("cand_A"), Candidate("cand_B"), Candidate("cand_C")])
+
+    # Instance-level GEPA Pareto front keeps cand_A (wins q1,q2,q3) and cand_B (wins q4), drops dominated cand_C
+    front_ids = {e.candidate.payload for e in evo.pareto_front()}
+    assert front_ids == {"cand_A", "cand_B"}
+
+    batch = evo.ask(batch_size=4)
+    xover = next(c for c in batch if c.role == "crossover")
+    # Complementary crossover MUST pair #1 (cand_A) with cand_B (the unique solver of q4), NOT cand_C!
+    assert len(xover.parents) == 2
+    assert xover.parents[0].candidate.payload == "cand_A"
+    assert xover.parents[1].candidate.payload == "cand_B"
+    assert xover.complementary_items == ("q4",)
+    assert xover.parent_failures == ("q4: missed 3-hop bridge entity",)
+    assert xover.worst_items[0] == ("q4", 0.0)
+
+    prompt = xover.to_prompt_context()
+    assert "COMPLEMENTARY ADVANTAGE" in prompt and "q4" in prompt
+    assert "PARENT FAILURE TRACES" in prompt and "3-hop bridge" in prompt
+    assert "LOWEST-SCORING ITEMS ON PARENT" in prompt
+
+    # Also check explicit multi-objective Pareto (accuracy vs speed)
+    obj_evo = SpecEvolve(
+        probes,
+        objectives_fn=lambda c, r: {
+            "acc": float(r.score or 0.0),
+            "speed": 100.0 if c.payload == "cand_B" else 40.0,
+        },
+        seed=2,
+    )
+    obj_evo.seed([Candidate("cand_A"), Candidate("cand_B"), Candidate("cand_C")])
+    assert {e.candidate.payload for e in obj_evo.pareto_front()} == {"cand_A", "cand_B"}
+
+
+def test_gepa_component_focused_mutation_cycles_components() -> None:
+    probes = [
+        Probe(
+            "full_eval",
+            fn=lambda c, _: ProbeOutput(
+                {"full_eval": float(len(c["retriever"]) + len(c["prompt"]))}, cost=5.0
+            ),
+            cost_prior=5.0,
+            is_target=True,
+        )
+    ]
+    evo = SpecEvolve(probes, batch_size=4, component_keys=("retriever", "reranker", "prompt"), seed=0)
+    evo.seed([Candidate({"retriever": "bm25", "reranker": "rrf", "prompt": "cot"})])
+
+    seen_components: list[str] = []
+    for _ in range(3):
+        batch = evo.ask(batch_size=4)
+        for ctx in batch:
+            if ctx.role in ("exploit", "niche"):
+                assert ctx.focus_component is not None
+                seen_components.append(ctx.focus_component)
+                assert f"FOCUS COMPONENT: Primarily modify '{ctx.focus_component}'" in ctx.to_prompt_context()
+            else:
+                assert ctx.focus_component is None
+    # All 3 components cycled fairly
+    assert set(seen_components) == {"retriever", "reranker", "prompt"}
+
+
+def test_optuna_journal_crash_resume_timeout_and_exception_guard(tmp_path) -> None:
+    import time
+
+    journal = tmp_path / "study.jsonl"
+    probes = [
+        Probe("cheap", fn=lambda c, _: ProbeOutput({"cheap": float(c["v"])}, cost=1.0), cost_prior=1.0),
+        Probe(
+            "full",
+            fn=lambda c, _: ProbeOutput({"full": float(c["v"])}, cost=10.0),
+            cost_prior=10.0,
+            is_target=True,
+        ),
+    ]
+    seeds = [Candidate({"v": 10.0 + 5.0 * i}) for i in range(4)]
+
+    evo1 = SpecEvolve(probes, seeds=seeds, batch_size=2, journal_path=journal, min_warmup=4, seed=5)
+    step_calls = {"n": 0}
+
+    def flaky_proposer(ctx: ProposalContext) -> Candidate:
+        step_calls["n"] += 1
+        if step_calls["n"] == 1:
+            raise ValueError("simulated malformed LLM output")
+        return Candidate({"v": 40.0 + step_calls["n"] * 3.0})
+
+    res1 = evo1.run(flaky_proposer, generations=2, catch_exceptions=True)
+    assert res1.failed_proposals == 1
+    assert any("simulated malformed LLM output" in msg for msg in evo1._recent_asi)
+    assert journal.exists()
+    assert (tmp_path / "study.jsonl.speceval.jsonl").exists()
+
+    # Resume from disk with the same seeds -> seeds MUST NOT be re-evaluated!
+    evo2 = SpecEvolve(
+        probes, seeds=seeds, batch_size=2, journal_path=journal, resume=True, min_warmup=4, seed=5
+    )
+    assert len(evo2.history) == len(evo1.history)
+    assert evo2.generation == evo1.generation
+    assert evo2.failed_proposals == 1
+    assert len(evo2.evaluator.records) == len(evo1.evaluator.records)
+    assert evo2.best_entry is not None and evo1.best_entry is not None
+    assert evo2.best_entry.score == evo1.best_entry.score
+
+    # Verify timeout_s stops cleanly
+    def slow_proposer(ctx: ProposalContext) -> Candidate:
+        time.sleep(0.04)
+        return Candidate({"v": 70.0 + ctx.generation + 0.1 * ctx.slot})
+
+    res2 = evo2.run(slow_proposer, generations=50, timeout_s=0.06)
+    assert res2.stopped_reason == "timeout_reached"
+    assert res2.generations < 50

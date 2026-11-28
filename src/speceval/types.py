@@ -225,6 +225,48 @@ class CascadeResult:
             "meta": self.meta,
         }
 
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> CascadeResult:
+        steps = [
+            StepTrace(
+                probe=str(s["probe"]),
+                values={str(k): float(v) for k, v in (s.get("values") or {}).items()},
+                cost=float(s.get("cost", 0.0)),
+                predicted_score=s.get("predicted_score"),
+                lcb=s.get("lcb"),
+                ucb=s.get("ucb"),
+                threshold=s.get("threshold"),
+                decision=s.get("decision", "continue"),
+                reason=str(s.get("reason", "")),
+            )
+            for s in (d.get("steps") or [])
+        ]
+        return cls(
+            candidate_id=str(d["candidate_id"]),
+            context=d.get("context"),
+            score=None if d.get("score") is None else float(d["score"]),
+            predicted_score=None if d.get("predicted_score") is None else float(d["predicted_score"]),
+            lcb=None if d.get("lcb") is None else float(d["lcb"]),
+            ucb=None if d.get("ucb") is None else float(d["ucb"]),
+            threshold=None if d.get("threshold") is None else float(d["threshold"]),
+            exited_early=bool(d.get("exited_early", False)),
+            accepted_early=bool(d.get("accepted_early", False)),
+            hard_failed=bool(d.get("hard_failed", False)),
+            audited=bool(d.get("audited", False)),
+            would_have_exited_at=d.get("would_have_exited_at"),
+            exit_stage=d.get("exit_stage"),
+            exit_reason=str(d.get("exit_reason", "")),
+            total_cost=float(d.get("total_cost", 0.0)),
+            full_cost_estimate=float(d.get("full_cost_estimate", 0.0)),
+            cost_saved=float(d.get("cost_saved", 0.0)),
+            features={str(k): float(v) for k, v in (d.get("features") or {}).items()},
+            probe_scalars={str(k): float(v) for k, v in (d.get("probe_scalars") or {}).items()},
+            probe_order=[str(x) for x in (d.get("probe_order") or [])],
+            steps=steps,
+            meta=dict(d.get("meta") or {}),
+            invalid=bool(d.get("invalid", False)),
+        )
+
 
 @dataclass
 class EvaluationRecord:
