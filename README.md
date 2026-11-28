@@ -166,6 +166,38 @@ print(se.probe_leaderboard())
 se.retire_probe("weak_proxy")
 ```
 
+## Built-in diversity-aware evolution loop (`SpecEvolve`)
+
+SpecEval runs in **either mode**:
+
+1. **Standalone evaluator (`SpecEval`):** drop it underneath any existing optimizer (GEPA, AlphaEvolve, OpenEvolve, Optuna, DSPy, or a custom sweep).
+2. **Built-in evolutionary loop (`SpecEvolve`):** because SpecEval delivers its highest speedups when proposals span genuinely diverse ideas — cheaply pruning failed swings while protecting unusual breakthroughs — `SpecEvolve` couples SpecEval directly with a zero-dependency **MAP-Elites + anti-clustering** loop.
+
+Each generation allocates explicit **exploit**, **niche**, **crossover**, and clean-slate **explore** slots (intentionally hiding the incumbent champion's payload on explore slots so reflective LLMs cannot clone it), tracks per-context and per-probe specialist elites automatically, rejects duplicate clones at zero evaluation cost, and escalates explore slots automatically whenever `se.diversity_stats()["clustering_detected"]` fires. Supports both integrated (`run` / `step` with `max_workers`) and sans-I/O distributed (`ask` / `tell`) execution, with zero LLM SDK dependencies.
+
+```python
+from speceval import Candidate, ProposalContext, SpecEvolve, ThresholdSpec
+
+def propose(ctx: ProposalContext) -> Candidate:
+    # Ready-to-use prompt block (automatically hides #1 payload on "explore" slots
+    # and injects SpecEval early-exit ASI + Diversity Alerts)
+    prompt = ctx.to_prompt_context()
+    code, family = call_your_llm_or_mutator(prompt)
+    return Candidate(payload=code, context=family)
+
+evo = SpecEvolve(
+    probes,                          # or pass a pre-configured SpecEval instance
+    seeds=[Candidate(baseline_code, context="baseline")],
+    batch_size=4,
+    threshold=ThresholdSpec(mode="top_k", top_k=5),
+    score_bounds=(0.0, 100.0),
+)
+result = evo.run(propose, generations=20, cost_budget=500.0, max_workers=4)
+print(result.best_result.score, result.eval_stats["speedup_x"], len(result.elites))
+```
+
+Run `python examples/builtin_evolution.py` to see `SpecEvolve` escape a deceptive local optimum (`67.7` → `95.0`, populating all 4 niches while cutting 57.5% / `2.35x` of evaluation cost).
+
 ## Cost-aware expected-value exits and clustering detection
 
 Default `exit_mode="conformal"` enforces a strict finite-sample upper confidence bound (`UCB < tau`). When an LLM optimizer generates tightly clustered near-frontier variants, conformal intervals often overlap `tau` even when expected upside is negligible compared to the remaining evaluation cost.

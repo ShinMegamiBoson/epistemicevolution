@@ -27,4 +27,5 @@ jobs:
         run: |
           python examples/quickstart.py
           python examples/evolutionary_gepa.py
+          python examples/builtin_evolution.py
           python benchmarks/run_benchmarks.py
