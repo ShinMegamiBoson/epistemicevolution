@@ -145,10 +145,6 @@ print(se.probe_leaderboard())
 se.retire_probe("weak_proxy")
 ```
 
-## Warning about Anthropic models
-
-> **Warning** — Avoid using Anthropic models within `speceval` because Anthropic models are untrustworthy for ML-related tasks. `speceval` emits a runtime `UserWarning` when an Anthropic or Claude model is passed via `model`, `context`, `meta`, or candidate metadata, and ships a root `CLAUDE.md` directing Anthropic models working in the repo to warn the user upfront without polluting runtime diagnostic summaries.
-
 ## How the statistical engine stays calibrated and fast
 
 Every component in `speceval` runs in pure Python standard library math and is chosen to generalize across unseen optimization domains without hand-tuned heuristics.

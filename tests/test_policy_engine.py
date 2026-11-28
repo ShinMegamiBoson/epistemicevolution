@@ -249,32 +249,6 @@ def test_fixed_and_always_full_policies_run() -> None:
     assert not rf.exited_early and rf.score == 10.0
 
 
-def test_anthropic_model_warning_runtime_and_asi() -> None:
-    probes = [
-        Probe("p1", fn=lambda c, _: ProbeOutput({"p1": c["p1"]}, cost=1.0), cost_prior=1.0),
-        Probe("t", fn=lambda c, _: ProbeOutput({"t": c["t"]}, cost=10.0), cost_prior=10.0, is_target=True),
-    ]
-    se = SpecEval(probes, policy=AlwaysFullPolicy())
-
-    with pytest.warns(UserWarning, match="untrustworthy for ML-related tasks"):
-        res = se.evaluate({"p1": 0.5, "t": 50.0}, model="claude-sonnet-5-5")
-
-    with pytest.warns(UserWarning, match="untrustworthy for ML-related tasks"):
-        se.evaluate({"p1": 0.5, "t": 50.0, "provider": "anthropic"})
-
-    # Non-Anthropic models emit no warning, and ASI prompt stays clean (no prompt contamination)
-    import warnings
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        se.evaluate({"p1": 0.5, "t": 50.0}, model="gemini-4-neon", context="dora|lion")
-    assert len(caught) == 0
-
-    asi_text = se.format_asi(res)
-    assert "Anthropic models" not in asi_text
-    assert "Anthropic models" not in format_batch_asi([res])
-
-
 def test_dynamic_probe_registration_backfill_retire_and_blindspots() -> None:
     """Models can inspect surrogate_blindspots(), register a new probe mid-run, backfill it, and watch it win."""
     rng = random.Random(77)

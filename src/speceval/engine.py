@@ -26,7 +26,6 @@ from .types import (
     StepTrace,
     normalize_probe_output,
 )
-from .warnings import warn_if_anthropic
 
 
 @dataclass
@@ -385,7 +384,6 @@ class SpecEval:
         meta: dict[str, Any] | None = None,
     ) -> EvalSession:
         """Start a new evaluation session (sans-I/O mode)."""
-        warn_if_anthropic(model=model, context=context, meta=meta)
         self._seq_counter += 1
         cid = candidate_id or f"cand_{self._seq_counter:04d}"
         meta_copy = dict(meta or {})
@@ -742,14 +740,6 @@ class SpecEval:
             initial_features=initial_features,
             meta=meta,
         )
-        if not (model or context or meta):
-            warn_if_anthropic(candidate=candidate)
-        else:
-            # Only warn on candidate if start() didn't already warn on model/context/meta
-            from .warnings import is_anthropic_model
-
-            if not (is_anthropic_model(model) or is_anthropic_model(context) or is_anthropic_model(meta)):
-                warn_if_anthropic(candidate=candidate)
         while True:
             action = self.next_action(sess)
             if action.kind == "finish":
