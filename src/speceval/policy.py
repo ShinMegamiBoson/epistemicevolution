@@ -391,14 +391,18 @@ class AdaptiveVOIPolicy:
         robust_huber: bool = True,
         prune_noisy_features: bool = True,
         use_context_intercepts: bool = True,
+        use_context_slopes: bool = True,
         ctx_ridge: float = 1.5,
         nonlinear_basis: bool = True,
+        kernel_basis: bool = True,
         nl_r2_gain: float = 0.05,
         heteroscedastic_bounds: bool = True,
         ood_z_thresh: float = 4.0,
         cost_floor_frac: float = 0.01,
         stage_alpha_power: float = 0.25,
         drift_adaptation: bool = True,
+        online_drift_adaptation: bool = True,
+        warmup_aux_cost_cap: float = 0.45,
     ) -> None:
         if not (0.0 < alpha < 0.5):
             raise ValueError(f"alpha must be in (0, 0.5), got {alpha}")
@@ -421,18 +425,91 @@ class AdaptiveVOIPolicy:
         self.robust_huber = bool(robust_huber)
         self.prune_noisy_features = bool(prune_noisy_features)
         self.use_context_intercepts = bool(use_context_intercepts)
+        self.use_context_slopes = bool(use_context_slopes)
         self.ctx_ridge = float(ctx_ridge)
         self.nonlinear_basis = bool(nonlinear_basis)
+        self.kernel_basis = bool(kernel_basis)
         self.nl_r2_gain = float(nl_r2_gain)
         self.heteroscedastic_bounds = bool(heteroscedastic_bounds)
         self.ood_z_thresh = float(ood_z_thresh)
         self.cost_floor_frac = float(cost_floor_frac)
         self.stage_alpha_power = max(0.0, float(stage_alpha_power))
         self.drift_adaptation = bool(drift_adaptation)
+        self.online_drift_adaptation = bool(online_drift_adaptation)
+        self.warmup_aux_cost_cap = max(0.0, float(warmup_aux_cost_cap))
 
-        # Epoch-level surrogate cache (invalidated whenever archive labeled-set signature changes)
-        self._cache_epoch: tuple[int, str, int] | None = None
+        # Epoch-level surrogate cache (invalidated whenever archive labeled-set signature or reset changes)
+        self._cache_epoch: tuple[int, str, int, str | None] | None = None
         self._fit_cache: dict[tuple[tuple[str, ...], str | None, tuple[str, ...]], ConformalSurrogate] = {}
+
+        # Online one-step-ahead OOS exceedance Page CUSUM & fast regime-reset state
+        self._pending_oos: dict[str, tuple[float, float, float, float]] = {}
+        self._processed_cids: set[str] = set()
+        self._oos_errs: list[float] = []
+        self._oos_zs: list[float] = []
+        self._oos_cids: list[str] = []
+        self._cusum_s: float = 0.0
+        self._aci_alpha: float = float(alpha)
+        self._forced_reset_cid: str | None = None
+        self._forced_reset_idx: int = -1
+
+    def _update_oos_drift_tracker(self, full_recs: Sequence[EvaluationRecord]) -> None:
+        """Update sequential one-step-ahead OOS Page CUSUM & audit-triggered fast regime reset."""
+        if not (self.drift_adaptation and self.online_drift_adaptation):
+            return
+        for r in full_recs:
+            cid = r.candidate_id
+            if cid in self._processed_cids:
+                continue
+            self._processed_cids.add(cid)
+            if cid not in self._pending_oos or r.target_score is None or not math.isfinite(r.target_score):
+                continue
+            _, pred_p, ucb_p, hw_p = self._pending_oos.pop(cid)
+            y = float(r.target_score)
+            err = 1.0 if (math.isfinite(ucb_p) and y > ucb_p) else 0.0
+            z_oos = (y - pred_p) / max(0.5 * hw_p, 1e-4) if (math.isfinite(hw_p) and hw_p > 1e-6) else 0.0
+            z_oos = max(-5.0, min(5.0, z_oos))
+            self._oos_errs.append(err)
+            self._oos_zs.append(z_oos)
+            self._oos_cids.append(cid)
+
+            # One-sided Page CUSUM with Horvitz-Thompson jump on severe audited false-exit misses:
+            # zero tightening on isolated stationary alpha-rate draws (S_t <= 1.0); immediate
+            # alpha tightening + fast regime reset on clustered shifts or audited miss alarms.
+            audit_alarm = r.audited and err >= 1.0 and z_oos >= 1.2
+            w_jump = min(2.2, max(1.0, 0.35 * float(r.audit_weight))) if audit_alarm else 1.0
+            self._cusum_s = max(0.0, 0.92 * self._cusum_s + w_jump * (err - self.alpha))
+            if self._cusum_s > 1.0:
+                self._aci_alpha = max(
+                    0.18 * self.alpha,
+                    self.alpha * math.exp(-0.85 * (self._cusum_s - 1.0)),
+                )
+            else:
+                self._aci_alpha = self.alpha
+
+            if len(self._oos_errs) >= 2:
+                recent_e = self._oos_errs[-5:]
+                recent_z = self._oos_zs[-4:]
+                n_ex = int(sum(recent_e))
+                mean_z = sum(recent_z) / len(recent_z)
+                cur_n_oos = len(self._oos_cids)
+                batch_alarm = len(self._oos_errs) >= 4 and (
+                    (n_ex >= 2 and mean_z > 0.70)
+                    or (mean_z >= 1.65 and sum(1 for z in recent_z if z > 0.5) >= 3)
+                )
+                if audit_alarm or batch_alarm:
+                    if self._forced_reset_cid is None or (cur_n_oos - self._forced_reset_idx) > 8:
+                        reset_idx = max(0, cur_n_oos - (2 if audit_alarm else 4))
+                        self._forced_reset_cid = self._oos_cids[reset_idx]
+                        self._forced_reset_idx = reset_idx
+                elif (
+                    self._forced_reset_cid is not None
+                    and (cur_n_oos - self._forced_reset_idx) >= 12
+                    and sum(self._oos_errs[-8:]) == 0
+                    and sum(self._oos_zs[-6:]) / 6.0 < 0.4
+                ):
+                    self._forced_reset_cid = None
+                    self._forced_reset_idx = -1
 
     def _fit_surrogate(
         self,
@@ -443,6 +520,11 @@ class AdaptiveVOIPolicy:
         total_shard_weight: float = 0.0,
         allow_ctx_intercepts: bool = False,
     ) -> ConformalSurrogate:
+        after_cids = (
+            frozenset(self._oos_cids[self._forced_reset_idx :])
+            if (self._forced_reset_cid is not None and self._forced_reset_idx >= 0)
+            else frozenset()
+        )
         return ConformalSurrogate(
             keys,
             use_leverage_scaling=self.use_leverage_scaling,
@@ -454,10 +536,14 @@ class AdaptiveVOIPolicy:
             total_shard_weight=total_shard_weight,
             heteroscedastic_bounds=self.heteroscedastic_bounds,
             nonlinear_basis=self.nonlinear_basis,
+            kernel_basis=self.kernel_basis,
             nl_r2_gain=self.nl_r2_gain,
             use_context_intercepts=(self.use_context_intercepts and allow_ctx_intercepts),
+            use_context_slopes=self.use_context_slopes,
             ctx_ridge=self.ctx_ridge,
             drift_adaptation=self.drift_adaptation,
+            forced_reset_cid=self._forced_reset_cid if self.online_drift_adaptation else None,
+            forced_reset_after_cids=after_cids if self.online_drift_adaptation else frozenset(),
         ).fit(records)
 
     def _select_surrogate(
@@ -565,16 +651,15 @@ class AdaptiveVOIPolicy:
                     probe.hard_max is not None and v > probe.hard_max
                 ):
                     killed = True
-            if not killed and next_has_probe and has_next and next_trusted:
-                if r.candidate_id in next_loo_ucbs:
-                    if next_loo_ucbs[r.candidate_id] < tau:
-                        killed = True
-                else:
-                    pred_next = next_surr.predict(
-                        r.features, alpha=self.alpha, context=r.context, probe_scalars=r.probe_scalars
-                    )
-                    if pred_next.ucb < tau:
-                        killed = True
+            if (
+                not killed
+                and next_has_probe
+                and has_next
+                and next_trusted
+                and r.candidate_id in next_loo_ucbs
+                and next_loo_ucbs[r.candidate_id] < tau
+            ):
+                killed = True
 
             dud_global_n += w
             if killed:
@@ -635,13 +720,47 @@ class AdaptiveVOIPolicy:
             )
 
         full_recs = [r for r in records if not r.invalid and r.target_score is not None]
+        self._update_oos_drift_tracker(full_recs)
         n_full = len(full_recs)
         tau = self.threshold.resolve(full_recs)
         done_set = set(state.completed_probes)
+        req_closure = _required_target_closure(probes)
 
         if n_full < self.min_warmup or tau is None:
+            warmup_elig = list(elig)
+            if self.warmup_aux_cost_cap > 0.0:
+                rem_target_cost = sum(
+                    cost_estimates.get(p.name, p.cost_prior)
+                    for p in probes.values()
+                    if p.name not in done_set and p.name in req_closure
+                )
+                if rem_target_cost > 0.0:
+                    cap = self.warmup_aux_cost_cap
+                    aux_spent = sum(
+                        state.probe_costs.get(pn, 0.0)
+                        for pn in state.completed_probes
+                        if pn in probes and pn not in req_closure
+                    )
+                    filtered = [
+                        p
+                        for p in elig
+                        if (
+                            p.name in req_closure
+                            or p.is_target
+                            or p.shard_weight is not None
+                            or p.is_validation
+                            or p.gate_only
+                            or (
+                                cost_estimates.get(p.name, p.cost_prior) <= cap * rem_target_cost
+                                and (aux_spent + cost_estimates.get(p.name, p.cost_prior))
+                                <= (cap + 0.15) * rem_target_cost
+                            )
+                        )
+                    ]
+                    if filtered:
+                        warmup_elig = filtered
             nxt = min(
-                elig,
+                warmup_elig,
                 key=lambda p: (
                     1 if _is_final_target(p, probes, done_set) else 0,
                     cost_estimates.get(p.name, p.cost_prior),
@@ -661,12 +780,16 @@ class AdaptiveVOIPolicy:
                 False,
             )
 
-        # Invalidate epoch cache whenever the labeled archive changes (including backfill edits)
+        # Invalidate epoch cache whenever the labeled archive or online reset changes
         total_feat_entries = sum(len(r.features) for r in full_recs)
-        epoch_sig = (n_full, full_recs[-1].candidate_id, total_feat_entries)
+        epoch_sig = (n_full, full_recs[-1].candidate_id, total_feat_entries, self._forced_reset_cid)
         if epoch_sig != self._cache_epoch:
             self._cache_epoch = epoch_sig
             self._fit_cache.clear()
+
+        base_alpha = (
+            self._aci_alpha if (self.drift_adaptation and self.online_drift_adaptation) else self.alpha
+        )
 
         ctx_recs_cache: list[EvaluationRecord] | None = None
 
@@ -715,8 +838,8 @@ class AdaptiveVOIPolicy:
                 if c_surr.n_samples >= min_ctx_n and c_surr.loo_r2 > g_surr.loo_r2 + r2_margin:
                     if (
                         g_surr.loo_r2 >= self.min_surrogate_r2
-                        and c_surr.in_small_sample_fallback(self.alpha)
-                        and c_surr.typical_upper_margin(self.alpha) > g_surr.typical_upper_margin(self.alpha)
+                        and c_surr.in_small_sample_fallback(base_alpha)
+                        and c_surr.typical_upper_margin(base_alpha) > g_surr.typical_upper_margin(base_alpha)
                     ):
                         return g_surr, g_surr
                     return c_surr, g_surr
@@ -729,9 +852,9 @@ class AdaptiveVOIPolicy:
         ]
         n_rem_stages = max(1, len(rem_screening))
         stage_alpha = (
-            max(1e-4, self.alpha / (float(n_rem_stages) ** self.stage_alpha_power))
+            max(1e-4, base_alpha / (float(n_rem_stages) ** self.stage_alpha_power))
             if (self.stage_alpha_power > 0.0 and n_rem_stages >= 2)
-            else self.alpha
+            else base_alpha
         )
 
         cur_keys = _feature_keys_for_probes(state.completed_probes, full_recs, state, probes=probes)
@@ -749,6 +872,34 @@ class AdaptiveVOIPolicy:
                 context=state.context,
                 probe_scalars=state.probe_scalars,
             )
+            # Record sharpest pre-target trusted OOS prediction at nominal self.alpha
+            if (
+                self.drift_adaptation
+                and self.online_drift_adaptation
+                and interval.n_samples >= 4
+                and interval.loo_r2 >= self.min_surrogate_r2
+                and math.isfinite(interval.ucb)
+            ):
+                prev_oos = self._pending_oos.get(state.candidate_id)
+                if prev_oos is None or interval.loo_r2 > prev_oos[0] + 0.02:
+                    iv_nom = (
+                        interval
+                        if abs(stage_alpha - self.alpha) < 1e-9
+                        else cur_surr.predict(
+                            state.features,
+                            alpha=self.alpha,
+                            hard_bounds=det_bounds,
+                            context=state.context,
+                            probe_scalars=state.probe_scalars,
+                        )
+                    )
+                    hw = max(0.0, iv_nom.ucb - iv_nom.predicted)
+                    self._pending_oos[state.candidate_id] = (
+                        interval.loo_r2,
+                        iv_nom.predicted,
+                        iv_nom.ucb,
+                        hw,
+                    )
 
         seen_contexts = {r.context for r in full_recs if r.context is not None}
         has_direct_shard = any(
@@ -938,9 +1089,9 @@ class AdaptiveVOIPolicy:
                 w_inst = min(0.90, max(0.25, interval.loo_r2 if interval is not None else 0.0))
                 p_dud_eff = w_inst * inst_p_dud + (1.0 - w_inst) * p_dud
                 if interval is not None and interval.lcb > tau:
-                    p_dud_eff = min(p_dud_eff, self.alpha)
+                    p_dud_eff = min(p_dud_eff, base_alpha)
             else:
-                p_dud_eff = self.alpha if (interval is not None and interval.lcb > tau) else p_dud
+                p_dud_eff = base_alpha if (interval is not None and interval.lcb > tau) else p_dud
 
             unlocks_dep = any(
                 p.name in other.depends_on and other.name not in done_set for other in probes.values()

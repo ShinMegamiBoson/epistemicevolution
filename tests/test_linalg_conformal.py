@@ -178,7 +178,7 @@ def test_sparse_and_unbackfilled_keys_do_not_blind_surrogate() -> None:
     """Zero-coverage, mid-calibration, noisy sparse, or disjoint keys must not collapse n_samples to 0."""
     rng = random.Random(2026)
 
-    # 1. Well-covered strong feature + zero-coverage dynamic probe subkeys (topline_80k regression)
+    # 1. Well-covered strong feature + zero-coverage dynamic probe subkeys
     recs: list[EvaluationRecord] = []
     for i in range(16):
         x = rng.uniform(0.0, 10.0)
@@ -257,7 +257,7 @@ def test_mallows_x_outlier_resists_leverage_collapse() -> None:
         x = rng.uniform(-1.0, 3.0)
         y = 3.5 + 0.8 * x + rng.gauss(0.0, 0.25)
         recs.append(EvaluationRecord(f"h{i}", "hybrid", {"early": x}, {"early": x}, {}, y))
-    # Inject a 10-MAD X-space leverage outlier with mild y (mirrors Inkling 3.9GB s09)
+    # Inject a 10-MAD X-space leverage outlier with mild y
     recs.append(EvaluationRecord("x_monster", "hybrid", {"early": -30.0}, {"early": -30.0}, {}, 1.0))
 
     s_rob = ConformalSurrogate(["early"], robust_huber=True).fit(recs)
@@ -306,7 +306,7 @@ def test_noisy_feature_pruning_drops_superseded_probe_and_keeps_complementary() 
 
 def test_huber_loo_r2_is_zero_for_constant_and_noise_probes_under_outliers() -> None:
     """Downweighted y-outliers (crash sentinels or skewed seed tails) must not inflate LOO R^2
-    on constant or zero-signal probes (regression for bench_speceval_v1 & Sentinel-2B)."""
+    on constant or zero-signal probes."""
     rng = random.Random(20261127)
 
     # 1. Single catastrophic y-outlier (-362.37) alongside 31 healthy points in [54, 62]
@@ -337,7 +337,7 @@ def test_huber_loo_r2_is_zero_for_constant_and_noise_probes_under_outliers() -> 
     assert ConformalSurrogate(["noise"], robust_huber=True).fit(recs_crash).loo_r2 < 0.05
     assert ConformalSurrogate(["signal"], robust_huber=True).fit(recs_crash).loo_r2 > 0.70
 
-    # 2. Clean skewed seed tail (mirrors Sentinel-2B: 4 weak seeds in [22, 43] + 26 strong in [47, 53])
+    # 2. Clean skewed seed tail (4 weak seeds in [22, 43] + 26 strong in [47, 53])
     ys_skew = [22.14, 32.51, 37.0, 43.27] + [47.0 + 6.3 * (i / 25.0) for i in range(26)]
     recs_skew = [
         EvaluationRecord(
@@ -575,3 +575,166 @@ def test_weighted_quantile_small_n_uses_effective_sample_size() -> None:
     q_nexcp = weighted_conformal_quantile(vals, rec_ws, 0.95, w_test=1.0)
     # Must exceed max(vals)=49.0 because total_w=12 < 19, with full student-t small-n safety margin
     assert q_nexcp > 49.0 + 5.0
+
+
+def test_hierarchical_partial_pooling_context_slopes_handles_opposing_signs() -> None:
+    """Strict-gated hierarchical ctx x slope recovers opposing within-context slopes (+14 vs -14)
+    even when global linear slope cancels to zero, while keeping pooled n-sample calibration."""
+    rng = random.Random(1001)
+    recs: list[EvaluationRecord] = []
+    for i in range(72):
+        c_idx = i % 6
+        ctx = f"ctx_{c_idx}"
+        slope = 14.0 if (c_idx % 2 == 0) else -14.0
+        x = rng.gauss(0.0, 1.0)
+        noise = rng.gauss(0.0, 1.0)
+        y = 50.0 + (c_idx - 2.5) * 4.0 + slope * x + rng.gauss(0.0, 1.8)
+        recs.append(EvaluationRecord(f"c{i}", ctx, {"sig": x, "noi": noise}, {"sig": x, "noi": noise}, {}, y))
+
+    s_int = ConformalSurrogate(["sig", "noi"], use_context_intercepts=True, use_context_slopes=False).fit(
+        recs
+    )
+    s_slp = ConformalSurrogate(["sig", "noi"], use_context_intercepts=True, use_context_slopes=True).fit(recs)
+    assert s_slp.ctx_slope_col is not None
+    assert len(s_slp.ctx_slope_levels) == 6
+    assert s_slp.n_samples == 72
+    assert s_slp.loo_r2 > 0.88
+    assert s_slp.loo_r2 > s_int.loo_r2 + 0.50
+    # Positive-slope context (ctx_0: 40 + 14*1.5 = 61) vs negative-slope context (ctx_1: 44 - 14*1.5 = 23)
+    p_pos = s_slp.predict({"sig": 1.5, "noi": 0.0}, context="ctx_0").predicted
+    p_neg = s_slp.predict({"sig": 1.5, "noi": 0.0}, context="ctx_1").predicted
+    assert p_pos > 55.0
+    assert p_neg < 30.0
+    assert p_pos > p_neg + 30.0
+
+
+def test_unbounded_asymmetric_log_scale_heteroscedasticity_is_scale_invariant() -> None:
+    """Asymmetric right-tail log-scale hetero widens high-variance predictions on unbounded targets,
+    ignores extreme negative crashes, and is invariant to rescaling y by 1000x."""
+    rng = random.Random(1002)
+    recs_1x: list[EvaluationRecord] = []
+    recs_1000x: list[EvaluationRecord] = []
+    for i in range(60):
+        x = rng.uniform(-2.0, 2.0)
+        sig = 0.5 + 3.5 * math.exp(0.7 * x)
+        y = 20.0 + 10.0 * x + sig * abs(rng.gauss(0.0, 1.0)) * (1.0 if rng.random() > 0.35 else -0.4)
+        if i in (5, 22, 41):
+            y = -350.0
+        recs_1x.append(EvaluationRecord(f"u{i}", None, {"x": x}, {"x": x}, {}, y))
+        recs_1000x.append(EvaluationRecord(f"u{i}", None, {"x": x}, {"x": x}, {}, y * 1000.0))
+
+    s1 = ConformalSurrogate(["x"], heteroscedastic_bounds=True).fit(recs_1x)
+    s1k = ConformalSurrogate(["x"], heteroscedastic_bounds=True).fit(recs_1000x)
+    assert s1._hetero_active is True
+    assert s1k._hetero_active is True
+    # High-x interval is strictly wider than low-x interval
+    iv_lo = s1.predict({"x": -1.5}, alpha=0.05)
+    iv_hi = s1.predict({"x": 1.5}, alpha=0.05)
+    assert (iv_hi.ucb - iv_hi.predicted) > (iv_lo.ucb - iv_lo.predicted) * 1.4
+    # Exact scale-invariance: 1000x rescaling preserves relative multipliers to < 1e-6
+    m_lo_1 = s1._hetero_mult(iv_lo.predicted)
+    m_lo_1k = s1k._hetero_mult(iv_lo.predicted * 1000.0)
+    assert abs(m_lo_1 - m_lo_1k) < 1e-6
+
+
+def test_anticollinear_pairwise_interaction_and_bounded_nystrom_rbf_basis() -> None:
+    """Pairwise interaction captures 2D x1*x2, refuses collinear z^2 forgery, and Nystrom RBF captures
+    2D multimodal hills with strictly bounded [0, 1] tail behavior."""
+    rng = random.Random(1003)
+
+    # 1. Pure 2D multiplicative interaction (linear R^2 ~ 0 -> pairwise unlocks R^2 > 0.85)
+    recs_xor: list[EvaluationRecord] = []
+    for i in range(48):
+        x1 = rng.gauss(0.0, 1.0)
+        x2 = rng.gauss(0.0, 1.0)
+        y = 50.0 + 18.0 * (x1 * x2) + 3.0 * x1 - 2.0 * x2 + rng.gauss(0.0, 2.0)
+        recs_xor.append(EvaluationRecord(f"x{i}", None, {"a": x1, "b": x2}, {"a": x1, "b": x2}, {}, y))
+    s_xor = ConformalSurrogate(["a", "b"], nonlinear_basis=True, kernel_basis=True).fit(recs_xor)
+    assert len(s_xor.interact_pairs) == 1
+    assert s_xor.loo_r2 > 0.85
+    assert (
+        s_xor.predict({"a": 1.5, "b": 1.5}).predicted > s_xor.predict({"a": 1.5, "b": -1.5}).predicted + 40.0
+    )
+
+    # 2. Collinear monotone proxies (corr > 0.90) must NOT activate pairwise interaction (prevents z^2 cliff)
+    recs_col: list[EvaluationRecord] = []
+    for i in range(40):
+        z = rng.uniform(-2.0, 2.0)
+        a = z + rng.gauss(0.0, 0.15)
+        b = z + rng.gauss(0.0, 0.15)
+        y = 50.0 + 15.0 * z + rng.gauss(0.0, 1.5)
+        recs_col.append(EvaluationRecord(f"l{i}", None, {"a": a, "b": b}, {"a": a, "b": b}, {}, y))
+    s_col = ConformalSurrogate(["a", "b"], nonlinear_basis=True, kernel_basis=True).fit(recs_col)
+    assert not s_col.interact_pairs
+
+    # 3. 2D multimodal Gaussian hills unlock bounded Nystrom RBF basis cleanly
+    recs_rbf: list[EvaluationRecord] = []
+    for i in range(64):
+        u = rng.uniform(-2.2, 2.2)
+        v = rng.uniform(-2.2, 2.2)
+        y = (
+            25.0
+            + 55.0 * math.exp(-0.55 * ((u - 0.9) ** 2 + (v + 0.7) ** 2))
+            + 38.0 * math.exp(-0.65 * ((u + 1.1) ** 2 + (v - 0.9) ** 2))
+            + rng.gauss(0.0, 1.8)
+        )
+        recs_rbf.append(EvaluationRecord(f"r{i}", None, {"u": u, "v": v}, {"u": u, "v": v}, {}, y))
+    s_rbf = ConformalSurrogate(["u", "v"], nonlinear_basis=True, kernel_basis=True).fit(recs_rbf)
+    assert len(s_rbf.rbf_centers) >= 4
+    assert s_rbf.loo_r2 > 0.75
+    assert (
+        s_rbf.predict({"u": 0.9, "v": -0.7}).predicted
+        > s_rbf.predict({"u": -1.8, "v": -1.8}).predicted + 25.0
+    )
+
+
+def test_online_cusum_drift_reset_and_cost_rational_warmup_aux_guard() -> None:
+    """Page CUSUM OOS tracker stays quiet on isolated stationary draws, resets immediately on
+    audited false-exit alarms, and warmup aux guard skips expensive optional auxiliary probes."""
+    from speceval.policy import AdaptiveVOIPolicy, ThresholdSpec
+    from speceval.replay import ReplayItem, replay_archive
+    from speceval.types import Probe
+
+    # 1. Cost-rational warmup aux guard skips optional probe costing 1.6x target cost during warmup
+    rng = random.Random(1004)
+    probes = [
+        Probe("cheap_proxy", cost_prior=1.5),
+        Probe("expensive_aux", cost_prior=24.0),
+        Probe("target", cost_prior=15.0, is_target=True),
+    ]
+    items = [
+        ReplayItem(
+            f"w{i}",
+            "default",
+            y := 50.0 + 14.0 * (z := rng.gauss(0.0, 1.0)) + rng.gauss(0.0, 2.0),
+            {"cheap_proxy": z + rng.gauss(0.0, 0.2), "expensive_aux": z + rng.gauss(0.0, 0.1), "target": y},
+            {"cheap_proxy": 1.5, "expensive_aux": 24.0, "target": 15.0},
+        )
+        for i in range(24)
+    ]
+    pol_guarded = AdaptiveVOIPolicy(
+        alpha=0.05, threshold=ThresholdSpec(mode="top_k", top_k=3), min_warmup=10, warmup_aux_cost_cap=0.45
+    )
+    pol_unguarded = AdaptiveVOIPolicy(
+        alpha=0.05, threshold=ThresholdSpec(mode="top_k", top_k=3), min_warmup=10, warmup_aux_cost_cap=0.0
+    )
+    rep_g = replay_archive(items, probes, policy=pol_guarded, top_k=3, seed=1004)
+    rep_u = replay_archive(items, probes, policy=pol_unguarded, top_k=3, seed=1004)
+    assert rep_g.top1_found
+    assert rep_g.cost_saved_pct > rep_u.cost_saved_pct + 25.0
+
+    # 2. Online CUSUM stays at exact nominal alpha after 1 isolated stationary miss, then triggers on audited alarm
+    pol_cusum = AdaptiveVOIPolicy(alpha=0.05, online_drift_adaptation=True)
+    pol_cusum._pending_oos["c0"] = (0.8, 50.0, 56.0, 6.0)
+    pol_cusum._update_oos_drift_tracker(
+        [EvaluationRecord("c0", None, {"x": 0.0}, {"x": 0.0}, {}, 58.0, audited=False, audit_weight=1.0)]
+    )
+    assert pol_cusum._aci_alpha == 0.05
+    assert pol_cusum._forced_reset_cid is None
+
+    pol_cusum._pending_oos["c1"] = (0.8, 50.0, 56.0, 6.0)
+    pol_cusum._update_oos_drift_tracker(
+        [EvaluationRecord("c1", None, {"x": 0.0}, {"x": 0.0}, {}, 64.0, audited=True, audit_weight=10.0)]
+    )
+    assert pol_cusum._aci_alpha < 0.05
+    assert pol_cusum._forced_reset_cid is not None
