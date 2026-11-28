@@ -1213,3 +1213,119 @@ def test_persistent_and_subset_caches_preserve_exact_parity() -> None:
     assert rep_c.topk_recall == rep_u.topk_recall
     assert len(pol_cached._persist_cache) > 0
     assert len(pol_cached._subset_fit_cache) > 0
+
+
+def test_expected_value_exit_mode_prunes_low_upside_clones_and_weighs_remaining_cost() -> None:
+    """Cost-aware expected_value mode must prune low-EI clones early while keeping high-upside winners."""
+    probes = [
+        Probe(
+            "s1", fn=lambda c, _: ProbeOutput({"s1": c["s1"]}, cost=1.0), cost_prior=1.0, shard_weight=0.10
+        ),
+        Probe(
+            "s2",
+            fn=lambda c, _: ProbeOutput({"s2": c["s2"]}, cost=2.0),
+            cost_prior=2.0,
+            shard_weight=0.20,
+            depends_on=("s1",),
+        ),
+        Probe(
+            "s3",
+            fn=lambda c, _: ProbeOutput({"s3": c["s3"]}, cost=7.0),
+            cost_prior=7.0,
+            shard_weight=0.70,
+            depends_on=("s2",),
+        ),
+    ]
+
+    def _run(exit_mode: str):
+        pol = AdaptiveVOIPolicy(
+            alpha=0.05,
+            threshold=ThresholdSpec(mode="top_k", top_k=4),
+            min_warmup=14,
+            audit_rate=0.0,
+            exit_mode=exit_mode,  # type: ignore[arg-type]
+            ev_ratio=0.35,
+            score_bounds=(0.0, 100.0),
+        )
+        se = SpecEval(probes, policy=pol, score_bounds=(0.0, 100.0), seed=7)
+        # 14 warmup candidates spanning 30..75
+        r2 = random.Random(99)
+        for i in range(14):
+            base = 30.0 + 3.5 * i
+            se.evaluate(
+                {"s1": base + r2.gauss(0, 3.5), "s2": base + r2.gauss(0, 2.5), "s3": base + r2.gauss(0, 1.5)},
+                candidate_id=f"w{i:02d}",
+            )
+        # 20 near-frontier candidates clustered slightly below top-4 (~64..68 vs top-4 ~68) + 2 clear breakthroughs (~82)
+        cands = []
+        for i in range(20):
+            base = 60.0 + (i % 4) * 1.5
+            cands.append((f"cl_{i:02d}", {"s1": base, "s2": base, "s3": base}))
+        cands.insert(8, ("win_0", {"s1": 84.0, "s2": 83.0, "s3": 82.0}))
+        cands.insert(17, ("win_1", {"s1": 86.0, "s2": 85.0, "s3": 85.0}))
+        outs = {cid: se.evaluate(c, candidate_id=cid) for cid, c in cands}
+        return se.stats(), outs
+
+    st_conf, out_conf = _run("conformal")
+    st_ev, out_ev = _run("expected_value")
+    # Both recover both true breakthroughs
+    assert not out_conf["win_0"].exited_early and not out_conf["win_1"].exited_early
+    assert not out_ev["win_0"].exited_early and not out_ev["win_1"].exited_early
+    # Expected-value mode prunes strictly more low-upside near-threshold clones than strict conformal
+    assert st_ev["early_exits"] > st_conf["early_exits"]
+    assert st_ev["speedup_x"] > st_conf["speedup_x"]
+    assert any("expected-value early-exit" in r.exit_reason for r in out_ev.values() if r.exited_early)
+
+
+def test_diversity_stats_and_asi_detect_proposal_clustering() -> None:
+    """diversity_stats() and format_asi() must flag tight zero-gain clustering and stay quiet on diverse progress."""
+    from speceval import EvaluationRecord
+
+    probes = [
+        Probe("s1", fn=lambda c, _: ProbeOutput({"s1": c["x"]}, cost=1.0), cost_prior=1.0, shard_weight=0.5),
+        Probe(
+            "s2",
+            fn=lambda c, _: ProbeOutput({"s2": c["y"]}, cost=1.0),
+            cost_prior=1.0,
+            shard_weight=0.5,
+            depends_on=("s1",),
+        ),
+    ]
+    se = SpecEval(
+        probes,
+        alpha=0.05,
+        threshold=ThresholdSpec(mode="top_k", top_k=3),
+        min_warmup=8,
+        audit_rate=0.0,
+        seed=1,
+    )
+    # Warmup spanning 20..80 (wide std ~ 20)
+    for i in range(8):
+        v = 20.0 + 8.5 * i
+        se.add_record(
+            EvaluationRecord(
+                candidate_id=f"g0_{i}",
+                context="default",
+                features={"s1": v, "s2": v},
+                probe_scalars={"s1": v, "s2": v},
+                probe_costs={"s1": 1.0, "s2": 1.0},
+                target_score=v,
+                full_cost_estimate=2.0,
+            ),
+            include_in_stats=False,
+        )
+    # Feed 10 tightly clustered near-clone candidates (77.0..78.5, none beating warmup max 79.5)
+    last_res = None
+    for i in range(10):
+        v = 77.0 + 0.15 * i
+        last_res = se.evaluate({"x": v, "y": v}, candidate_id=f"clone_{i}")
+    assert last_res is not None
+    div = se.diversity_stats()
+    assert div["clustering_detected"] is True
+    assert div["recent_spread_ratio"] is not None and div["recent_spread_ratio"] < 0.25
+    assert "Diversity Alert:" in se.format_asi(last_res)
+
+    # A genuine frontier breakthrough clears the clustering alert immediately
+    win = se.evaluate({"x": 92.0, "y": 92.0}, candidate_id="breakthrough")
+    assert se.diversity_stats()["clustering_detected"] is False
+    assert "Diversity Alert:" not in se.format_asi(win)

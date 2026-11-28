@@ -18,7 +18,7 @@ import math
 import random
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from .conformal import ConformalSurrogate, PredictionInterval
 from .types import EvaluationRecord, Probe, ProbeState, StepAction
@@ -403,12 +403,20 @@ class AdaptiveVOIPolicy:
         drift_adaptation: bool = True,
         online_drift_adaptation: bool = False,
         warmup_aux_cost_cap: float = 0.45,
+        exit_mode: Literal["conformal", "expected_value"] = "conformal",
+        ev_ratio: float = 0.25,
     ) -> None:
         if not (0.0 < alpha < 0.5):
             raise ValueError(f"alpha must be in (0, 0.5), got {alpha}")
         if not (0.0 <= audit_rate <= 1.0):
             raise ValueError(f"audit_rate must be in [0, 1], got {audit_rate}")
+        if exit_mode not in ("conformal", "expected_value"):
+            raise ValueError(f"exit_mode must be 'conformal' or 'expected_value', got {exit_mode!r}")
+        if ev_ratio < 0.0:
+            raise ValueError(f"ev_ratio must be >= 0, got {ev_ratio}")
         self.alpha = float(alpha)
+        self.exit_mode: Literal["conformal", "expected_value"] = exit_mode
+        self.ev_ratio = float(ev_ratio)
         self.threshold = threshold or ThresholdSpec(mode="top_k", top_k=5)
         self.min_warmup = int(min_warmup)
         self.audit_rate = float(audit_rate)
@@ -982,27 +990,66 @@ class AdaptiveVOIPolicy:
         surrogate_trusted = interval is not None and (
             (interval.n_samples >= 4 and interval.loo_r2 >= self.min_surrogate_r2) or det_impossible
         )
-        if (
+        can_exit = (
             interval is not None
             and surrogate_trusted
             and not last_is_gate
             and not already_audited
             and not is_new_ctx
             and not is_ood_protected
-            and interval.ucb < tau
+        )
+        conformal_exit = can_exit and interval.ucb < tau
+        ev_exit = False
+        ev_reason = ""
+        if (
+            not conformal_exit
+            and can_exit
+            and self.exit_mode == "expected_value"
+            and self.ev_ratio > 0.0
+            and cur_surr is not None
+            and len(full_recs) >= max(self.min_warmup, 12)
         ):
+            req_c = _required_target_closure(probes)
+            rem_c = sum(
+                cost_estimates.get(p.name, p.cost_prior)
+                for p in probes.values()
+                if p.name not in done_set and p.name in req_c
+            )
+            full_c = sum(cost_estimates.get(p.name, p.cost_prior) for p in probes.values() if p.name in req_c)
+            if rem_c > 0.0 and full_c > 0.0:
+                cand_ei = cur_surr.predict_expected_improvement(
+                    state.features, tau, context=state.context, probe_scalars=state.probe_scalars
+                )
+                hist_ei = sum(
+                    max(0.0, float(r.target_score) - tau) for r in full_recs if r.target_score is not None
+                ) / len(full_recs)
+                if cand_ei is not None and hist_ei > 1e-12:
+                    cand_rate = cand_ei / rem_c
+                    base_rate = hist_ei / full_c
+                    if cand_rate < self.ev_ratio * base_rate:
+                        ev_exit = True
+                        ev_reason = (
+                            f"expected-value early-exit after {state.completed_probes[-1]}: "
+                            f"EI/rem_cost={cand_rate:.4g} < {self.ev_ratio:.2g}*baseline={self.ev_ratio * base_rate:.4g} "
+                            f"(EI={cand_ei:.3f}, rem_cost={rem_c:.3f}, pred={interval.predicted:.3f}, tau={tau:.3f})"
+                        )
+
+        if conformal_exit or ev_exit:
             if not det_impossible and self.audit_rate > 0.0 and rng.random() < self.audit_rate:
                 triggered_audit = True
             else:
+                exit_msg = (
+                    f"conformal early-exit after {state.completed_probes[-1]}: "
+                    f"UCB={interval.ucb:.3f} < tau={tau:.3f} "
+                    f"(pred={interval.predicted:.3f}, lev={interval.leverage:.2f}, alpha={self.alpha})"
+                    if conformal_exit
+                    else ev_reason
+                )
                 return (
                     StepAction(
                         kind="finish",
                         decision="early_exit",
-                        reason=(
-                            f"conformal early-exit after {state.completed_probes[-1]}: "
-                            f"UCB={interval.ucb:.3f} < tau={tau:.3f} "
-                            f"(pred={interval.predicted:.3f}, lev={interval.leverage:.2f}, alpha={self.alpha})"
-                        ),
+                        reason=exit_msg,
                         predicted_score=interval.predicted,
                         lcb=interval.lcb,
                         ucb=interval.ucb,

@@ -777,9 +777,78 @@ class SpecEval:
     # Diagnostics, ASI, & Persistence
     # ------------------------------------------------------------------
 
-    def format_asi(self, result: CascadeResult) -> str:
+    def format_asi(self, result: CascadeResult, *, include_steps: bool = True) -> str:
         """Format a CascadeResult as structured partial ASI for reflective LLM optimization."""
-        return format_asi(result, probes=self.probes)
+        txt = format_asi(result, probes=self.probes, include_steps=include_steps)
+        div = self.diversity_stats()
+        if div["clustering_detected"]:
+            txt += (
+                f"\nDiversity Alert: recent {div['window_used']} proposals clustered tightly "
+                f"(spread_ratio={div['recent_spread_ratio']:.2f}, frontier_gain={div['recent_frontier_gain']:+.3g}) "
+                "— explore a structurally distinct architecture or parent rather than small local tweaks."
+            )
+        return txt
+
+    def diversity_stats(self, window: int = 12) -> dict[str, Any]:
+        """Detect proposal clustering when recent candidates collapse into a tight band without frontier gains."""
+        valid = [r for r in self.results if not r.invalid]
+        if len(valid) < 8:
+            return {
+                "window_used": len(valid),
+                "recent_spread_ratio": None,
+                "recent_frontier_gain": None,
+                "recent_exit_rate_pct": round(
+                    100.0 * sum(1 for r in valid if r.exited_early) / max(1, len(valid)), 2
+                ),
+                "clustering_detected": False,
+            }
+        recent = valid[-window:]
+        all_scores = [
+            float(r.target_score)
+            for r in self.records
+            if not r.invalid and r.target_score is not None and math.isfinite(r.target_score)
+        ]
+        rec_scores = [float(r.best_score_estimate) for r in recent if math.isfinite(r.best_score_estimate)]
+        if len(all_scores) < 6 or len(rec_scores) < 6:
+            return {
+                "window_used": len(recent),
+                "recent_spread_ratio": None,
+                "recent_frontier_gain": None,
+                "recent_exit_rate_pct": round(
+                    100.0 * sum(1 for r in recent if r.exited_early) / max(1, len(recent)), 2
+                ),
+                "clustering_detected": False,
+            }
+
+        def _std(xs: list[float]) -> float:
+            m = sum(xs) / len(xs)
+            return math.sqrt(sum((x - m) ** 2 for x in xs) / max(1, len(xs)))
+
+        all_sd = _std(all_scores)
+        rec_sd = _std(rec_scores)
+        spread_ratio = (rec_sd / all_sd) if all_sd > 1e-9 else 1.0
+
+        prior_valid = valid[:-window]
+        prior_full = [r.score for r in prior_valid if r.score is not None and math.isfinite(r.score)]
+        warmup_full = [
+            float(r.target_score)
+            for r in self.records[: max(0, len(self.records) - len(self.results))]
+            if not r.invalid and r.target_score is not None and math.isfinite(r.target_score)
+        ]
+        baseline_scores = warmup_full + prior_full
+        recent_full = [r.score for r in recent if r.score is not None and math.isfinite(r.score)]
+        frontier_gain = (
+            (max(recent_full) - max(baseline_scores)) if (recent_full and baseline_scores) else 0.0
+        )
+        recent_exit_rate = 100.0 * sum(1 for r in recent if r.exited_early) / max(1, len(recent))
+        clustered = bool(len(recent) >= 8 and spread_ratio < 0.25 and frontier_gain <= 1e-9)
+        return {
+            "window_used": len(recent),
+            "recent_spread_ratio": round(spread_ratio, 3),
+            "recent_frontier_gain": round(frontier_gain, 4),
+            "recent_exit_rate_pct": round(recent_exit_rate, 2),
+            "clustering_detected": clustered,
+        }
 
     def _result_from_record(self, rec: EvaluationRecord) -> CascadeResult:
         """Reconstruct a CascadeResult from an archived EvaluationRecord (for lossless resume)."""
@@ -918,6 +987,7 @@ class SpecEval:
             "max_speedup_ceiling": round(max_ceiling, 3),
             "cost_estimates": {k: round(v, 4) for k, v in self.cost_estimates.items()},
             "first_probe_by_context": {ctx: dict(cnt) for ctx, cnt in self._first_probe_counts.items()},
+            "diversity": self.diversity_stats(),
         }
 
     def _speedup_ceiling(self) -> tuple[float, float]:

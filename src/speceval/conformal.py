@@ -1693,6 +1693,53 @@ class ConformalSurrogate:
         below = sum(1 for r in self.loo_residuals_std if pred_core + scale * r < tau_core)
         return (below + 0.5) / (self.n_samples + 1.0)
 
+    def predict_expected_improvement(
+        self,
+        features: dict[str, float],
+        tau: float,
+        *,
+        context: str | None = None,
+        probe_scalars: dict[str, float] | None = None,
+    ) -> float | None:
+        """Distribution-free conformal Expected Improvement ``E[max(0, Y - tau) | S, x]``.
+
+        Uses the exact weighted Studentized LOO residual distribution (with leverage scaling,
+        bounded heteroscedasticity, and exact additive-shard remainder accounting) without
+        assuming Gaussian residuals.
+        """
+        if self.n_samples < 6 or not self.beta or not self.loo_residuals_std:
+            return None
+        row = self._encode_row(features, context=context, apply_soft_z=True)
+        raw_row = (
+            self._encode_row(features, context=context, apply_soft_z=False)
+            if (self.robust_huber and self.soft_z_cap > 0.0)
+            else row
+        )
+        pred_core = sum(b * x for b, x in zip(self.beta, row))
+        lev_quad = max(0.0, forward_solve_norm_sq(self.L_chol, raw_row))
+        scale = (math.sqrt(1.0 + lev_quad) if self.use_leverage_scaling else 1.0) * self._hetero_mult(
+            pred_core
+        )
+        y_obs = (
+            self._compute_y_obs(probe_scalars) if (self.use_remainder and probe_scalars is not None) else None
+        )
+        if self.use_remainder and y_obs is None:
+            return None
+        b_lo, b_hi = self.score_bounds if self.score_bounds is not None else (-float("inf"), float("inf"))
+        w_sum = 0.0
+        ei_sum = 0.0
+        for r, w in zip(self.loo_residuals_std, self.sample_weights):
+            ww = max(1e-9, float(w))
+            y_core = min(b_hi, max(b_lo, pred_core + scale * r))
+            y_hat = (
+                (y_obs + self.w_rem_frac * y_core) if (self.use_remainder and y_obs is not None) else y_core
+            )
+            if self.score_bounds is not None:
+                y_hat = min(b_hi, max(b_lo, y_hat))
+            ei_sum += ww * max(0.0, y_hat - tau)
+            w_sum += ww
+        return ei_sum / max(w_sum, 1e-12)
+
     def loo_ucb_for_records(self, alpha: float = 0.05) -> dict[str, float]:
         """Analytical LOO upper bounds per archive record (avoids in-sample optimism in VOI estimation)."""
         if self.n_samples < 5 or not self.usable_records:
