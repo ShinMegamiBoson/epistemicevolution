@@ -456,7 +456,7 @@ def test_unbackfilled_dynamic_probe_preserves_conformal_exits_and_blindspots() -
 
 def test_full_cost_accounting_no_phantom_savings_and_variable_cost_honesty() -> None:
     """Full evaluations must use exact measured required-probe costs (no phantom EMA savings or inverted speedups)."""
-    # A. Zero early exits + costs falling below cost_prior (topline_80k regression):
+    # A. Zero early exits + costs falling below cost_prior:
     #    must book 0.0 saved on every full run and negative net saved_pct for aux-probe overhead.
     probes_a = [
         Probe("aux", fn=lambda c, _: ProbeOutput({"aux": c["x"]}, cost=2.0), cost_prior=2.0),

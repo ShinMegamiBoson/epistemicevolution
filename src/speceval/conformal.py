@@ -131,7 +131,7 @@ class ConformalSurrogate:
         self.interact_pairs: list[tuple[int, int]] = []
         self.beta: list[float] = []
         self.L_chol: list[list[float]] = []
-        self.A_inv: list[list[float]] = []
+        self._A_inv_cache: list[list[float]] | None = None
         self.best_lambda: float = 1.0
         self.loo_r2: float = 0.0
         self.total_effective_r2: float = 0.0
@@ -144,11 +144,21 @@ class ConformalSurrogate:
         self.y_mean: float = 0.0
 
         self._hetero_active: bool = False
+        self._hetero_kind: str = "none"  # none | bounded | log_scale
+        self._hetero_lo: float = 0.0
+        self._hetero_span: float = 1.0
         self._h_pred_mu: float = 0.0
         self._h_pred_sd: float = 1.0
         self._h_mz: float = 0.0
         self._h_b: float = 0.0
         self._h_norm: float = 1.0
+
+    @property
+    def A_inv(self) -> list[list[float]]:
+        """Lazily inverted normal-equation matrix (leverage uses faster O(d^2/2) triangular solve)."""
+        if self._A_inv_cache is None:
+            self._A_inv_cache = cholesky_inverse(self.L_chol) if self.L_chol else []
+        return self._A_inv_cache
 
     def _compute_y_obs(self, probe_scalars: dict[str, float]) -> float | None:
         if not self.shard_weights_obs or self.total_shard_weight <= 0.0:
@@ -618,8 +628,9 @@ class ConformalSurrogate:
                     counts[r.context] = counts.get(r.context, 0) + 1
             elig_ctx = sorted(c for c, cnt in counts.items() if cnt >= 3)
             if len(elig_ctx) >= 2 and len(elig_ctx) <= max(2, n // 5):
-                cand_pack = self._fit_subset(cur_keys, usable, ys, ctx_levels=elig_ctx, need_resids=True)
+                cand_pack = self._fit_subset(cur_keys, usable, ys, ctx_levels=elig_ctx, need_resids=False)
                 if cand_pack["mse"] < best_pack["mse"] * 0.96 and cand_pack["r2"] > best_pack["r2"] + 0.02:
+                    cand_pack = self._fit_subset(cur_keys, usable, ys, ctx_levels=elig_ctx, need_resids=True)
                     q_base = weighted_conformal_quantile(
                         best_pack["std_resids"], best_pack["ws"], 0.95, strict_finite_sample=False
                     )
@@ -639,7 +650,7 @@ class ConformalSurrogate:
 
             # Strict-gated hierarchical partial-pooling ctx x slope (un-nested from n//5; works even
             # when opposing context slopes cancel global linear correlation to ~0)
-            if self.use_context_slopes and n >= 16:
+            if self.use_context_slopes and n >= 16 and best_pack["r2"] < 0.92:
                 elig_sl = sorted(c for c, cnt in counts.items() if cnt >= 3)
                 slope_keys = (
                     full_keys
@@ -662,9 +673,18 @@ class ConformalSurrogate:
                         ctx_levels=elig_ctx,
                         ctx_slope_col=use_top_col,
                         ctx_slope_levels=elig_sl,
-                        need_resids=True,
+                        need_resids=False,
                     )
                     if sp_pack["mse"] < best_pack["mse"] * 0.80 and sp_pack["r2"] > best_pack["r2"] + 0.08:
+                        sp_pack = self._fit_subset(
+                            use_sl_keys,
+                            usable,
+                            ys,
+                            ctx_levels=elig_ctx,
+                            ctx_slope_col=use_top_col,
+                            ctx_slope_levels=elig_sl,
+                            need_resids=True,
+                        )
                         q_b2 = weighted_conformal_quantile(
                             best_pack["std_resids"], best_pack["ws"], 0.95, strict_finite_sample=False
                         )
@@ -786,7 +806,7 @@ class ConformalSurrogate:
                     probe_partial_r2 = float(best_pack["r2"])
 
         # 3. Strict LOO-gated anti-collinear pairwise interaction & bounded Nystrom RBF kernel basis
-        if self.nonlinear_basis and self.kernel_basis and n >= 16 and best_pack["r2"] < 0.96:
+        if self.nonlinear_basis and self.kernel_basis and n >= 16 and best_pack["r2"] < 0.88:
             req_gain = max(0.08, self.nl_r2_gain + 0.03)
             k_cands = [cur_keys]
             if (
@@ -798,7 +818,9 @@ class ConformalSurrogate:
             ):
                 k_cands.append(full_keys)
 
-            best_ip: tuple[float, tuple[str, ...], list[tuple[int, int]], dict[str, Any]] | None = None
+            best_ip_meta: (
+                tuple[float, tuple[str, ...], list[tuple[int, int]], list[tuple[int, str]]] | None
+            ) = None
             for trial_ks in k_cands:
                 if not (2 <= len(trial_ks) <= 6) or len(trial_ks) + len(ctx_levels) + 3 >= int(0.65 * n):
                     continue
@@ -835,66 +857,98 @@ class ConformalSurrogate:
                         ctx_slope_col=ctx_slope_col if trial_ks == cur_keys else None,
                         ctx_slope_levels=ctx_slope_levels if trial_ks == cur_keys else (),
                         interact_pairs=[pair],
-                        need_resids=True,
+                        need_resids=False,
                     )
-                    if tp["r2"] - best_pack["r2"] >= req_gain and tp["mse"] < best_pack["mse"] * 0.82:
-                        q_b = weighted_conformal_quantile(
-                            best_pack["std_resids"], best_pack["ws"], 0.95, strict_finite_sample=False
-                        )
-                        q_t = weighted_conformal_quantile(
-                            tp["std_resids"], tp["ws"], 0.95, strict_finite_sample=False
-                        )
-                        if not (
-                            math.isfinite(q_b) and math.isfinite(q_t) and q_t > max(q_b * 1.05, q_b + 1e-6)
-                        ) and (best_ip is None or tp["mse"] < best_ip[0]):
-                            best_ip = (tp["mse"], trial_ks, [pair], tp)
-            if best_ip is not None:
-                cur_keys = best_ip[1]
-                interact_pairs = best_ip[2]
-                best_pack = best_ip[3]
+                    if (
+                        tp["r2"] - best_pack["r2"] >= req_gain
+                        and tp["mse"] < best_pack["mse"] * 0.82
+                        and (best_ip_meta is None or tp["mse"] < best_ip_meta[0])
+                    ):
+                        best_ip_meta = (tp["mse"], trial_ks, [pair], nl_use)
+            if best_ip_meta is not None:
+                _, ip_ks, ip_pairs, ip_nl = best_ip_meta
+                tp_full = self._fit_subset(
+                    ip_ks,
+                    usable,
+                    ys,
+                    nl_transforms=ip_nl,
+                    ctx_levels=ctx_levels,
+                    ctx_slope_col=ctx_slope_col if ip_ks == cur_keys else None,
+                    ctx_slope_levels=ctx_slope_levels if ip_ks == cur_keys else (),
+                    interact_pairs=ip_pairs,
+                    need_resids=True,
+                )
+                q_b = weighted_conformal_quantile(
+                    best_pack["std_resids"], best_pack["ws"], 0.95, strict_finite_sample=False
+                )
+                q_t = weighted_conformal_quantile(
+                    tp_full["std_resids"], tp_full["ws"], 0.95, strict_finite_sample=False
+                )
+                if not (math.isfinite(q_b) and math.isfinite(q_t) and q_t > max(q_b * 1.05, q_b + 1e-6)):
+                    cur_keys = ip_ks
+                    interact_pairs = ip_pairs
+                    best_pack = tp_full
 
             # Always let bounded Nystrom RBF compete against linear / pairwise interaction by LOO MSE
-            best_rbf: tuple[float, tuple[str, ...], list[list[float]], float, dict[str, Any]] | None = None
-            for trial_ks in k_cands:
-                if not (1 <= len(trial_ks) <= 6):
-                    continue
-                nl_use = best_pack["nl_transforms"] if trial_ks == cur_keys else []
-                base_ref = (
-                    best_pack
-                    if trial_ks == cur_keys
-                    else self._fit_subset(trial_ks, usable, ys, ctx_levels=ctx_levels, need_resids=False)
-                )
-                ctrs, gam = self._build_nystrom_rbf(trial_ks, usable, base_ref["means"], base_ref["stds"])
-                sl_cnt = len(ctx_slope_levels) if trial_ks == cur_keys else 0
-                if len(trial_ks) + len(ctrs) + len(ctx_levels) + sl_cnt + 2 < int(0.62 * n):
-                    kp = self._fit_subset(
-                        trial_ks,
-                        usable,
-                        ys,
-                        nl_transforms=nl_use,
-                        ctx_levels=ctx_levels,
-                        ctx_slope_col=ctx_slope_col if trial_ks == cur_keys else None,
-                        ctx_slope_levels=ctx_slope_levels if trial_ks == cur_keys else (),
-                        rbf_centers=ctrs,
-                        rbf_gamma=gam,
-                        need_resids=True,
+            best_rbf_meta: (
+                tuple[float, tuple[str, ...], list[list[float]], float, list[tuple[int, str]]] | None
+            ) = None
+            if best_pack["r2"] < 0.88:
+                for trial_ks in k_cands:
+                    if not (1 <= len(trial_ks) <= 6):
+                        continue
+                    nl_use = best_pack["nl_transforms"] if trial_ks == cur_keys else []
+                    base_ref = (
+                        best_pack
+                        if trial_ks == cur_keys
+                        else self._fit_subset(trial_ks, usable, ys, ctx_levels=ctx_levels, need_resids=False)
                     )
-                    if kp["r2"] - best_pack["r2"] >= req_gain and kp["mse"] < best_pack["mse"] * 0.80:
-                        q_b = weighted_conformal_quantile(
-                            best_pack["std_resids"], best_pack["ws"], 0.95, strict_finite_sample=False
+                    ctrs, gam = self._build_nystrom_rbf(trial_ks, usable, base_ref["means"], base_ref["stds"])
+                    sl_cnt = len(ctx_slope_levels) if trial_ks == cur_keys else 0
+                    if len(trial_ks) + len(ctrs) + len(ctx_levels) + sl_cnt + 2 < int(0.62 * n):
+                        kp = self._fit_subset(
+                            trial_ks,
+                            usable,
+                            ys,
+                            nl_transforms=nl_use,
+                            ctx_levels=ctx_levels,
+                            ctx_slope_col=ctx_slope_col if trial_ks == cur_keys else None,
+                            ctx_slope_levels=ctx_slope_levels if trial_ks == cur_keys else (),
+                            rbf_centers=ctrs,
+                            rbf_gamma=gam,
+                            need_resids=False,
                         )
-                        q_k = weighted_conformal_quantile(
-                            kp["std_resids"], kp["ws"], 0.95, strict_finite_sample=False
-                        )
-                        if not (
-                            math.isfinite(q_b) and math.isfinite(q_k) and q_k > max(q_b * 1.05, q_b + 1e-6)
-                        ) and (best_rbf is None or kp["mse"] < best_rbf[0]):
-                            best_rbf = (kp["mse"], trial_ks, ctrs, gam, kp)
-            if best_rbf is not None:
-                cur_keys = best_rbf[1]
-                interact_pairs = []
-                rbf_centers, rbf_gamma = best_rbf[2], best_rbf[3]
-                best_pack = best_rbf[4]
+                        if (
+                            kp["r2"] - best_pack["r2"] >= req_gain
+                            and kp["mse"] < best_pack["mse"] * 0.80
+                            and (best_rbf_meta is None or kp["mse"] < best_rbf_meta[0])
+                        ):
+                            best_rbf_meta = (kp["mse"], trial_ks, ctrs, gam, nl_use)
+            if best_rbf_meta is not None:
+                _, rk_ks, rk_ctrs, rk_gam, rk_nl = best_rbf_meta
+                kp_full = self._fit_subset(
+                    rk_ks,
+                    usable,
+                    ys,
+                    nl_transforms=rk_nl,
+                    ctx_levels=ctx_levels,
+                    ctx_slope_col=ctx_slope_col if rk_ks == cur_keys else None,
+                    ctx_slope_levels=ctx_slope_levels if rk_ks == cur_keys else (),
+                    rbf_centers=rk_ctrs,
+                    rbf_gamma=rk_gam,
+                    need_resids=True,
+                )
+                q_b = weighted_conformal_quantile(
+                    best_pack["std_resids"], best_pack["ws"], 0.95, strict_finite_sample=False
+                )
+                q_k = weighted_conformal_quantile(
+                    kp_full["std_resids"], kp_full["ws"], 0.95, strict_finite_sample=False
+                )
+                if not (math.isfinite(q_b) and math.isfinite(q_k) and q_k > max(q_b * 1.05, q_b + 1e-6)):
+                    cur_keys = rk_ks
+                    interact_pairs = []
+                    rbf_centers, rbf_gamma = rk_ctrs, rk_gam
+                    best_pack = kp_full
 
             if interact_pairs or rbf_centers:
                 if ctx_levels:
@@ -985,10 +1039,39 @@ class ConformalSurrogate:
         return cur_keys, best_pack, probe_partial_r2, drift_active
 
     def _apply_hetero_bounds(self, std_resids: list[float], loo_preds: list[float]) -> list[float]:
-        """Scale-invariant asymmetric right-tail log-scale heteroscedasticity (bounded or unbounded)."""
+        """Geometry-aware heteroscedasticity: concave Bernoulli envelope for bounded targets [lo, hi],
+        and scale-invariant asymmetric right-tail log-scale scaling for unbounded targets."""
         self._hetero_active = False
+        self._hetero_kind = "none"
         n = len(std_resids)
-        if not self.heteroscedastic_bounds or n < 20 or not loo_preds:
+        if not self.heteroscedastic_bounds or n < 16 or not loo_preds:
+            return std_resids
+
+        # 1. Bounded targets [lo, hi]: concave Bernoulli variance envelope (small near both lo and hi)
+        if self.score_bounds is not None:
+            b_lo, b_hi = self.score_bounds
+            span = max(1e-6, b_hi - b_lo)
+            abs_r = [abs(r) for r in std_resids]
+            raw_sig = [
+                math.sqrt(max(0.15, (p := min(0.96, max(0.04, (yp - b_lo) / span))) * (1.0 - p) / 0.25))
+                for yp in loo_preds
+            ]
+            m_s = sum(raw_sig) / n
+            m_r = sum(abs_r) / n
+            v_s = sum((x - m_s) ** 2 for x in raw_sig)
+            v_r = sum((y - m_r) ** 2 for y in abs_r)
+            if v_s > 1e-12 and v_r > 1e-12:
+                corr = sum((x - m_s) * (y - m_r) for x, y in zip(raw_sig, abs_r)) / math.sqrt(v_s * v_r)
+                if corr >= 0.20:
+                    self._hetero_active = True
+                    self._hetero_kind = "bounded"
+                    self._hetero_lo = b_lo
+                    self._hetero_span = span
+                    return [r / (0.35 + 0.65 * s) for r, s in zip(std_resids, raw_sig)]
+            return std_resids
+
+        # 2. Unbounded targets: scale-invariant asymmetric right-tail log-scale heteroscedasticity
+        if n < 20:
             return std_resids
         p_mu = sum(loo_preds) / n
         p_var = sum((yp - p_mu) ** 2 for yp in loo_preds) / n
@@ -1025,6 +1108,7 @@ class ConformalSurrogate:
                 ]
                 norm = math.exp(sum(math.log(x) for x in raw_mults) / n)
                 self._hetero_active = True
+                self._hetero_kind = "log_scale"
                 self._h_pred_mu = p_mu
                 self._h_pred_sd = p_sd
                 self._h_mz = mz
@@ -1036,6 +1120,10 @@ class ConformalSurrogate:
     def _hetero_mult(self, pred: float) -> float:
         if not self._hetero_active:
             return 1.0
+        if self._hetero_kind == "bounded":
+            p_hat = min(0.96, max(0.04, (pred - self._hetero_lo) / self._hetero_span))
+            s = math.sqrt(max(0.15, p_hat * (1.0 - p_hat) / 0.25))
+            return 0.35 + 0.65 * s
         zp = max(-2.5, min(2.5, (pred - self._h_pred_mu) / self._h_pred_sd))
         raw = max(0.45, min(2.20, math.exp(self._h_b * (zp - self._h_mz))))
         return raw / self._h_norm
@@ -1063,7 +1151,7 @@ class ConformalSurrogate:
         self.interact_pairs = pack["interact_pairs"]
         self.beta = pack["beta"]
         self.L_chol = pack["L_chol"]
-        self.A_inv = cholesky_inverse(self.L_chol)
+        self._A_inv_cache = None
         self.best_lambda = pack["lam"]
         self.loo_preds = pack["loo_preds"]
         self.loo_scales = pack["loo_scales"]
@@ -1104,7 +1192,7 @@ class ConformalSurrogate:
         self.interact_pairs = []
         self.beta = []
         self.L_chol = []
-        self.A_inv = []
+        self._A_inv_cache = None
         self.best_lambda = 1.0
         self.loo_r2 = 0.0
         self.total_effective_r2 = 0.0
