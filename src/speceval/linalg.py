@@ -127,7 +127,7 @@ def weighted_conformal_quantile(
             v_med = pairs[n // 2][0]
             spread = max(0.0, v_max - v_med)
             excess = min(1.0, max(0.0, (target_mass - total_w) / max(mean_w, 1e-9)))
-            factor = excess * (0.65 + 0.85 / math.sqrt(max(1.0, float(n))))
+            factor = excess / math.sqrt(max(1.0, float(n)))
             return v_max + factor * spread
         cum = 0.0
         for val, w in pairs:
@@ -146,7 +146,7 @@ def weighted_conformal_quantile(
             v_med = pairs[n // 2][0]
             spread = max(0.0, v_med - v_min)
             excess = min(1.0, max(0.0, (mean_w - target_mass) / max(mean_w, 1e-9)))
-            factor = excess * (0.65 + 0.85 / math.sqrt(max(1.0, float(n))))
+            factor = excess / math.sqrt(max(1.0, float(n)))
             return v_min - factor * spread
         cum = mean_w
         for val, w in pairs:

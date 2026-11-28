@@ -475,3 +475,41 @@ def test_hierarchical_context_intercepts_and_partial_probe_r2_guard() -> None:
     s_dead = ConformalSurrogate(["dead"], use_context_intercepts=True).fit(recs)
     iv_dead = s_dead.predict({"dead": 0.0}, context="c0")
     assert iv_dead.loo_r2 < 0.10, f"Dead probe borrowed context R^2: {iv_dead.loo_r2}"
+
+
+def test_smooth_schweppe_tukey_rejects_dual_xy_bad_leverage_spikes() -> None:
+    """Simultaneous extreme X+Y crash/spike outliers must be suppressed to near-zero influence
+    so slope and LOO R^2 remain accurate while good leverage inliers are retained."""
+    rng = random.Random(606)
+    recs: list[EvaluationRecord] = []
+    for i in range(42):
+        z = rng.gauss(0.0, 1.0)
+        y = 55.0 + 12.0 * z + rng.gauss(0.0, 1.5)
+        px = z + rng.gauss(0.0, 0.15)
+        if i in (5, 13, 21, 29, 36):
+            # Catastrophic dual X+Y bad-leverage crash points
+            px = 30.0 if i % 2 == 0 else -30.0
+            y = -180.0
+        recs.append(EvaluationRecord(f"c{i}", None, {"px": px}, {"px": px}, {}, y))
+    surr = ConformalSurrogate(["px"], robust_huber=True).fit(recs)
+    assert surr.loo_r2 > 0.85
+    # Prediction for clean high-z vs low-z must preserve positive ~12/sigma slope
+    iv_hi = surr.predict({"px": 1.5}, alpha=0.05)
+    iv_lo = surr.predict({"px": -1.5}, alpha=0.05)
+    assert iv_hi.predicted > iv_lo.predicted + 25.0
+
+
+def test_highdim_robust_prefilter_recovers_signal_in_noisy_20d_bag() -> None:
+    """High-dimensional robust-correlation prefilter caps feature count and recovers true signals."""
+    rng = random.Random(707)
+    keys = [f"bag.f{j:02d}" for j in range(20)]
+    recs: list[EvaluationRecord] = []
+    for i in range(45):
+        xs = [rng.gauss(0.0, 1.0) for _ in range(20)]
+        y = 50.0 + 10.0 * xs[0] + 7.0 * xs[1] + rng.gauss(0.0, 1.8)
+        feats = {k: xs[j] for j, k in enumerate(keys)}
+        recs.append(EvaluationRecord(f"h{i}", None, feats, {"bag": xs[0]}, {}, y))
+    surr = ConformalSurrogate(keys, highdim_prefilter_k=8).fit(recs)
+    assert len(surr.feature_keys) <= 8
+    assert "bag.f00" in surr.feature_keys and "bag.f01" in surr.feature_keys
+    assert surr.loo_r2 > 0.90

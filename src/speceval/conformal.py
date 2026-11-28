@@ -71,6 +71,7 @@ class ConformalSurrogate:
         huber_k: float = 2.5,
         prune_noisy_features: bool = True,
         prune_max_checks: int = 3,
+        highdim_prefilter_k: int = 8,
         exclude_in_sample: bool = True,
         shard_weights_obs: dict[str, float] | None = None,
         total_shard_weight: float = 0.0,
@@ -90,6 +91,7 @@ class ConformalSurrogate:
         self.huber_k = float(huber_k)
         self.prune_noisy_features = bool(prune_noisy_features)
         self.prune_max_checks = max(0, int(prune_max_checks))
+        self.highdim_prefilter_k = max(0, int(highdim_prefilter_k))
         self.exclude_in_sample = bool(exclude_in_sample)
         self.shard_weights_obs: dict[str, float] = dict(shard_weights_obs or {})
         self.total_shard_weight: float = float(total_shard_weight)
@@ -285,29 +287,40 @@ class ConformalSurrogate:
                             sq += z * z
                     rx = math.sqrt(sq / active_dims)
                     if rx > thresh_x:
-                        w_x[i] = (thresh_x / rx) ** 2
+                        # Redescending fourth-power Mallows X-weight so extreme bad-leverage spikes vanish
+                        w_x[i] = max(1e-6, (thresh_x / rx) ** 4)
 
-            w0 = [max(1e-4, wy * wx) for wy, wx in zip(w_y0, w_x)]
-            _, _, _, X0, XtX0, Xty0, _ = _weighted_design(w0)
+            w_cur = [max(1e-6, wy * wx) for wy, wx in zip(w_y0, w_x)]
             lam0 = min(self.ridge_grid) if self.ridge_grid else 0.1
-            A0 = [row[:] for row in XtX0]
-            A0[0][0] += 1e-8
-            for j in range(1, ctx_start):
-                A0[j][j] += lam0
-            for j in range(ctx_start, d):
-                A0[j][j] += max(lam0, self.ctx_ridge)
-            beta0 = cholesky_solve(cholesky_decompose(A0), Xty0)
-            res0 = [y - sum(b * x for b, x in zip(beta0, row)) for row, y in zip(X0, y_vals)]
-            _, scale_r = _robust_scale(res0)
-            scale_r = max(scale_r, 0.05 * scale_y) if scale_y > 1e-6 else scale_r
-            if scale_r > 1e-6:
-                thresh_r = self.huber_k * scale_r
-                irls_w = [
-                    1.0 if abs(res) <= thresh_r else max(1e-4, (thresh_r / abs(res)) * wx)
-                    for res, wx in zip(res0, w_x)
-                ]
-            else:
-                irls_w = w0
+            for _ in range(2):
+                _, _, _, X0, XtX0, Xty0, _ = _weighted_design(w_cur)
+                A0 = [row[:] for row in XtX0]
+                A0[0][0] += 1e-8
+                for j in range(1, ctx_start):
+                    A0[j][j] += lam0
+                for j in range(ctx_start, d):
+                    A0[j][j] += max(lam0, self.ctx_ridge)
+                beta0 = cholesky_solve(cholesky_decompose(A0), Xty0)
+                res0 = [y - sum(b * x for b, x in zip(beta0, row)) for row, y in zip(X0, y_vals)]
+                _, scale_r = _robust_scale(res0)
+                scale_r = max(scale_r, 0.05 * scale_y) if scale_y > 1e-6 else scale_r
+                if scale_r > 1e-6:
+                    # Smooth Schweppe-Tukey redescending weights: apply smooth Tukey biweight (c=5.5)
+                    # across residuals while reserving the x^4 leverage downweight strictly for bad-leverage
+                    # points (|res| > thresh_r), keeping regression inliers (good leverage) intact.
+                    thresh_r = self.huber_k * scale_r
+                    c_t = 5.5 * scale_r
+                    w_cur = [
+                        max(0.02, (1.0 - (res / c_t) ** 2) ** 2)
+                        if abs(res) <= thresh_r
+                        else (
+                            max(0.02 * wx, ((1.0 - (res / c_t) ** 2) ** 2) * wx) if abs(res) < c_t else 1e-6
+                        )
+                        for res, wx in zip(res0, w_x)
+                    ]
+                else:
+                    break
+            irls_w = w_cur
 
         means, stds, z_bounds, X, XtX, Xty, w_sum = _weighted_design(irls_w)
 
@@ -681,8 +694,9 @@ class ConformalSurrogate:
         if len(joint_idxs) >= max_cov:
             usable = [labeled[i] for i in sorted(joint_idxs)]
             ys = _extract_ys(usable)
+            pf_ks = self._prefilter_highdim(present_keys, usable, ys)
             win_ks, win_pack = self._prune_dense_features(
-                present_keys, usable, ys, self._fit_subset(present_keys, usable, ys)
+                pf_ks, usable, ys, self._fit_subset(pf_ks, usable, ys)
             )
             win_pack, pr2 = self._maybe_upgrade_basis_and_ctx(win_ks, usable, ys, win_pack)
             return self._apply_fitted_subset(win_ks, usable, win_pack, pr2)
@@ -747,10 +761,11 @@ class ConformalSurrogate:
         for c_ks, c_idxs in dense_cands:
             usable = [labeled[i] for i in sorted(c_idxs)]
             ys = _extract_ys(usable)
-            pack = self._fit_subset(c_ks, usable, ys, need_resids=False)
-            rank = (round(pack["r2"], 6), -pack["mse"], len(usable), len(c_ks))
+            pf_ks = self._prefilter_highdim(c_ks, usable, ys)
+            pack = self._fit_subset(pf_ks, usable, ys, need_resids=False)
+            rank = (round(pack["r2"], 6), -pack["mse"], len(usable), len(pf_ks))
             if best_dense is None or rank > best_dense[0]:
-                best_dense = (rank, c_ks, usable, ys, pack)
+                best_dense = (rank, pf_ks, usable, ys, pack)
 
         assert best_dense is not None
         winner = best_dense
@@ -760,11 +775,12 @@ class ConformalSurrogate:
         for c_ks, c_idxs in sparse_cands:
             usable = [labeled[i] for i in sorted(c_idxs)]
             ys = _extract_ys(usable)
-            pack = self._fit_subset(c_ks, usable, ys, need_resids=False)
+            pf_ks = self._prefilter_highdim(c_ks, usable, ys)
+            pack = self._fit_subset(pf_ks, usable, ys, need_resids=False)
             if pack["r2"] > best_dense_r2 + 0.05:
-                rank = (round(pack["r2"], 6), len(usable), -pack["mse"], len(c_ks))
+                rank = (round(pack["r2"], 6), len(usable), -pack["mse"], len(pf_ks))
                 if best_sparse is None or rank > best_sparse[0]:
-                    best_sparse = (rank, c_ks, usable, ys, pack)
+                    best_sparse = (rank, pf_ks, usable, ys, pack)
         if best_sparse is not None:
             winner = best_sparse
 
@@ -774,6 +790,41 @@ class ConformalSurrogate:
             win_pack = self._fit_subset(win_ks, win_usable, win_ys, need_resids=True)
         win_pack, pr2 = self._maybe_upgrade_basis_and_ctx(win_ks, win_usable, win_ys, win_pack)
         return self._apply_fitted_subset(win_ks, win_usable, win_pack, pr2)
+
+    def _prefilter_highdim(
+        self,
+        keys: tuple[str, ...],
+        usable: Sequence[EvaluationRecord],
+        ys: Sequence[float],
+    ) -> tuple[str, ...]:
+        """Pre-screen high-dimensional feature sets by winsorized robust correlation before Ridge."""
+        k_cap = self.highdim_prefilter_k
+        if not self.prune_noisy_features or k_cap <= 0 or len(keys) <= k_cap or len(usable) < 12:
+            return keys
+        n = len(usable)
+        ym, ysc = _robust_scale(ys)
+        y_w = [max(-3.0, min(3.0, (y - ym) / max(ysc, 1e-6))) for y in ys]
+        ym_w = sum(y_w) / n
+        yv_w = sum((v - ym_w) ** 2 for v in y_w)
+        if yv_w <= 1e-12:
+            return keys[:k_cap]
+        scored: list[tuple[float, str]] = []
+        for k in keys:
+            col = [float(r.features[k]) for r in usable]
+            cm, csc = _robust_scale(col)
+            if csc <= 1e-9:
+                scored.append((0.0, k))
+                continue
+            cw = [max(-3.0, min(3.0, (v - cm) / csc)) for v in col]
+            cmw = sum(cw) / n
+            cvw = sum((v - cmw) ** 2 for v in cw)
+            if cvw <= 1e-12:
+                scored.append((0.0, k))
+            else:
+                corr = abs(sum((a - cmw) * (b - ym_w) for a, b in zip(cw, y_w)) / math.sqrt(cvw * yv_w))
+                scored.append((corr, k))
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        return tuple(sorted(k for _, k in scored[:k_cap]))
 
     def _prune_dense_features(
         self,
