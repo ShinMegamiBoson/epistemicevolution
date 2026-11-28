@@ -3,7 +3,7 @@
 Implements:
 - ``AdaptiveVOIPolicy``: Instance-adaptive probe ordering (Concave Net-EV + analytical LOO
   conditional kill-rate + continuous instance-aware dud probability + zero-overhead shard
-  accounting) paired with Studentized Jackknife+ conformal early-exit, exact additive-shard
+  accounting) paired with Studentized LOO conformal early-exit, exact additive-shard
   remainder surrogates, hierarchical context intercepts with partial-probe R^2 guarding,
   monotone-first natural-boundary nonlinearity, in-context OOD protection, and audit-floor
   calibration.

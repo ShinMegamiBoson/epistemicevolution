@@ -1,4 +1,4 @@
-"""Studentized Leave-One-Out (Jackknife+) conformal surrogate for arbitrary probe subsets.
+"""Studentized Leave-One-Out (LOO) conformal surrogate for arbitrary probe subsets.
 
 Key properties:
 1. Analytical Sherman-Morrison LOO residuals — uses 100% of the archive without wasting a

@@ -1,12 +1,15 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "speceval"
-version = "0.1.0"
-description = "Speculative evaluation cascades: adaptive test ordering and conformal early-exit for fast optimization, evolution, and benchmarking."
+version = "0.2.0"
+description = "Speculative evaluation cascades: adaptive test ordering, Studentized LOO conformal early-exit, and zero-overhead IRT benchmark sharding."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "ShinMegamiBoson" }]
 requires-python = ">=3.10"
 keywords = [
     "evaluation",
@@ -30,6 +33,11 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/ShinMegamiBoson/speceval"
+Repository = "https://github.com/ShinMegamiBoson/speceval"
+Issues = "https://github.com/ShinMegamiBoson/speceval/issues"
 
 [project.optional-dependencies]
 dev = [

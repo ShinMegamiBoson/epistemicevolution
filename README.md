@@ -1,26 +1,28 @@
 # SpecEval
 
-**Speculative evaluation cascades with adaptive test ordering and conformal early-exit.**
+**Speculative Evaluation Cascades: adaptive test ordering, Studentized LOO conformal early-exit, and zero-overhead IRT benchmark sharding.**
 
-`speceval` accelerates expensive optimization, LLM/agent evolution (GEPA, AlphaEvolve, OpenEvolve, DSPy), hyperparameter search, and benchmark ranking—using the same principle as speculative decoding / Multi-Token Prediction (MTP): run cheap, noisy "draft" statistics first, exit hopeless candidates early with finite-sample error control, and pay full evaluation cost only on candidates whose optimistic bound can still beat the frontier.
+`speceval` accelerates expensive optimization, LLM/agent evolution (GEPA, AlphaEvolve, OpenEvolve, DSPy), hyperparameter search, and benchmark ranking—applying the draft-then-verify principle of speculative decoding to candidate evaluation: run cheap, noisy "draft" probes first, exit hopeless candidates early with empirically calibrated conformal bounds, and pay full evaluation cost only on candidates whose optimistic upper bound can still beat the frontier.
 
-- **Zero external dependencies** — pure Python (`>=3.10`), sub-millisecond Cholesky/Ridge conformal inference.
-- **Instance-adaptive test ordering** — learns *which* probe to run next per candidate family/context via Empirical-Bayes contextual Smith's rule ($q_j / c_j$) + marginal analytical leave-one-out $R^2$ per unit cost.
-- **Studentized Jackknife+ conformal early-exit** — exact analytical Sherman-Morrison LOO residuals with Mahalanobis leverage scaling, so out-of-distribution (OOD) candidates automatically get wider bounds and resist false early kills.
-- **Zero-overhead IRT benchmark sharding** — partitions expensive item benchmarks into discrimination-ordered shards (`shard_1` -> `shard_2` -> `shard_rest`) so accepted candidates pay **0% overhead** while duds exit after the first shard.
+- **Zero external dependencies** — pure Python (`>=3.10`), sub-millisecond Cholesky/Ridge inference with $O(d^2/2)$ triangular forward-solve leverage and epoch-level surrogate caching.
+- **Concave Net-EV contextual probe ordering** — learns *which* probe to run next per candidate family/context via Empirical-Bayes contextual Smith's rule ($q_j / c_j$), continuous conformal dud probabilities, and diminishing-returns marginal analytical LOO $\Delta R^2$ per unit cost.
+- **Studentized LOO conformal early-exit** — exact analytical Sherman-Morrison LOO residuals with Schweppe-Huber outlier resistance, exact additive-shard remainder regression, monotone-first nonlinearity, and Mahalanobis leverage + in-context OOD guarding so breakthrough candidates resist false early kills.
+- **Zero-overhead IRT benchmark sharding** — partitions expensive item benchmarks by corrected rest-of-total discrimination, orthogonal residual diversity, and optional per-item cost (`shard_1 -> shard_2 -> shard_rest`) so accepted candidates pay **0% overhead** while duds exit early.
 - **Audit-floor calibration** — evaluates a configurable random fraction (`audit_rate`) of early-rejected candidates to full completion with Horvitz-Thompson importance weighting, preventing informative-missingness blind spots and reporting live empirical false-negative rates.
-- **Sans-I/O distributed API** — orchestrate remote GPU workers (Modal, Ray, Slurm, Celery) step-by-step without serializing closures.
-- **Partial ASI output** — even early-exited candidates emit structured diagnostic traces for reflective LLM mutators.
+- **Dynamic model-proposed probes** — surfaces surrogate blindspots (`surrogate_blindspots`), registers newly synthesized cheap probes mid-run, and isolates in-sample backfilled rows from conformal calibration until out-of-sample trials earn coverage.
+- **Sans-I/O distributed API & partial ASI output** — orchestrate remote GPU workers (Modal, Ray, Slurm, Celery) step-by-step without serializing closures, while still emitting structured failure traces for reflective LLM mutators on early exits.
 
 ## Install
 
 ```bash
-pip install speceval
+pip install git+https://github.com/ShinMegamiBoson/speceval.git
 ```
 
 For local development:
 
 ```bash
+git clone https://github.com/ShinMegamiBoson/speceval.git
+cd speceval
 pip install -e ".[dev]"
 pytest
 ```
