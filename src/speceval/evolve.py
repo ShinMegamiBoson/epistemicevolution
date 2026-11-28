@@ -2,13 +2,14 @@
 
 SpecEval works in two modes:
 1. **Standalone evaluator** — drop ``SpecEval`` underneath any external optimizer (GEPA,
-   AlphaEvolve, OpenEvolve, Optuna, DSPy, or a custom search loop).
+   AlphaEvolve, OpenEvolve, ShinkaEvolve, SkyDiscover, Optuna, DSPy, or a custom search loop).
 2. **Built-in evolutionary loop (``SpecEvolve``)** — couples SpecEval's conformal /
    expected-value cascade with a zero-dependency MAP-Elites + GEPA Pareto quality-diversity
    archive, complementary-coverage crossover, targeted failure-slice reflection,
-   component-focused mutation, anti-clustering escalation (driven by
-   ``SpecEval.diversity_stats()``), zero-cost clone suppression, and Optuna-style crash-safe
-   resumable journaling, wall-clock timeouts, and exception guards.
+   component-focused mutation, ShinkaEvolve near-duplicate novelty rejection, GEPA-Curator
+   intra-batch curation, AdaEvolve improvement-velocity adaptation + UCB1 niche & multi-model
+   proposer bandits, stall-triggered strategic meta-guidance, and Optuna-style crash-safe
+   resumable journaling, timeouts, and exception guards.
 """
 
 from __future__ import annotations
@@ -16,7 +17,9 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
+import math
 import random
+import re
 import time
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -28,6 +31,9 @@ from .policy import AdaptiveVOIPolicy
 from .types import CascadeResult, EvaluationRecord, Probe
 
 SlotRole = Literal["exploit", "niche", "crossover", "explore"]
+ProposerFn = Callable[["ProposalContext"], Any]
+
+_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?")
 
 
 @dataclass
@@ -126,6 +132,8 @@ class ProposalContext:
     parent_failures: tuple[str, ...] = ()
     worst_items: tuple[tuple[str, float], ...] = ()
     complementary_items: tuple[str, ...] = ()
+    meta_guidance: str | None = None
+    proposer_name: str | None = None
 
     def to_prompt_context(self, *, max_payload_chars: int = 4000) -> str:
         """Format a ready-to-use reflection block for LLM-based proposers.
@@ -143,11 +151,14 @@ class ProposalContext:
                 f"FOCUS COMPONENT: Primarily modify '{self.focus_component}' while keeping "
                 "other components stable unless a coordinated change is clearly required."
             )
+        if self.meta_guidance:
+            lines.append(f"STRATEGIC META-GUIDANCE: {self.meta_guidance}")
         if self.diversity.get("clustering_detected"):
             lines.append(
                 "DIVERSITY ALERT: Recent proposals clustered narrowly without frontier gain "
                 f"(spread_ratio={self.diversity.get('recent_spread_ratio')}, "
-                f"frontier_gain={self.diversity.get('recent_frontier_gain')}). "
+                f"frontier_gain={self.diversity.get('recent_frontier_gain')}, "
+                f"velocity={self.diversity.get('improvement_velocity')}). "
                 "Take a structurally distinct swing rather than a small tweak."
             )
 
@@ -213,10 +224,14 @@ class EvolutionResult:
     total_cost: float
     eval_stats: dict[str, Any]
     clone_skips: int
+    novelty_rejections: int
     failed_proposals: int
     clustering_triggers: int
+    meta_guidance_calls: int
+    improvement_velocity: float
     role_counts: dict[str, int]
     role_improvements: dict[str, int]
+    proposer_stats: dict[str, dict[str, Any]]
     stopped_reason: str
 
 
@@ -231,6 +246,36 @@ def _render_payload(payload: Any, *, max_chars: int = 4000) -> str:
     if len(txt) > max_chars:
         return txt[:max_chars] + "\n... [truncated]"
     return txt
+
+
+def _payload_to_text(payload: Any) -> str:
+    if isinstance(payload, str):
+        return payload
+    if isinstance(payload, bytes):
+        return payload.decode("utf-8", errors="ignore")
+    try:
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    except TypeError:
+        return repr(payload)
+
+
+def _token_shingles(candidate: Candidate) -> frozenset[str]:
+    """Unigram + bigram token shingles for stdlib near-duplicate novelty detection."""
+    tokens = _TOKEN_RE.findall(_payload_to_text(candidate.payload).lower())
+    # Short symbolic/numeric payloads are already guarded by exact fingerprint hashing
+    if len(tokens) < 6:
+        return frozenset()
+    shingles = set(tokens)
+    for i in range(len(tokens) - 1):
+        shingles.add(f"{tokens[i]} {tokens[i + 1]}")
+    return frozenset(shingles)
+
+
+def _shingle_jaccard(a: frozenset[str], b: frozenset[str]) -> float:
+    if not a or not b:
+        return 0.0
+    union = len(a | b)
+    return (len(a & b) / union) if union else 0.0
 
 
 def _default_fingerprint(candidate: Candidate) -> Hashable | None:
@@ -312,12 +357,12 @@ def _dominates(a: Mapping[str, float], b: Mapping[str, float], keys: Sequence[st
 
 
 class SpecEvolve:
-    """Built-in MAP-Elites + GEPA Pareto + anti-clustering evolution loop powered by ``SpecEval``.
+    """Built-in MAP-Elites + GEPA Pareto + AdaEvolve/ShinkaEvolve loop powered by ``SpecEval``.
 
     Supports both:
-    - **Integrated mode (``run`` / ``step``):** pass ``propose_fn(ctx: ProposalContext) -> Candidate``,
-      optional ``max_workers``, ``cost_budget``, ``timeout_s``, and ``journal_path`` for crash-safe
-      resumption.
+    - **Integrated mode (``run`` / ``step``):** pass a single ``propose_fn`` or a dict of named
+      proposers (e.g. ``{"fast": haiku_fn, "deep": opus_fn}`` routed via cost-normalized UCB1),
+      plus optional ``max_workers``, ``cost_budget``, ``timeout_s``, and ``journal_path``.
     - **Sans-I/O distributed mode (``ask`` / ``tell``):** request ``ProposalContext`` batches,
       propose and evaluate on remote workers (e.g., Modal/Ray), and report results back via ``tell``.
     """
@@ -334,8 +379,17 @@ class SpecEvolve:
         failure_traces_fn: Callable[[Candidate, CascadeResult], Sequence[str] | None] | None = None,
         component_keys: Sequence[str] | None = None,
         fingerprint_fn: Callable[[Candidate], Hashable | None] | None = _default_fingerprint,
+        similarity_fn: Callable[[Candidate, Candidate], float] | None = None,
+        max_similarity: float | None = 0.88,
+        curate_batch_fn: Callable[[list[Candidate], list[ProposalContext]], Sequence[Candidate | None]]
+        | None = None,
+        meta_guidance_fn: Callable[[EvolutionResult, list[dict[str, Any]]], str | None] | None = None,
+        meta_guidance_cooldown: int = 3,
         explore_fraction: float = 0.25,
         clustered_explore_fraction: float = 0.75,
+        velocity_beta: float = 0.70,
+        ucb_c: float = 1.2,
+        proposer_costs: Mapping[str, float] | None = None,
         max_clone_retries: int = 2,
         asi_window: int = 6,
         max_failure_traces: int = 5,
@@ -354,6 +408,10 @@ class SpecEvolve:
             raise ValueError(
                 f"clustered_explore_fraction must be in [0, 1], got {clustered_explore_fraction}"
             )
+        if max_similarity is not None and not (0.0 < max_similarity <= 1.0):
+            raise ValueError(f"max_similarity must be in (0, 1] or None, got {max_similarity}")
+        if not (0.0 <= velocity_beta < 1.0):
+            raise ValueError(f"velocity_beta must be in [0, 1), got {velocity_beta}")
 
         if isinstance(evaluator, SpecEval):
             if speceval_kwargs:
@@ -379,8 +437,18 @@ class SpecEvolve:
             tuple(str(k) for k in component_keys) if component_keys is not None else None
         )
         self.fingerprint_fn = fingerprint_fn
+        self.similarity_fn = similarity_fn
+        self.max_similarity: float | None = None if max_similarity is None else float(max_similarity)
+        self.curate_batch_fn = curate_batch_fn
+        self.meta_guidance_fn = meta_guidance_fn
+        self.meta_guidance_cooldown = max(1, int(meta_guidance_cooldown))
         self.explore_fraction = float(explore_fraction)
         self.clustered_explore_fraction = float(clustered_explore_fraction)
+        self.velocity_beta = float(velocity_beta)
+        self.ucb_c = float(ucb_c)
+        self.proposer_costs: dict[str, float] = {
+            str(k): max(1e-6, float(v)) for k, v in (proposer_costs or {}).items()
+        }
         self.max_clone_retries = max(0, int(max_clone_retries))
         self.asi_window = max(1, int(asi_window))
         self.max_failure_traces = max(1, int(max_failure_traces))
@@ -393,19 +461,30 @@ class SpecEvolve:
         self.history: list[EliteEntry] = []
         self.elites: dict[str, EliteEntry] = {}
         self._feature_specialists: dict[str, tuple[float, EliteEntry]] = {}
-        self._niche_visits: dict[str, int] = {}
+        self._niche_pulls: dict[str, int] = {}
+        self._niche_rewards: dict[str, float] = {}
         self._pareto_visits: dict[str, int] = {}
         self._component_visits: dict[str, int] = {}
         self._seen_fingerprints: set[Hashable] = set()
+        self._archived_shingles: list[tuple[Candidate, frozenset[str]]] = []
         self._recent_asi: list[str] = []
-        self._recent_clone_flags: list[bool] = []
+        self._recent_dup_flags: list[bool] = []
         self._best_score: float | None = None
+        self._gen_start_best: float | None = None
+        self._velocity_ema: float = 1.0
+        self._active_meta_guidance: str | None = None
+        self._last_meta_gen: int = -10_000
+        self.meta_guidance_calls: int = 0
         self.best_entry: EliteEntry | None = None
         self.clone_skips: int = 0
+        self.novelty_rejections: int = 0
         self.failed_proposals: int = 0
         self.clustering_triggers: int = 0
         self.role_counts: dict[str, int] = {}
         self.role_improvements: dict[str, int] = {}
+        self._proposer_calls: dict[str, int] = {}
+        self._proposer_rewards: dict[str, float] = {}
+        self._proposer_wins: dict[str, int] = {}
         self._eval_counter: int = 0
         self._restoring: bool = False
 
@@ -455,6 +534,13 @@ class SpecEvolve:
                     if msg:
                         self._append_asi(msg)
                     continue
+                if kind == "meta_guidance":
+                    memo = str(row.get("memo", "")).strip()
+                    if memo:
+                        self._active_meta_guidance = memo
+                        self._last_meta_gen = int(row.get("generation", self.generation))
+                        self.meta_guidance_calls += 1
+                    continue
                 entry = EliteEntry.from_dict(row.get("entry", row))
                 self.generation = max(self.generation, entry.generation)
                 self._eval_counter += 1
@@ -493,6 +579,43 @@ class SpecEvolve:
         if len(self._recent_asi) > self.asi_window * 2:
             self._recent_asi = self._recent_asi[-self.asi_window * 2 :]
 
+    def _remember_candidate(self, cand: Candidate) -> None:
+        fp = self.fingerprint_fn(cand) if self.fingerprint_fn is not None else None
+        if fp is not None:
+            self._seen_fingerprints.add(fp)
+        if self.max_similarity is not None:
+            sh = frozenset() if self.similarity_fn is not None else _token_shingles(cand)
+            self._archived_shingles.append((cand, sh))
+
+    def _max_similarity_against(
+        self,
+        cand: Candidate,
+        extra_pool: Sequence[tuple[Candidate, frozenset[str]]] = (),
+    ) -> tuple[float, Candidate | None]:
+        if self.max_similarity is None:
+            return 0.0, None
+        best_sim = 0.0
+        best_match: Candidate | None = None
+        if self.similarity_fn is not None:
+            for other, _ in (*self._archived_shingles, *extra_pool):
+                sim = float(self.similarity_fn(cand, other))
+                if sim > best_sim:
+                    best_sim = sim
+                    best_match = other
+            return best_sim, best_match
+
+        cand_sh = _token_shingles(cand)
+        if not cand_sh:
+            return 0.0, None
+        for other, other_sh in (*self._archived_shingles, *extra_pool):
+            if not other_sh:
+                continue
+            sim = _shingle_jaccard(cand_sh, other_sh)
+            if sim > best_sim:
+                best_sim = sim
+                best_match = other
+        return best_sim, best_match
+
     def seed(self, candidates: Sequence[Candidate | Any]) -> list[EliteEntry]:
         """Evaluate initial Gen-0 seed candidates (skipping seeds already restored from journal)."""
         entries: list[EliteEntry] = []
@@ -501,8 +624,6 @@ class SpecEvolve:
             fp = self.fingerprint_fn(cand) if self.fingerprint_fn is not None else None
             if fp is not None and fp in self._seen_fingerprints:
                 continue
-            if fp is not None:
-                self._seen_fingerprints.add(fp)
             res = self.evaluator.evaluate(
                 cand.payload,
                 candidate_id=cand.candidate_id,
@@ -512,15 +633,31 @@ class SpecEvolve:
             entries.append(self.tell(cand, res, role="seed", generation=0))
         return entries
 
+    def _archive_score_spread(self) -> float:
+        scores = [float(e.score) for e in self._valid_ranked() if e.score is not None]
+        if len(scores) < 2:
+            return 1.0
+        return max(max(scores) - min(scores), 1e-6)
+
+    def _update_velocity_after_generation(self) -> None:
+        if self._gen_start_best is None or self._best_score is None:
+            return
+        gain = max(0.0, self._best_score - self._gen_start_best)
+        norm_gain = min(1.0, 4.0 * gain / self._archive_score_spread())
+        self._velocity_ema = self.velocity_beta * self._velocity_ema + (1.0 - self.velocity_beta) * (
+            norm_gain * norm_gain
+        )
+
     def _is_clustered(self) -> tuple[bool, dict[str, Any]]:
         div = dict(self.evaluator.diversity_stats())
-        clone_rate = (
-            sum(self._recent_clone_flags[-12:]) / len(self._recent_clone_flags[-12:])
-            if self._recent_clone_flags
+        dup_rate = (
+            sum(self._recent_dup_flags[-12:]) / len(self._recent_dup_flags[-12:])
+            if self._recent_dup_flags
             else 0.0
         )
-        div["recent_clone_rate"] = round(clone_rate, 3)
-        clustered = bool(div.get("clustering_detected")) or clone_rate >= 0.35
+        div["recent_clone_rate"] = round(dup_rate, 3)
+        div["improvement_velocity"] = round(self._velocity_ema, 4)
+        clustered = bool(div.get("clustering_detected")) or dup_rate >= 0.35
         div["clustering_detected"] = clustered
         return clustered, div
 
@@ -586,6 +723,43 @@ class SpecEvolve:
             return ()
         return tuple(str(x) for x in raw[: self.max_failure_traces * 2])
 
+    def _record_proposer_outcome(self, proposer_name: str | None, reward: float, won_frontier: bool) -> None:
+        if not proposer_name:
+            return
+        self._proposer_calls[proposer_name] = self._proposer_calls.get(proposer_name, 0) + 1
+        self._proposer_rewards[proposer_name] = self._proposer_rewards.get(proposer_name, 0.0) + reward
+        if won_frontier:
+            self._proposer_wins[proposer_name] = self._proposer_wins.get(proposer_name, 0) + 1
+
+    def _select_proposer(
+        self,
+        proposers: Mapping[str, ProposerFn],
+        pending_pulls: Mapping[str, int] | None = None,
+    ) -> str:
+        names = list(proposers.keys())
+        if len(names) == 1:
+            return names[0]
+        pend = pending_pulls or {}
+        # Explore every proposer at least once before bandit exploitation
+        for name in names:
+            if self._proposer_calls.get(name, 0) + pend.get(name, 0) == 0:
+                return name
+        total_pulls = sum(self._proposer_calls.get(n, 0) + pend.get(n, 0) for n in names)
+        best_name = names[0]
+        best_ucb = float("-inf")
+        for name in names:
+            obs_pulls = self._proposer_calls.get(name, 0)
+            eff_pulls = obs_pulls + pend.get(name, 0)
+            mean_r = (self._proposer_rewards.get(name, 0.0) / obs_pulls) if obs_pulls > 0 else 0.5
+            cost = self.proposer_costs.get(name, 1.0)
+            ucb = (mean_r / cost) + self.ucb_c * math.sqrt(
+                math.log(total_pulls + 1.0) / max(1, eff_pulls)
+            ) / math.sqrt(cost)
+            if ucb > best_ucb:
+                best_ucb = ucb
+                best_name = name
+        return best_name
+
     def tell(
         self,
         candidate: Candidate | Any,
@@ -596,6 +770,8 @@ class SpecEvolve:
         item_scores: Mapping[str, float] | None = None,
         objectives: Mapping[str, float] | None = None,
         failure_traces: Sequence[str] | None = None,
+        niche_target: str | None = None,
+        proposer_name: str | None = None,
     ) -> EliteEntry:
         """Ingest an evaluated candidate into the MAP-Elites + GEPA Pareto archive."""
         gen = self.generation if generation is None else int(generation)
@@ -604,9 +780,14 @@ class SpecEvolve:
             default_id=result.candidate_id,
             default_context=result.context,
         )
-        fp = self.fingerprint_fn(cand) if self.fingerprint_fn is not None else None
-        if fp is not None:
-            self._seen_fingerprints.add(fp)
+        if proposer_name and "proposer" not in cand.meta:
+            cand.meta["proposer"] = proposer_name
+        eff_proposer = proposer_name or (str(cand.meta["proposer"]) if cand.meta.get("proposer") else None)
+        eff_niche_target = niche_target or (
+            str(result.meta["niche_target"]) if result.meta.get("niche_target") else None
+        )
+
+        self._remember_candidate(cand)
 
         niches = self._assign_niches(cand, result)
         primary_niche = niches[0]
@@ -630,19 +811,26 @@ class SpecEvolve:
         if result.exited_early or result.invalid:
             self._append_asi(self.evaluator.format_asi(result, include_steps=False))
 
-        if not result.invalid and not result.exited_early and result.score is not None:
-            sc = float(result.score)
+        improved_frontier = False
+        improved_niche = False
+        survived_full = not result.invalid and not result.exited_early and result.score is not None
+
+        if survived_full:
+            sc = float(result.score)  # type: ignore[arg-type]
             improved_frontier = self._best_score is None or sc > self._best_score
             if improved_frontier:
                 self._best_score = sc
                 self.best_entry = entry
                 if role != "seed":
                     self.role_improvements[role] = self.role_improvements.get(role, 0) + 1
+                    # Clear stale stall memo once a real frontier breakthrough lands
+                    self._active_meta_guidance = None
 
             for niche in niches:
                 cur = self.elites.get(niche)
                 if cur is None or cur.score is None or sc > cur.score:
                     self.elites[niche] = replace(entry, niche=niche)
+                    improved_niche = True
 
             for pname, pval in result.probe_scalars.items():
                 probe = self.evaluator.probes.get(pname)
@@ -651,6 +839,13 @@ class SpecEvolve:
                 cur_sp = self._feature_specialists.get(pname)
                 if cur_sp is None or pval > cur_sp[0]:
                     self._feature_specialists[pname] = (float(pval), entry)
+
+        # Update UCB1 rewards for niche & proposer bandits
+        reward = 1.0 if improved_frontier else (0.5 if improved_niche else (0.2 if survived_full else 0.0))
+        if eff_niche_target:
+            self._niche_rewards[eff_niche_target] = self._niche_rewards.get(eff_niche_target, 0.0) + reward
+        if role != "seed":
+            self._record_proposer_outcome(eff_proposer, reward, improved_frontier)
 
         self._append_journal_row({"kind": "entry", "entry": entry.to_dict()})
         return entry
@@ -746,7 +941,9 @@ class SpecEvolve:
                         chosen_cid, chosen_entry = cid, entry
                         break
                 self._pareto_visits[chosen_cid] = self._pareto_visits.get(chosen_cid, 0) + 1
-                return f"pareto:{chosen_entry.niche}", chosen_entry
+                nkey = f"pareto:{chosen_entry.niche}"
+                self._niche_pulls[nkey] = self._niche_pulls.get(nkey, 0) + 1
+                return nkey, chosen_entry
 
         pool: list[tuple[str, EliteEntry]] = []
         seen_ids: set[str] = {champ_id} if champ_id is not None else set()
@@ -771,15 +968,24 @@ class SpecEvolve:
                 return self.best_entry.niche, self.best_entry
             return None, None
 
-        pool.sort(
-            key=lambda item: (
-                self._niche_visits.get(item[0], 0),
-                -(item[1].score if item[1].score is not None else float("-inf")),
-                self.rng.random(),
-            )
-        )
-        chosen_niche, chosen_entry = pool[0]
-        self._niche_visits[chosen_niche] = self._niche_visits.get(chosen_niche, 0) + 1
+        # AdaEvolve-style UCB1 niche allocation: try every niche once, then balance reward vs uncertainty
+        total_pulls = sum(self._niche_pulls.get(k, 0) for k, _ in pool)
+
+        def _ucb_score(item: tuple[str, EliteEntry]) -> tuple[int, float, float]:
+            nkey, entry = item
+            pulls = self._niche_pulls.get(nkey, 0)
+            if pulls == 0:
+                return (
+                    1,
+                    float(entry.score) if entry.score is not None else float("-inf"),
+                    self.rng.random(),
+                )
+            mean_r = self._niche_rewards.get(nkey, 0.0) / pulls
+            ucb = mean_r + self.ucb_c * math.sqrt(math.log(total_pulls + 1.0) / pulls)
+            return (0, ucb, self.rng.random())
+
+        chosen_niche, chosen_entry = max(pool, key=_ucb_score)
+        self._niche_pulls[chosen_niche] = self._niche_pulls.get(chosen_niche, 0) + 1
         return chosen_niche, chosen_entry
 
     def _pick_crossover_parents(self) -> tuple[tuple[EliteEntry, ...], tuple[str, ...]]:
@@ -787,7 +993,6 @@ class SpecEvolve:
             return (), ()
         p1 = self.best_entry
 
-        # GEPA complementary-coverage merge: pick partner that best covers items where Parent 1 lags
         if p1.item_scores:
             best_gain = 0.0
             best_partner: EliteEntry | None = None
@@ -837,14 +1042,25 @@ class SpecEvolve:
         self._component_visits[chosen] = self._component_visits.get(chosen, 0) + 1
         return chosen
 
+    def _effective_explore_fraction(self, clustered: bool) -> float:
+        if clustered:
+            return self.clustered_explore_fraction
+        if self.generation < 2 or self.clustered_explore_fraction <= self.explore_fraction:
+            return self.explore_fraction
+        # AdaEvolve smooth modulation: ramp exploration up as normalized improvement velocity cools
+        stall_pressure = max(0.0, min(1.0, 1.0 - math.sqrt(max(0.0, self._velocity_ema))))
+        return self.explore_fraction + 0.5 * stall_pressure * (
+            self.clustered_explore_fraction - self.explore_fraction
+        )
+
     def _plan_roles(self, batch_size: int, clustered: bool) -> list[SlotRole]:
         if self.best_entry is None:
             return ["explore"] * batch_size
+        eff_frac = self._effective_explore_fraction(clustered)
         if batch_size == 1:
-            return ["explore"] if clustered else ["exploit"]
+            return ["explore"] if eff_frac >= 0.5 else ["exploit"]
 
-        frac = self.clustered_explore_fraction if clustered else self.explore_fraction
-        n_explore = min(batch_size - 1, max(1 if frac > 0 else 0, round(batch_size * frac)))
+        n_explore = min(batch_size - 1, max(1 if eff_frac > 0 else 0, round(batch_size * eff_frac)))
         remaining = batch_size - n_explore
         roles: list[SlotRole] = ["exploit"]
         remaining -= 1
@@ -859,6 +1075,35 @@ class SpecEvolve:
             roles.append(cycle[i % len(cycle)])
         roles.extend(["explore"] * n_explore)
         return roles
+
+    def _maybe_refresh_meta_guidance(self, clustered: bool, *, catch_exceptions: bool = True) -> None:
+        if self.meta_guidance_fn is None:
+            return
+        stalled = clustered or (self.generation >= 2 and self._velocity_ema < 0.15)
+        if not stalled:
+            return
+        if self.generation - self._last_meta_gen < self.meta_guidance_cooldown:
+            return
+        try:
+            blindspots = self.evaluator.surrogate_blindspots(top_k=5)
+            memo = self.meta_guidance_fn(self.summary(), blindspots)
+        except Exception as exc:
+            if not catch_exceptions:
+                raise
+            self._append_asi(f"ERROR (meta_guidance): {type(exc).__name__}: {exc}")
+            self._last_meta_gen = self.generation
+            return
+        self._last_meta_gen = self.generation
+        if memo and str(memo).strip():
+            self._active_meta_guidance = str(memo).strip()
+            self.meta_guidance_calls += 1
+            self._append_journal_row(
+                {
+                    "kind": "meta_guidance",
+                    "generation": self.generation,
+                    "memo": self._active_meta_guidance,
+                }
+            )
 
     def ask(self, *, batch_size: int | None = None, generation: int | None = None) -> list[ProposalContext]:
         """Produce a diversity-balanced batch of ``ProposalContext`` assignments."""
@@ -876,6 +1121,8 @@ class SpecEvolve:
         clustered, div = self._is_clustered()
         if clustered:
             self.clustering_triggers += 1
+
+        self._maybe_refresh_meta_guidance(clustered, catch_exceptions=self.catch_exceptions)
 
         roles = self._plan_roles(k, clustered)
         leaderboard = tuple(self._valid_ranked()[: self.leaderboard_size])
@@ -939,6 +1186,7 @@ class SpecEvolve:
                     parent_failures=parent_failures,
                     worst_items=worst_items,
                     complementary_items=complementary_items,
+                    meta_guidance=self._active_meta_guidance,
                 )
             )
         return contexts
@@ -952,18 +1200,49 @@ class SpecEvolve:
         self._append_asi(msg)
         self._append_journal_row({"kind": "error", "stage": stage, "message": msg})
 
+    def _check_novelty(
+        self,
+        cand: Candidate,
+        batch_fps: set[Hashable],
+        batch_shingles: list[tuple[Candidate, frozenset[str]]],
+    ) -> tuple[Literal["ok", "clone", "near_dup"], float]:
+        fp = self.fingerprint_fn(cand) if self.fingerprint_fn is not None else None
+        if fp is not None and (fp in self._seen_fingerprints or fp in batch_fps):
+            return "clone", 1.0
+        if self.max_similarity is not None:
+            sim, _ = self._max_similarity_against(cand, extra_pool=batch_shingles)
+            if sim >= self.max_similarity:
+                return "near_dup", sim
+        return "ok", 0.0
+
+    def _accept_into_batch(
+        self,
+        cand: Candidate,
+        batch_fps: set[Hashable],
+        batch_shingles: list[tuple[Candidate, frozenset[str]]],
+    ) -> None:
+        fp = self.fingerprint_fn(cand) if self.fingerprint_fn is not None else None
+        if fp is not None:
+            batch_fps.add(fp)
+        if self.max_similarity is not None:
+            sh = frozenset() if self.similarity_fn is not None else _token_shingles(cand)
+            batch_shingles.append((cand, sh))
+
     def _propose_unique(
         self,
-        propose_fn: Callable[[ProposalContext], Candidate | Any],
+        propose_fn: ProposerFn,
         ctx: ProposalContext,
         batch_fps: set[Hashable],
+        batch_shingles: list[tuple[Candidate, frozenset[str]]],
         *,
         max_retries: int | None = None,
         catch_exceptions: bool = True,
-    ) -> tuple[Candidate | None, int]:
+    ) -> tuple[Candidate | None, str]:
+        """Returns ``(candidate_or_None, status)`` where status is ``'ok'|'clone'|'near_dup'|'error'``."""
         limit = self.max_clone_retries if max_retries is None else max(0, int(max_retries))
         retries = 0
         cur_ctx = ctx
+        last_reject = "ok"
         while True:
             try:
                 raw = propose_fn(cur_ctx)
@@ -971,41 +1250,51 @@ class SpecEvolve:
                 if not catch_exceptions:
                     raise
                 self._record_error("propose", cur_ctx, exc)
-                return None, retries
+                return None, "error"
             self._eval_counter += 1
             cand = _coerce_candidate(
                 raw,
                 default_id=f"g{ctx.generation:02d}_s{ctx.slot}_{self._eval_counter:04d}",
             )
-            fp = self.fingerprint_fn(cand) if self.fingerprint_fn is not None else None
-            is_dup = fp is not None and (fp in self._seen_fingerprints or fp in batch_fps)
-            if not is_dup:
-                if fp is not None:
-                    batch_fps.add(fp)
-                return cand, retries
+            if ctx.proposer_name and "proposer" not in cand.meta:
+                cand.meta["proposer"] = ctx.proposer_name
+
+            status, sim = self._check_novelty(cand, batch_fps, batch_shingles)
+            if status == "ok":
+                self._accept_into_batch(cand, batch_fps, batch_shingles)
+                return cand, ("ok" if retries == 0 else last_reject)
+
+            last_reject = status
             if retries >= limit:
-                return None, retries + 1
+                return None, status
             retries += 1
-            clone_msg = (
-                f"CLONE REJECTED (attempt {retries}): your previous proposal duplicated an already "
-                "evaluated candidate. Propose a genuinely new design."
-            )
+            if status == "clone":
+                reject_msg = (
+                    f"CLONE REJECTED (attempt {retries}): proposal duplicated an already "
+                    "evaluated candidate. Propose a genuinely new design."
+                )
+            else:
+                reject_msg = (
+                    f"NEAR-DUPLICATE REJECTED (attempt {retries}, similarity={sim:.2f} >= "
+                    f"{self.max_similarity:.2f}): too close to an existing or in-batch candidate. "
+                    "Take a structurally distinct approach."
+                )
             cur_ctx = replace(
                 cur_ctx,
                 role="explore",
                 hide_champion=True,
                 parents=(),
-                recent_asi=cur_ctx.recent_asi + (clone_msg,),
+                recent_asi=cur_ctx.recent_asi + (reject_msg,),
             )
 
-    def _record_clone_flag(self, had_dup: bool) -> None:
-        self._recent_clone_flags.append(had_dup)
-        if len(self._recent_clone_flags) > 48:
-            self._recent_clone_flags = self._recent_clone_flags[-48:]
+    def _record_dup_flag(self, had_dup: bool) -> None:
+        self._recent_dup_flags.append(had_dup)
+        if len(self._recent_dup_flags) > 48:
+            self._recent_dup_flags = self._recent_dup_flags[-48:]
 
     def step(
         self,
-        propose_fn: Callable[[ProposalContext], Candidate | Any],
+        propose_fn: ProposerFn | Mapping[str, ProposerFn],
         *,
         batch_size: int | None = None,
         cost_budget: float | None = None,
@@ -1013,28 +1302,44 @@ class SpecEvolve:
         max_workers: int = 1,
         catch_exceptions: bool | None = None,
     ) -> list[EliteEntry]:
-        """Run one generation: ask -> propose (optionally parallel) -> evaluate via SpecEval -> tell."""
+        """Run one generation: ask -> propose (single or UCB1 ensemble) -> curate -> SpecEval -> tell."""
         safe = self.catch_exceptions if catch_exceptions is None else bool(catch_exceptions)
+        self._gen_start_best = self._best_score
         contexts = self.ask(batch_size=batch_size)
+
+        proposers: Mapping[str, ProposerFn] | None = propose_fn if isinstance(propose_fn, Mapping) else None
+        slot_fns: list[tuple[ProposalContext, ProposerFn]] = []
+        pending_pulls: dict[str, int] = {}
+        for ctx in contexts:
+            if proposers is not None:
+                pname = self._select_proposer(proposers, pending_pulls)
+                pending_pulls[pname] = pending_pulls.get(pname, 0) + 1
+                slot_fns.append((replace(ctx, proposer_name=pname), proposers[pname]))
+            else:
+                slot_fns.append((ctx, propose_fn))  # type: ignore[arg-type]
+
         proposed: list[tuple[ProposalContext, Candidate | None]] = []
+        batch_fps: set[Hashable] = set()
+        batch_shingles: list[tuple[Candidate, frozenset[str]]] = []
 
-        if max_workers > 1 and len(contexts) > 1:
+        if max_workers > 1 and len(slot_fns) > 1:
 
-            def _safe_call(c: ProposalContext) -> tuple[Any, Exception | None]:
+            def _safe_call(pair: tuple[ProposalContext, ProposerFn]) -> tuple[Any, Exception | None]:
+                c, fn = pair
                 try:
-                    return propose_fn(c), None
+                    return fn(c), None
                 except Exception as exc:
                     if not safe:
                         raise
                     return None, exc
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(contexts))) as ex:
-                raw_results = list(ex.map(_safe_call, contexts))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(slot_fns))) as ex:
+                raw_results = list(ex.map(_safe_call, slot_fns))
 
-            batch_fps: set[Hashable] = set()
-            for ctx, (raw, err) in zip(contexts, raw_results):
+            for (ctx, fn), (raw, err) in zip(slot_fns, raw_results):
                 if err is not None:
                     self._record_error("propose", ctx, err)
+                    self._record_proposer_outcome(ctx.proposer_name, 0.0, False)
                     proposed.append((ctx, None))
                     continue
                 self._eval_counter += 1
@@ -1042,47 +1347,72 @@ class SpecEvolve:
                     raw,
                     default_id=f"g{ctx.generation:02d}_s{ctx.slot}_{self._eval_counter:04d}",
                 )
-                fp = self.fingerprint_fn(cand) if self.fingerprint_fn is not None else None
-                if fp is not None and (fp in self._seen_fingerprints or fp in batch_fps):
-                    self._record_clone_flag(True)
+                if ctx.proposer_name and "proposer" not in cand.meta:
+                    cand.meta["proposer"] = ctx.proposer_name
+                status, sim = self._check_novelty(cand, batch_fps, batch_shingles)
+                if status == "ok":
+                    self._record_dup_flag(False)
+                    self._accept_into_batch(cand, batch_fps, batch_shingles)
+                    proposed.append((ctx, cand))
+                else:
+                    self._record_dup_flag(True)
                     if self.max_clone_retries > 0:
-                        clone_msg = (
-                            "CLONE REJECTED: proposal duplicated an archived candidate; "
-                            "invent a distinct variant."
+                        reject_msg = (
+                            "CLONE REJECTED: duplicated an archived/in-batch candidate."
+                            if status == "clone"
+                            else f"NEAR-DUPLICATE REJECTED (similarity={sim:.2f}): invent a distinct variant."
                         )
                         retry_ctx = replace(
                             ctx,
                             role="explore",
                             hide_champion=True,
                             parents=(),
-                            recent_asi=ctx.recent_asi + (clone_msg,),
+                            recent_asi=ctx.recent_asi + (reject_msg,),
                         )
-                        cand, _ = self._propose_unique(
-                            propose_fn,
+                        cand, final_status = self._propose_unique(
+                            fn,
                             retry_ctx,
                             batch_fps,
+                            batch_shingles,
                             max_retries=self.max_clone_retries - 1,
                             catch_exceptions=safe,
                         )
                     else:
-                        cand = None
+                        cand, final_status = None, status
                     if cand is None:
-                        self.clone_skips += 1
-                else:
-                    self._record_clone_flag(False)
-                    if fp is not None:
-                        batch_fps.add(fp)
-                proposed.append((ctx, cand))
+                        if final_status == "near_dup":
+                            self.novelty_rejections += 1
+                        elif final_status == "clone":
+                            self.clone_skips += 1
+                        self._record_proposer_outcome(ctx.proposer_name, 0.0, False)
+                    proposed.append((ctx, cand))
         else:
-            batch_fps = set()
-            for ctx in contexts:
+            for ctx, fn in slot_fns:
                 if deadline is not None and time.monotonic() >= deadline:
                     break
-                cand, n_dups = self._propose_unique(propose_fn, ctx, batch_fps, catch_exceptions=safe)
-                self._record_clone_flag(n_dups > 0)
-                if cand is None and n_dups > 0:
-                    self.clone_skips += 1
+                cand, status = self._propose_unique(fn, ctx, batch_fps, batch_shingles, catch_exceptions=safe)
+                self._record_dup_flag(status in ("clone", "near_dup"))
+                if cand is None:
+                    if status == "near_dup":
+                        self.novelty_rejections += 1
+                    elif status == "clone":
+                        self.clone_skips += 1
+                    self._record_proposer_outcome(ctx.proposer_name, 0.0, False)
                 proposed.append((ctx, cand))
+
+        # Optional GEPA-Curator batch-level curation hook before evaluation
+        if self.curate_batch_fn is not None:
+            valid_pairs = [(ctx, cand) for ctx, cand in proposed if cand is not None]
+            if valid_pairs:
+                cur_ctxs = [ctx for ctx, _ in valid_pairs]
+                cur_cands = [cand for _, cand in valid_pairs]
+                try:
+                    curated = list(self.curate_batch_fn(cur_cands, cur_ctxs))
+                    proposed = [(ctx, cand) for ctx, cand in zip(cur_ctxs, curated)]
+                except Exception as exc:
+                    if not safe:
+                        raise
+                    self._record_error("curate_batch", cur_ctxs[0], exc)
 
         entries: list[EliteEntry] = []
         for ctx, cand in proposed:
@@ -1102,6 +1432,7 @@ class SpecEvolve:
                         "generation": ctx.generation,
                         "niche_target": ctx.niche_target,
                         "focus_component": ctx.focus_component,
+                        "proposer": ctx.proposer_name,
                         "hypothesis": cand.hypothesis,
                         **cand.meta,
                     },
@@ -1110,8 +1441,20 @@ class SpecEvolve:
                 if not safe:
                     raise
                 self._record_error("evaluate", ctx, exc)
+                self._record_proposer_outcome(ctx.proposer_name, 0.0, False)
                 continue
-            entries.append(self.tell(cand, res, role=ctx.role, generation=ctx.generation))
+            entries.append(
+                self.tell(
+                    cand,
+                    res,
+                    role=ctx.role,
+                    generation=ctx.generation,
+                    niche_target=ctx.niche_target,
+                    proposer_name=ctx.proposer_name,
+                )
+            )
+
+        self._update_velocity_after_generation()
         return entries
 
     @property
@@ -1120,7 +1463,7 @@ class SpecEvolve:
 
     def run(
         self,
-        propose_fn: Callable[[ProposalContext], Candidate | Any],
+        propose_fn: ProposerFn | Mapping[str, ProposerFn],
         *,
         generations: int = 10,
         cost_budget: float | None = None,
@@ -1155,6 +1498,15 @@ class SpecEvolve:
 
     def summary(self, *, stopped_reason: str = "in_progress") -> EvolutionResult:
         """Return a structured ``EvolutionResult`` snapshot of the archive and SpecEval stats."""
+        p_stats: dict[str, dict[str, Any]] = {}
+        for name, calls in self._proposer_calls.items():
+            rew = self._proposer_rewards.get(name, 0.0)
+            p_stats[name] = {
+                "calls": calls,
+                "mean_reward": round(rew / calls, 4) if calls else 0.0,
+                "frontier_wins": self._proposer_wins.get(name, 0),
+                "cost": self.proposer_costs.get(name, 1.0),
+            }
         return EvolutionResult(
             best_candidate=self.best_entry.candidate if self.best_entry is not None else None,
             best_result=self.best_entry.result if self.best_entry is not None else None,
@@ -1165,9 +1517,13 @@ class SpecEvolve:
             total_cost=round(self.total_cost, 6),
             eval_stats=self.evaluator.stats(),
             clone_skips=self.clone_skips,
+            novelty_rejections=self.novelty_rejections,
             failed_proposals=self.failed_proposals,
             clustering_triggers=self.clustering_triggers,
+            meta_guidance_calls=self.meta_guidance_calls,
+            improvement_velocity=round(self._velocity_ema, 4),
             role_counts=dict(self.role_counts),
             role_improvements=dict(self.role_improvements),
+            proposer_stats=p_stats,
             stopped_reason=stopped_reason,
         )

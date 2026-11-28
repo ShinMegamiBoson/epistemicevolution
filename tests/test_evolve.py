@@ -320,3 +320,128 @@ def test_optuna_journal_crash_resume_timeout_and_exception_guard(tmp_path) -> No
     res2 = evo2.run(slow_proposer, generations=50, timeout_s=0.06)
     assert res2.stopped_reason == "timeout_reached"
     assert res2.generations < 50
+
+
+def test_shinkaevolve_near_duplicate_novelty_rejection_and_intrabatch_curation() -> None:
+    base_code = (
+        "def retrieve(query, docs):\n"
+        "    scores = [bm25_score(query, d) + dense_score(query, d) for d in docs]\n"
+        "    return sorted(range(len(docs)), key=lambda i: scores[i], reverse=True)[:6]\n"
+    )
+    near_clone_1 = base_code.replace("[:6]", "[:7]")  # 1-token tweak -> high shingle Jaccard!
+    distinct_code = (
+        "def graph_walk(question, wiki_graph, embeddings):\n"
+        "    anchors = extract_entities(question)\n"
+        "    return pagerank_multihop(wiki_graph, anchors, embeddings, hops=3)\n"
+    )
+
+    eval_calls = {"n": 0}
+
+    def target_fn(code: str, _state) -> ProbeOutput:
+        eval_calls["n"] += 1
+        return ProbeOutput({"score": 80.0 if "pagerank" in code else 50.0}, cost=10.0)
+
+    probes = [Probe("score", fn=target_fn, cost_prior=10.0, is_target=True)]
+    evo = SpecEvolve(
+        probes,
+        seeds=[Candidate(base_code, candidate_id="seed_0")],
+        batch_size=3,
+        max_similarity=0.80,
+        max_clone_retries=0,
+        seed=0,
+    )
+
+    # Slot 0 proposes near_clone_1 (rejected vs archive); Slot 1 proposes distinct_code (accepted);
+    # Slot 2 proposes near_clone_2 (rejected vs archive) AND Slot 1b tests intra-batch curation.
+    proposals = [near_clone_1, distinct_code, distinct_code.replace("hops=3", "hops=4")]
+
+    def proposer(ctx: ProposalContext) -> Candidate:
+        return Candidate(proposals[ctx.slot])
+
+    res = evo.run(proposer, generations=1)
+    # Only seed_0 + distinct_code should have been evaluated; both near-duplicates skipped at $0 cost!
+    assert eval_calls["n"] == 2
+    assert res.novelty_rejections == 2
+    assert res.best_result is not None and res.best_result.score == 80.0
+
+    # Also verify optional GEPA-Curator curate_batch_fn hook filters batch before evaluation
+    curated_seen = {"n": 0}
+
+    def keep_only_first(cands, ctxs):
+        curated_seen["n"] += len(cands)
+        return [cands[0]] + [None] * (len(cands) - 1)
+
+    evo_cur = SpecEvolve(
+        [
+            Probe(
+                "score",
+                fn=lambda c, _: ProbeOutput({"score": float(len(c))}, cost=5.0),
+                cost_prior=5.0,
+                is_target=True,
+            )
+        ],
+        seeds=[Candidate("seed_alpha")],
+        batch_size=3,
+        max_similarity=None,
+        curate_batch_fn=keep_only_first,
+        seed=1,
+    )
+    out_cur = evo_cur.run(lambda ctx: Candidate(f"unique_variant_{ctx.generation}_{ctx.slot}"), generations=1)
+    assert curated_seen["n"] == 3
+    assert len(out_cur.history) == 2  # 1 seed + 1 curated survivor
+
+
+def test_adaevolve_velocity_adaptation_ucb1_proposer_bandit_and_meta_guidance() -> None:
+    probes = [
+        Probe("cheap", fn=lambda c, _: ProbeOutput({"cheap": float(c["score"])}, cost=1.0), cost_prior=1.0),
+        Probe(
+            "full",
+            fn=lambda c, _: ProbeOutput({"full": float(c["score"])}, cost=10.0),
+            cost_prior=10.0,
+            is_target=True,
+        ),
+    ]
+    meta_calls = {"n": 0}
+
+    def meta_fn(summary, blindspots) -> str:
+        meta_calls["n"] += 1
+        return f"PIVOT #{meta_calls['n']}: abandon low-gain tweaks after gen {summary.generations}"
+
+    evo = SpecEvolve(
+        probes,
+        seeds=[Candidate({"id": f"s{i}", "score": 40.0 + 2.0 * i}) for i in range(4)],
+        batch_size=4,
+        max_similarity=None,
+        meta_guidance_fn=meta_fn,
+        meta_guidance_cooldown=2,
+        proposer_costs={"strong_cheap": 1.0, "weak_expensive": 4.0},
+        explore_fraction=0.25,
+        clustered_explore_fraction=0.75,
+        velocity_beta=0.5,
+        min_warmup=4,
+        seed=11,
+    )
+
+    counter = {"n": 0}
+
+    def strong_cheap(ctx: ProposalContext) -> Candidate:
+        counter["n"] += 1
+        # Steady modest scores in gens 1..3 so velocity cools & triggers meta_guidance,
+        # then jumps after receiving STRATEGIC META-GUIDANCE!
+        sc = 85.0 + counter["n"] * 0.5 if ctx.meta_guidance else 45.0 + 0.05 * counter["n"]
+        return Candidate({"id": f"sc_{counter['n']}", "score": sc})
+
+    def weak_expensive(ctx: ProposalContext) -> Candidate:
+        counter["n"] += 1
+        return Candidate({"id": f"we_{counter['n']}", "score": 15.0 + 0.01 * counter["n"]})
+
+    res = evo.run({"strong_cheap": strong_cheap, "weak_expensive": weak_expensive}, generations=6)
+
+    # 1) Multi-proposer cost-normalized UCB1 bandit routed heavily to strong_cheap over weak_expensive
+    assert "strong_cheap" in res.proposer_stats and "weak_expensive" in res.proposer_stats
+    assert res.proposer_stats["strong_cheap"]["calls"] > res.proposer_stats["weak_expensive"]["calls"]
+    # 2) Velocity decay triggered strategic meta_guidance, which unlocked the 85+ breakthrough!
+    assert res.meta_guidance_calls >= 1
+    assert res.best_result is not None and res.best_result.score is not None and res.best_result.score >= 85.0
+    # 3) Breakthrough clears stale meta-guidance memo automatically
+    assert evo._active_meta_guidance is None
