@@ -51,12 +51,33 @@ To test generalization beyond synthetic benchmarks, SpecEval was replayed chrono
 
 | Evaluation Suite | Episodes | Mean Cost Saved | Top-1 Found | Top-K Recall | Excess FNR above $\alpha$ |
 |---|---:|---:|---:|---:|---:|
-| Real `scikit-learn` multi-fidelity HPO and CV sharding | `12` | `25.8%` | `100.0%` | `0.983` | `0.0023` |
-| Real production optimization traces (short and full runs, incl. warmup) | `21` | `1.7%` | `100.0%` | `1.000` | `0.0001` |
-| Pooled real non-synthetic tasks | `33` | `10.5%` | `100.0%` | `0.994` | `0.0009` |
+| Real `scikit-learn` multi-fidelity HPO and CV sharding (`conformal`) | `12` | `25.8%` | `100.0%` | `0.983` | `0.0023` |
+| Real production optimization traces (`conformal`, incl. warmup) | `21` | `1.7%` | `100.0%` | `1.000` | `0.0001` |
+| Pooled real non-synthetic tasks (`conformal`) | `33` | `10.5%` | `100.0%` | `0.994` | `0.0009` |
+| Pooled real non-synthetic tasks (`expected_value`, `ev_ratio=0.25`) | `33` | `13.7%` | `100.0%` | `0.960` | `0.0070` |
 | Multi-regime sealed holdout stress tests | `200` | `38.2%` | `98.0%` | `0.959` | `0.0240` |
 
-Across all 33 real non-synthetic runs, SpecEval kept 100.0% Top-1 recovery and 0.994 Top-K recall while staying net-positive even on short warmup-heavy production traces, where unguarded auxiliary probing previously lost 7.3% to overhead.
+Across all 33 real non-synthetic runs, SpecEval kept 100.0% Top-1 recovery under both default `conformal` (0.994 Top-K recall) and opt-in `expected_value` (`ev_ratio=0.25`, which more than doubles savings on tight production optimization traces from 1.7% to 4.0% at 0.74% FNR and lifts `scikit-learn` HPO savings from 25.8% to 30.8%).
+
+### Multi-hop RAG flagship demo (MuSiQue + HotpotQA, 120 real pipelines)
+
+To evaluate SpecEval on an expensive real-world LLM evaluation loop, we built an open-corpus multi-hop RAG benchmark over 12,576 Wikipedia passages (`500` DEV + `500` strictly sealed disjoint-title HOLDOUT questions split evenly between 2–4 hop MuSiQue and 2-hop HotpotQA, scored by a cross-vendor LLM judge). SpecEval cascades a `$0` local all-hop retrieval proxy into three zero-overhead causal IRT shards (`50` → `100` → `350` questions).
+
+![SpecEval Multi-Hop RAG Flagship Demo](docs/rag_flagship_demo.png)
+
+Across 25 randomized causal orderings of 120 real RAG pipelines (`16` warmup → `104` test pipelines = `52,000` full LLM question evaluations per order, $\alpha = 0.05$):
+
+| Policy | Mean DEV Qs Used | Speedup (95% CI) | LLM Cost Saved | Top-1 Recovery | Top-5 Recall | Exit FNR |
+|---|---:|---:|---:|---:|---:|---:|
+| `AlwaysFull (500-Q)` | `52,000` | `1.00x` | `0.0%` | `100.0%` | `100.0%` | `0.00%` |
+| `Fixed Shard-50 Gate (s1 >= best-4%)` | `32,380` | `1.62x [1.49, 2.02]` | `37.7%` | `100.0%` | `100.0%` | `0.00%` |
+| **`SpecEval (IRT Shards Only, zero proxy)`** | **`19,536`** | **`2.74x [2.02, 3.59]`** | **`62.4%`** | **`100.0%`** | `91.2%` | **`0.67%`** |
+| **`SpecEval (Proxy + IRT, Conformal)`** | **`16,958`** | **`3.14x [2.37, 4.07]`** | **`67.4%`** | **`96.0%`** | **`92.0%`** | **`0.70%`** |
+| `Fixed Recall Gate (recall >= best-6%)` | `16,420` | `3.18x [2.94, 3.57]` | `68.4%` | `100.0%` | `100.0%` | `2.31%` |
+| **`SpecEval (Proxy + IRT, Expected-Value)`** | **`14,542`** | **`3.69x [2.69, 4.91]`** | **`72.0%`** | **`96.0%`** | `88.8%` | **`1.85%`** |
+| `Successive Halving (50->150->500, eta=3)` | `12,450` | `4.18x [4.18, 4.18]` | `76.1%` | **88.0%** | **81.6%** | `0.99%` |
+
+In equal-budget live LLM evolution (`12,000` DEV question evaluations per arm), `SpecEval Conformal (500-Q)` won sealed 500-Q holdout accuracy at **65.6%** (`+9.4` pp over Gen-0, `-1.0` pp overfitting gap, `0/1` oracle FNR), while shrinking the benchmark to 100 questions (`Shrunk-100`) drove 73.0% DEV accuracy down to 63.2% on sealed holdout (`+9.8` pp overfitting gap). Pairing `exit_mode="expected_value"` with MAP-Elites anti-clustering increased live-evolution early exits 5× and cost saved 6× (`1.20x` / `16.5%` saved) with `0/5` (`0.0%`) ground-truth oracle FNR.
 
 ## Install and quickstart
 
@@ -143,6 +164,28 @@ se.backfill_probe("repetition_risk", archived_scores_by_id)
 
 print(se.probe_leaderboard())
 se.retire_probe("weak_proxy")
+```
+
+## Cost-aware expected-value exits and clustering detection
+
+Default `exit_mode="conformal"` enforces a strict finite-sample upper confidence bound (`UCB < tau`). When an LLM optimizer generates tightly clustered near-frontier variants, conformal intervals often overlap `tau` even when expected upside is negligible compared to the remaining evaluation cost.
+
+Opt into `exit_mode="expected_value"` to compute distribution-free conformal expected improvement $\widehat{\text{EI}}(x;\tau) = \mathbb{E}[\max(0, Y-\tau)\mid S,x]$ directly over the weighted Studentized leave-one-out residual distribution and prune candidates whose value per remaining unit of cost $\widehat{\text{EI}}(x;\tau) / C_{\text{rem}}(x)$ falls below `ev_ratio` times the archive baseline $\overline{\text{EI}} / C_{\text{full}}$ — naturally requiring stronger evidence to abort late than early. Call `se.diversity_stats()` (also included in `se.stats()["diversity"]` and automatically surfaced as a `Diversity Alert:` line in `se.format_asi()`) to detect when recent proposals collapse in spread without improving the frontier.
+
+```python
+se = SpecEval(
+    probes,
+    policy=AdaptiveVOIPolicy(
+        alpha=0.05,
+        threshold=ThresholdSpec(mode="top_k", top_k=5),
+        exit_mode="expected_value",
+        ev_ratio=0.25,
+    ),
+)
+
+if se.diversity_stats()["clustering_detected"]:
+    # Switch outer optimizer to MAP-Elites / niche exploration
+    ...
 ```
 
 ## How the statistical engine stays calibrated and fast
