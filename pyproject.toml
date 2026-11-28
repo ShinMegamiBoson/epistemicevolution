@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "speceval"
-version = "0.3.0"
+version = "0.4.0"
 description = "Speculative evaluation cascades: adaptive test ordering, Studentized LOO conformal early-exit, and zero-overhead IRT benchmark sharding."
 readme = "README.md"
 license = "MIT"
