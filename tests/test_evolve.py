@@ -548,9 +548,10 @@ def test_adaevolve_slice_specialist_islands_local_velocity_and_protected_niche_s
 
 
 def test_prompt_context_preserves_full_algorithm_and_default_clustering_keeps_niche() -> None:
-    """Default to_prompt_context preserves 14k-char code payloads; default clustering keeps exploit+niche alive."""
-    long_code = "def solve(x):\n" + ("    x += 1\n" * 1200) + "    return x\n"
-    assert len(long_code) > 12000
+    """Default to_prompt_context renders a parent whole at any length; default clustering keeps exploit+niche alive."""
+    # Longer than any fixed limit the default has had (4,000, then 24,000): evolved programs outgrew both.
+    long_code = "def solve(x):\n" + ("    x += 1\n" * 6000) + "    return x\n"
+    assert len(long_code) > 60000
     probes = [
         Probe("p", fn=lambda c, _: ProbeOutput({"p": float(len(c) % 100)}, cost=1.0), cost_prior=1.0),
         Probe(
@@ -566,7 +567,12 @@ def test_prompt_context_preserves_full_algorithm_and_default_clustering_keeps_ni
     exploit_ctx = next(c for c in batch if c.role == "exploit")
     prompt = exploit_ctx.to_prompt_context()
     assert "... [truncated]" not in prompt
-    assert "return x" in prompt
+    assert long_code.rstrip("\n") in prompt
+
+    # A caller can still ask for a cut, and the prompt then says the parent is incomplete
+    cut_prompt = exploit_ctx.to_prompt_context(max_payload_chars=1000)
+    assert "... [truncated]" in cut_prompt
+    assert "return x" not in cut_prompt
 
     # Default clustered_explore_fraction=0.50 preserves exploit + niche on batch_size=4 even under hard clustering
     roles_clustered = evo._plan_roles(4, clustered=True)

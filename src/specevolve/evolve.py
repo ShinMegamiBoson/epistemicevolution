@@ -139,12 +139,16 @@ class ProposalContext:
     proposer_name: str | None = None
     island_velocity: float | None = None
 
-    def to_prompt_context(self, *, max_payload_chars: int = 24000) -> str:
+    def to_prompt_context(self, *, max_payload_chars: int | None = None) -> str:
         """Format a ready-to-use reflection block for LLM-based proposers.
 
         When ``hide_champion`` is ``True`` (``"explore"`` slots), the incumbent champion's
         payload is intentionally omitted so reflective models invent structurally distinct
         candidates instead of making tiny local edits.
+
+        Parent payloads are rendered whole by default, because a proposer cannot refine code
+        it cannot see. Pass ``max_payload_chars`` only when the prompt must stay under a size:
+        a longer payload is then cut and ends with ``... [truncated]``.
         """
         lines = [
             f"Generation {self.generation}, Slot {self.slot + 1}/{self.batch_size} | Role: {self.role.upper()}",
@@ -251,7 +255,7 @@ class EvolutionResult:
     slice_elites: dict[str, EliteEntry] = field(default_factory=dict)
 
 
-def _render_payload(payload: Any, *, max_chars: int = 24000) -> str:
+def _render_payload(payload: Any, *, max_chars: int | None = None) -> str:
     if isinstance(payload, str):
         txt = payload
     else:
@@ -259,7 +263,7 @@ def _render_payload(payload: Any, *, max_chars: int = 24000) -> str:
             txt = json.dumps(payload, indent=2, sort_keys=True, default=str)
         except TypeError:
             txt = repr(payload)
-    if len(txt) > max_chars:
+    if max_chars is not None and len(txt) > max_chars:
         return txt[:max_chars] + "\n... [truncated]"
     return txt
 
