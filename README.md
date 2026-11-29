@@ -4,7 +4,7 @@
 
 Evolutionary and hyperparameter search loops spend most of their compute scoring weak candidates that cannot beat the current frontier. `SpecEvolve` couples a high-diversity evolutionary optimizer (MAP-Elites niches, per-slice specialist islands, Pareto complementary crossover, and anti-clustering) with `SpecEval`, a calibrated speculative evaluation cascade that runs cheap probes or early benchmark shards first and stops weak candidates early only when an empirically calibrated upper confidence bound falls below the frontier threshold.
 
-On a 400-stream multi-modal lossless data compression showdown (3,000 seconds of evaluation CPU per optimizer), `SpecEvolve` cut per-candidate evaluation CPU by **3.41× overall** (**4.08×** post-warmup) and streams by **4.00× overall** (**5.28×** post-warmup) with **0 / 168 (0.00%)** missed top-4 candidates under a 100% ground-truth oracle audit, evaluated **4.6× to 6.9×** more candidates than rival optimizers, and was the **only** system to surpass `lzma -6` (`75.0 / 100`) on 400 sealed holdout streams (**76.37 / 100**). Across four full live-evolution showdowns, `SpecEvolve` has **0 / 261 (0.00%)** oracle-verified missed top-4 exits versus **5 / 41 (12.2%)** for uncalibrated minibatch filtering (which killed two #1 winners).
+On a 400-stream multi-modal lossless data compression showdown (3,000 seconds of evaluation CPU per optimizer), `SpecEvolve` cut per-candidate evaluation CPU by **3.41× overall** (**4.08×** post-warmup) and streams by **4.00× overall** (**5.28×** post-warmup) with **0 / 168 (0.00%)** missed top-4 candidates under a 100% ground-truth oracle audit, evaluated **4.6× to 6.9×** more candidates than rival optimizers, and was the **only** system to surpass `lzma -6` (`75.0 / 100`) on 400 sealed holdout streams (**76.37 / 100**).
 
 The library is pure Python (`>=3.10`) with zero runtime dependencies, so it drops directly into remote GPU workers, CI pipelines, and LLM-driven code or prompt evolution loops.
 
@@ -28,18 +28,6 @@ To test end-to-end evolutionary search on a hard, non-saturating engineering tas
 \* `SpecEvolve` hit its per-arm LLM API spend cap (`$6.00`) with `772` seconds of evaluation CPU budget still unspent. Even after stopping early on API budget, it led every full-CPU rival by `+2.09` to `+2.70` points on sealed holdout (`-0.002` development-to-holdout overfitting gap). Post-warmup (`gen >= 9`), `SpecEvolve` achieved **4.08×** oracle-verified CPU speedup (`75.5%` saved) and exited **168 / 168** pruned candidates right after the 16-stream first stage (`4%` of full cost).
 
 `SpecEvolve` crossed `74.0` in **751s** (`2.99×` faster than `GEPA-Curator`), surpassed `lzma -6` (`75.0`) at **1,076s** via a per-modality specialist niche, and peaked at **76.37** at **1,566s** through a complementary crossover that merged repeat-distance LZ77, Order-1 range Asymmetric Numeral Systems (rANS), and modality-specific audio/telemetry coders—beating `lzma -6` on 5 of 8 sealed holdout modalities (Financial Ticks `83.1`, 16-bit Audio `81.1`, Categorical Events `80.7`, 2D Images `80.4`, Sparse Tensors `79.8`).
-
-### Cumulative 100% Oracle Audit Across Four Live Evolution Showdowns
-
-Across four distinct live evolutionary benchmarks where every early-exited candidate was re-evaluated on the full ground-truth suite afterward, `SpecEvolve`'s conformal calibration produced zero missed frontier candidates while uncalibrated minibatch filtering dropped 12.2% of its exits from the true top-4 (including two #1 winners):
-
-| Live Evolution Showdown | `SpecEvolve` Oracle Missed Top-4 | `SpecEvolve` Eval Speedup | `GEPA-Curator` Oracle Missed Top-4 |
-|---|---:|---:|---:|
-| Black-Box Function Optimization (BBOB, 5 min) | **0 / 8 (0.0%)** | 1.20× items | 2 / 6 (33.3%, incl. #1 killed) |
-| Tabular Machine Learning (5 real datasets) | **0 / 2 (0.0%)** | 1.04× items (#1 on 5/5 datasets) | 2 / 11 (18.2%, incl. #1 killed) |
-| Vehicle Routing (200-instance CVRP) | **0 / 83 (0.0%)** | 3.99× items / 3.73× CPU | 0 / 19 (0.0%) |
-| Multi-Modal Data Compression (400 streams) | **0 / 168 (0.0%)** | 4.00× items / 3.41× CPU (#1 overall) | 1 / 5 (20.0%) |
-| **Cumulative Total** | **0 / 261 (0.00%, 0 missed #1)** | — | **5 / 41 (12.2%, 2 missed #1)** |
 
 ---
 
@@ -188,33 +176,11 @@ Hand-written early-exit rules fail most dangerously when an out-of-distribution 
 
 ---
 
-## Additional Verified Benchmarks and Real-Trace Suites
+## Local Reproducible Checks (`benchmarks/run_benchmarks.py`)
 
-### Multi-hop RAG flagship benchmark (MuSiQue + HotpotQA, 120 real pipelines)
+Run `python benchmarks/run_benchmarks.py` to reproduce the three synthetic unit regimes locally on the current library version:
 
-We built an open-corpus multi-hop retrieval-augmented generation (RAG) benchmark over 12,576 Wikipedia passages (`500` development + `500` strictly sealed disjoint-title holdout questions split evenly between 2–4 hop MuSiQue and 2-hop HotpotQA, scored by a cross-vendor LLM judge). `SpecEval` cascades a `$0` local all-hop retrieval proxy into three zero-overhead causal IRT shards (`50` → `100` → `350` questions).
-
-![SpecEval Multi-Hop RAG Flagship Demo](docs/rag_flagship_demo.png)
-
-Across 25 randomized causal orderings of 120 real RAG pipelines (`16` warmup → `104` test pipelines = `52,000` full LLM question evaluations per order, nominal error rate $\alpha = 0.05$):
-
-| Policy | Mean Dev Questions Used | Speedup (95% CI) | LLM Eval Cost Saved | Top-1 Recovery | Top-5 Recall | Exit False-Negative Rate |
-|---|---:|---:|---:|---:|---:|---:|
-| `AlwaysFull` (500 questions) | 52,000 | 1.00× | 0.0% | 100.0% | 100.0% | 0.00% |
-| Fixed Shard-50 Gate (`s1 >= best - 4%`) | 32,380 | 1.62× [1.49, 2.02] | 37.7% | 100.0% | 100.0% | 0.00% |
-| **`SpecEval` (IRT Shards Only, zero proxy)** | **19,536** | **2.74× [2.02, 3.59]** | **62.4%** | **100.0%** | 91.2% | **0.67%** |
-| **`SpecEval` (Proxy + IRT, Conformal)** | **16,958** | **3.14× [2.37, 4.07]** | **67.4%** | **96.0%** | **92.0%** | **0.70%** |
-| Fixed Recall Gate (`recall >= best - 6%`) | 16,420 | 3.18× [2.94, 3.57] | 68.4% | 100.0% | 100.0% | 2.31% |
-| **`SpecEval` (Proxy + IRT, Expected-Value)** | **14,542** | **3.69× [2.69, 4.91]** | **72.0%** | **96.0%** | 88.8% | **1.85%** |
-| Successive Halving (`50 -> 150 -> 500`, `eta=3`) | 12,450 | 4.18× [4.18, 4.18] | 76.1% | 88.0% | 81.6% | 0.99% |
-
-In equal-budget live LLM evolution (`12,000` development question evaluations per arm), `SpecEval Conformal (500-Q)` won sealed 500-question holdout accuracy at **65.6%** (`+9.4` percentage points over Generation-0, `-1.0` percentage point overfitting gap, `0 / 1` oracle false-negative rate), whereas shrinking the benchmark to 100 questions pushed development accuracy to `73.0%` while dropping sealed holdout accuracy to `63.2%` (`+9.8` percentage point overfitting gap).
-
-### Three shipped local benchmarks (`benchmarks/run_benchmarks.py`)
-
-Run `python benchmarks/run_benchmarks.py` to reproduce all three evaluation regimes locally in seconds:
-
-| Benchmark | Policy | Speedup | Cost Saved | Top-1 Found | Top-K Recall | Empirical False-Negative Rate |
+| Local Check | Policy | Speedup | Cost Saved | Top-1 Found | Top-K Recall | Empirical False-Negative Rate |
 |---|---|---:|---:|:---:|---:|---:|
 | **1. Context-flipping failure modes** (`n=120`) | `AlwaysFullPolicy` | 1.00× | 0.0% | Yes | 1.00 | — |
 | | `FixedCascade (A -> B)` | 1.42× | 29.5% | Yes | 1.00 | 0.000 |
@@ -226,18 +192,6 @@ Run `python benchmarks/run_benchmarks.py` to reproduce all three evaluation regi
 | **3. OOD breakthrough survival** (`n=100`, OOD #1 at `i=75`) | `FixedCascade` (no OOD guard) | 2.94× | 66.0% | No | 0.67 | 0.056 |
 | | `AdaptiveVOI` (no leverage / ctx guard) | 2.94× | 66.0% | No | 0.67 | 0.056 |
 | | **`AdaptiveVOI` (full guard)** | **2.38×** | **58.0%** | **Yes** | **1.00** | **0.000** |
-
-### Real non-synthetic traces and sealed holdout stress suites
-
-`SpecEval` was replayed chronologically across 33 non-synthetic evaluation runs (12 multi-fidelity `scikit-learn` hyperparameter and 5-fold cross-validation sharding runs plus 21 real production optimization traces) and 200 multi-regime sealed holdout stress episodes (non-monotone curves, opposing context slopes, heavy-tail outliers, abrupt distribution shifts, and high-dimensional distractor probes):
-
-| Evaluation Suite | Episodes | Mean Cost Saved | Top-1 Found | Top-K Recall | Excess False-Negative Rate above $\alpha$ |
-|---|---:|---:|---:|---:|---:|
-| Real `scikit-learn` multi-fidelity HPO and CV sharding (`conformal`) | 12 | 25.8% | 100.0% | 0.983 | 0.0023 |
-| Real production optimization traces (`conformal`, incl. warmup) | 21 | 1.7% | 100.0% | 1.000 | 0.0001 |
-| Pooled real non-synthetic tasks (`conformal`) | 33 | 10.5% | 100.0% | 0.994 | 0.0009 |
-| Pooled real non-synthetic tasks (`expected_value`, `ev_ratio=0.25`) | 33 | 13.7% | 100.0% | 0.960 | 0.0070 |
-| Multi-regime sealed holdout stress tests | 200 | 38.2% | 98.0% | 0.959 | 0.0240 |
 
 ---
 
