@@ -827,6 +827,9 @@ class SpecEval:
         all_sd = _std(all_scores)
         rec_sd = _std(rec_scores)
         spread_ratio = (rec_sd / all_sd) if all_sd > 1e-9 else 1.0
+        live_scores = [float(r.best_score_estimate) for r in valid if math.isfinite(r.best_score_estimate)]
+        live_sd = _std(live_scores) if len(live_scores) >= window else all_sd
+        live_spread_ratio = (rec_sd / live_sd) if live_sd > 1e-9 else 1.0
 
         prior_valid = valid[:-window]
         prior_full = [r.score for r in prior_valid if r.score is not None and math.isfinite(r.score)]
@@ -841,10 +844,17 @@ class SpecEval:
             (max(recent_full) - max(baseline_scores)) if (recent_full and baseline_scores) else 0.0
         )
         recent_exit_rate = 100.0 * sum(1 for r in recent if r.exited_early) / max(1, len(recent))
-        clustered = bool(len(recent) >= 8 and spread_ratio < 0.25 and frontier_gain <= 1e-9)
+        # Guard against weak Gen-0 seed outliers inflating all_sd and falsely triggering
+        # clustering forever: require either an extreme collapse (<0.10 of all_sd) OR a genuine
+        # collapse relative to live evaluated proposals (<0.45 of live_sd) alongside <0.25 of all_sd.
+        narrow_collapse = spread_ratio < 0.10 or (
+            spread_ratio < 0.25 and (len(live_scores) < window or live_spread_ratio < 0.45)
+        )
+        clustered = bool(len(recent) >= 8 and narrow_collapse and frontier_gain <= 1e-9)
         return {
             "window_used": len(recent),
             "recent_spread_ratio": round(spread_ratio, 3),
+            "live_spread_ratio": round(live_spread_ratio, 3),
             "recent_frontier_gain": round(frontier_gain, 4),
             "recent_exit_rate_pct": round(recent_exit_rate, 2),
             "clustering_detected": clustered,

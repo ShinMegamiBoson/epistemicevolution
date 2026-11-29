@@ -1329,3 +1329,47 @@ def test_diversity_stats_and_asi_detect_proposal_clustering() -> None:
     win = se.evaluate({"x": 92.0, "y": 92.0}, candidate_id="breakthrough")
     assert se.diversity_stats()["clustering_detected"] is False
     assert "Diversity Alert:" not in se.format_asi(win)
+
+
+def test_diversity_stats_ignores_weak_gen0_seed_outliers() -> None:
+    """Healthy evolved diversity in a competitive band must not false-trigger clustering due to weak Gen-0 seeds."""
+    from speceval import EvaluationRecord
+
+    probes = [
+        Probe("s1", fn=lambda c, _: ProbeOutput({"s1": c["x"]}, cost=1.0), cost_prior=1.0, shard_weight=0.5),
+        Probe(
+            "s2",
+            fn=lambda c, _: ProbeOutput({"s2": c["y"]}, cost=1.0),
+            cost_prior=1.0,
+            shard_weight=0.5,
+            depends_on=("s1",),
+        ),
+    ]
+    se = SpecEval(probes, policy=AdaptiveVOIPolicy(min_warmup=12, alpha=0.05), seed=2)
+    # Gen-0 includes weak naive baselines (18..36) alongside strong seeds (65..67)
+    for idx, v in enumerate([18.0, 18.0, 36.0, 52.0, 54.0, 58.0, 60.0, 65.4, 65.7, 65.9, 66.6, 66.0]):
+        se.add_record(
+            EvaluationRecord(
+                candidate_id=f"g0_{idx}",
+                context="cvrp",
+                features={"s1": v, "s2": v},
+                probe_scalars={"s1": v, "s2": v},
+                probe_costs={"s1": 1.0, "s2": 1.0},
+                target_score=v,
+                full_cost_estimate=2.0,
+            ),
+            include_in_stats=False,
+        )
+    # 16 diverse evolved candidates in [60..67] (rec_sd ~ 2.2, all_sd ~ 14 -> spread_ratio ~ 0.16, live_spread_ratio ~ 0.95)
+    vals = [67.4, 66.5, 61.0, 67.3, 66.8, 63.0, 67.1, 64.0, 66.7, 62.5, 66.9, 65.0, 67.2, 62.0, 66.6, 63.5]
+    for i, v in enumerate(vals):
+        se.evaluate({"x": v, "y": v}, candidate_id=f"ev_{i}")
+    div = se.diversity_stats()
+    assert div["clustering_detected"] is False
+    assert div["live_spread_ratio"] is not None and div["live_spread_ratio"] > 0.6
+
+    # If live proposals THEN genuinely collapse into tight tweaks (<0.45 of live_sd), clustering DOES trigger
+    for i in range(12):
+        v = 66.80 + 0.05 * (i % 3)
+        se.evaluate({"x": v, "y": v}, candidate_id=f"stalled_{i}")
+    assert se.diversity_stats()["clustering_detected"] is True

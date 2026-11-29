@@ -139,7 +139,7 @@ class ProposalContext:
     proposer_name: str | None = None
     island_velocity: float | None = None
 
-    def to_prompt_context(self, *, max_payload_chars: int = 4000) -> str:
+    def to_prompt_context(self, *, max_payload_chars: int = 24000) -> str:
         """Format a ready-to-use reflection block for LLM-based proposers.
 
         When ``hide_champion`` is ``True`` (``"explore"`` slots), the incumbent champion's
@@ -251,7 +251,7 @@ class EvolutionResult:
     slice_elites: dict[str, EliteEntry] = field(default_factory=dict)
 
 
-def _render_payload(payload: Any, *, max_chars: int = 4000) -> str:
+def _render_payload(payload: Any, *, max_chars: int = 24000) -> str:
     if isinstance(payload, str):
         txt = payload
     else:
@@ -403,7 +403,7 @@ class SpecEvolve:
         meta_guidance_fn: Callable[[EvolutionResult, list[dict[str, Any]]], str | None] | None = None,
         meta_guidance_cooldown: int = 3,
         explore_fraction: float = 0.25,
-        clustered_explore_fraction: float = 0.75,
+        clustered_explore_fraction: float = 0.50,
         velocity_beta: float = 0.70,
         ucb_c: float = 1.2,
         proposer_costs: Mapping[str, float] | None = None,
