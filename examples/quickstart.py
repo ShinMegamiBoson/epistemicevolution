@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 
-from speceval import AdaptiveVOIPolicy, Probe, ProbeOutput, SpecEval, ThresholdSpec
+from specevolve import AdaptiveVOIPolicy, Probe, ProbeOutput, SpecEval, ThresholdSpec
 
 
 def main() -> None:

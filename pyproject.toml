@@ -3,23 +3,23 @@ requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "speceval"
-version = "0.9.1"
-description = "Speculative evaluation cascades: adaptive test ordering, Studentized LOO conformal early-exit, and zero-overhead IRT benchmark sharding."
+name = "specevolve"
+version = "0.10.0"
+description = "Zero-dependency evolutionary optimization powered by speculative conformal evaluation cascades (SpecEvolve + standalone SpecEval)."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "ShinMegamiBoson" }]
 requires-python = ">=3.10"
 keywords = [
-    "evaluation",
-    "cascade",
-    "conformal-prediction",
-    "active-feature-acquisition",
     "evolutionary-optimization",
+    "speculative-evaluation",
+    "conformal-prediction",
+    "map-elites",
+    "pareto-optimization",
+    "cascade",
     "hyperparameter-optimization",
     "llm-evaluation",
-    "speculative-evaluation",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -35,9 +35,9 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/ShinMegamiBoson/speceval"
-Repository = "https://github.com/ShinMegamiBoson/speceval"
-Issues = "https://github.com/ShinMegamiBoson/speceval/issues"
+Homepage = "https://github.com/ShinMegamiBoson/specevolve"
+Repository = "https://github.com/ShinMegamiBoson/specevolve"
+Issues = "https://github.com/ShinMegamiBoson/specevolve/issues"
 
 [project.optional-dependencies]
 dev = [

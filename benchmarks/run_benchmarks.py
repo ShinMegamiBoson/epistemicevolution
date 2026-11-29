@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import random
 
-from speceval import (
+from specevolve import (
     AdaptiveShardSplitter,
     AdaptiveVOIPolicy,
     AlwaysFullPolicy,

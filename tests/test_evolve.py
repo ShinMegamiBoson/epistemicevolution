@@ -572,3 +572,20 @@ def test_prompt_context_preserves_full_algorithm_and_default_clustering_keeps_ni
     roles_clustered = evo._plan_roles(4, clustered=True)
     assert roles_clustered.count("explore") == 2
     assert "exploit" in roles_clustered and "niche" in roles_clustered
+
+
+def test_specevolve_primary_and_speceval_compat_alias() -> None:
+    """``specevolve`` is the primary package and ``speceval`` remains an exact compatibility alias."""
+    import speceval.evolve as speceval_evolve
+
+    import speceval
+    import specevolve
+    import specevolve.evolve as specevolve_evolve
+
+    assert specevolve.SpecEvolve is speceval.SpecEvolve
+    assert specevolve.SpecEval is speceval.SpecEval
+    assert specevolve.__version__ == speceval.__version__ == "0.10.0"
+    assert specevolve_evolve is speceval_evolve
+    assert specevolve_evolve._shingle_jaccard is speceval_evolve._shingle_jaccard
+    for name in specevolve.__all__:
+        assert getattr(speceval, name) is getattr(specevolve, name)

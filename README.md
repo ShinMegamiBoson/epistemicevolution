@@ -1,105 +1,116 @@
-# SpecEval
+# SpecEvolve
 
-SpecEval cuts candidate evaluation cost roughly in half during hyperparameter search, evolutionary optimization, and LLM benchmarking while keeping the winning candidates intact. Across the three shipped benchmarks, it cuts evaluation compute by 47.2% to 58.0% (a 1.90× to 2.38× speedup). It finds the #1 candidate on every benchmark with a 0.000 empirical false-negative rate. The library is pure Python (`>=3.10`) with zero external dependencies, so it drops directly into remote GPU workers, CI pipelines, and optimization loops.
+**Zero-dependency evolutionary optimization powered by speculative conformal evaluation cascades (`SpecEvolve`), also usable as a standalone adaptive evaluator (`SpecEval`) under any external optimizer.**
 
-## Why candidate evaluation wastes compute
+Evolutionary and hyperparameter search loops spend most of their compute scoring weak candidates that cannot beat the current frontier. `SpecEvolve` couples a high-diversity evolutionary optimizer (MAP-Elites niches, per-slice specialist islands, Pareto complementary crossover, and anti-clustering) with `SpecEval`, a calibrated speculative evaluation cascade that runs cheap probes or early benchmark shards first and stops weak candidates early only when an empirically calibrated upper confidence bound falls below the frontier threshold.
 
-Optimization loops spend most of their compute scoring weak candidates that cannot beat the current best results. In LLM evolution, hyperparameter search, and multi-benchmark evaluation, one full evaluation can take minutes on a GPU while a cheap diagnostic probe finishes in seconds.
+On a 400-stream multi-modal lossless data compression showdown (3,000 seconds of evaluation CPU per optimizer), `SpecEvolve` cut per-candidate evaluation CPU by **3.41× overall** (**4.08×** post-warmup) and streams by **4.00× overall** (**5.28×** post-warmup) with **0 / 168 (0.00%)** missed top-4 candidates under a 100% ground-truth oracle audit, evaluated **4.6× to 6.9×** more candidates than rival optimizers, and was the **only** system to surpass `lzma -6` (`75.0 / 100`) on 400 sealed holdout streams (**76.37 / 100**). Across four full live-evolution showdowns, `SpecEvolve` has **0 / 261 (0.00%)** oracle-verified missed top-4 exits versus **5 / 41 (12.2%)** for uncalibrated minibatch filtering (which killed two #1 winners).
 
-Running every test on every candidate wastes that time. Hand-written early-exit rules fail in the opposite way. They force one fixed probe order onto every candidate family, assume a simple linear map from cheap signals to final scores, and silently throw away unusual breakthroughs that look weak on a single proxy.
+The library is pure Python (`>=3.10`) with zero runtime dependencies, so it drops directly into remote GPU workers, CI pipelines, and LLM-driven code or prompt evolution loops.
 
-SpecEval brings the draft-then-verify idea of speculative decoding to candidate evaluation. It runs cheap, noisy draft probes first and computes an empirically calibrated upper confidence bound on each candidate's final score. A candidate stops early only when its optimistic upper bound still falls below the frontier threshold. Any candidate whose upper bound can still clear the frontier proceeds to full evaluation.
+---
 
-## Three ways naive early-exit fails and how SpecEval prevents each
+## Live Showdown: 400-Stream Multi-Modal Lossless Data Compression
 
-### 1. Candidate families fail in opposite ways, so SpecEval learns probe order per context
+To test end-to-end evolutionary search on a hard, non-saturating engineering task, four optimizers evolved pure Python + NumPy lossless data compressors from scratch (no prebuilt compression libraries such as `zlib`, `bz2`, `lzma`, `zstd`, or `lz4`) with strict bit-exact round-trip verification. Every optimizer shared the exact same code-proposing LLM, the same Generation-0 starter archive (best score `39.58 / 100`), the same 400 development streams and 400 sealed holdout streams (128 KB each across 8 data modalities, normalized so `lzma -6` parity = `75.0 / 100`), and a `3,000`-second evaluation CPU budget.
 
-Suppose an evolutionary loop searches two candidate families. Aggressive candidates fail through KL divergence on `probe_a`, while conservative candidates stall on loss in `probe_b`. Any fixed test order runs the wrong cheap probe first on half the stream. In Benchmark 1 below, running `probe_b` before `probe_a` saves only 6.7% of compute and misses 4.6% of above-threshold candidates.
+`SpecEvolve` stratified the 400 development streams into three zero-overhead causal Item Response Theory (IRT) shards (`16` → `48` → `336` streams = exact 400-stream score on surviving candidates). Every single early exit across every arm was audited after the run on all 400 streams against the ground-truth oracle.
 
-`AdaptiveVOIPolicy` tracks how often each probe catches duds within each candidate family (`context`). It estimates how much each remaining probe will cut leave-one-out prediction error per unit of runtime cost, then picks the probe with the highest expected net savings. After warmup, it automatically runs `probe_a` first for aggressive candidates and `probe_b` first for conservative ones. That cuts total evaluation cost by 49.5% (1.98× speedup) with 100% Top-5 recall and a 0.000 empirical false-negative rate.
+![SpecEvolve 400-Stream Multi-Modal Data Compressor Showdown](docs/codec_showdown.png)
 
-### 2. External proxies tax winning candidates, so SpecEval splits benchmarks into zero-overhead shards
+| Optimizer | Sealed Holdout Score (out of 100) | Dev Score (out of 100) | Valid Candidates | Eval CPU Used (s) | Oracle-Verified CPU Speedup | Stream Speedup (Overall / Post-Ramp) | CPU Time to Reach 74.0 (s) | Oracle Missed Top-4 (of Early Exits) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`SpecEvolve` (Conformal Cascade)** | **76.37** | **76.37** | **215** | **2,228**\* | **3.41×** (70.7% saved) | **4.00× / 5.28×** | **751** | **0 / 168 (0.0%)** |
+| `GEPA-Curator` (Uncalibrated Minibatch) | 74.28 | 74.28 | 47 | 3,076 | 1.10× (9.2% saved) | 1.11× | 2,243 | 1 / 5 (20.0%) |
+| `AdaEvolve` (Full 400-Stream Eval) | 73.91 | 73.91 | 39 | 3,013 | 1.00× | 1.00× | Never | 0 / 0 |
+| `OpenEvolve` (Full 400-Stream Eval) | 73.67 | 73.67 | 31 | 3,055 | 1.00× | 1.00× | Never | 0 / 0 |
 
-An external cheap probe adds extra work to every candidate that survives to full evaluation. When the full benchmark averages over individual test items or cross-validation folds, `AdaptiveShardSplitter` splits those items into sequential additive shards (`shard_1`, `shard_2`, `shard_rest`). It orders items using Item Response Theory (IRT), which ranks items by corrected item-total discrimination, orthogonal residual diversity, and optional per-item runtime cost.
+\* `SpecEvolve` hit its per-arm LLM API spend cap (`$6.00`) with `772` seconds of evaluation CPU budget still unspent. Even after stopping early on API budget, it led every full-CPU rival by `+2.09` to `+2.70` points on sealed holdout (`-0.002` development-to-holdout overfitting gap). Post-warmup (`gen >= 9`), `SpecEvolve` achieved **4.08×** oracle-verified CPU speedup (`75.5%` saved) and exited **168 / 168** pruned candidates right after the 16-stream first stage (`4%` of full cost).
 
-Once a candidate finishes the first shard, SpecEval predicts only the unobserved remainder of the benchmark and adds the exact score already measured on completed shards with zero shrinkage. Weak candidates exit after the first shard. Accepted candidates finish the remaining shards and recover the exact full-benchmark score with zero redundant evaluations. On a 64-item benchmark (Benchmark 2), causal IRT sharding saves 47.2% of evaluation cost (1.90× speedup) with 1.00 Top-5 recall and 0.000 false negatives, compared to 20.5% saved and 0.60 Top-5 recall for naive sequential sharding.
+`SpecEvolve` crossed `74.0` in **751s** (`2.99×` faster than `GEPA-Curator`), surpassed `lzma -6` (`75.0`) at **1,076s** via a per-modality specialist niche, and peaked at **76.37** at **1,566s** through a complementary crossover that merged repeat-distance LZ77, Order-1 range Asymmetric Numeral Systems (rANS), and modality-specific audio/telemetry coders—beating `lzma -6` on 5 of 8 sealed holdout modalities (Financial Ticks `83.1`, 16-bit Audio `81.1`, Categorical Events `80.7`, 2D Images `80.4`, Sparse Tensors `79.8`).
 
-### 3. Unusual breakthroughs fool simple proxies, so SpecEval widens bounds under leverage and audits exits
+### Cumulative 100% Oracle Audit Across Four Live Evolution Showdowns
 
-Early-exit systems fail most dangerously when an out-of-distribution breakthrough arrives late in a run. In Benchmark 3, the #1 candidate appears at step 75 with an unusual proxy value. Both a fixed cascade and an unguarded adaptive cascade prune that winner early and drop Top-3 recall to 0.67.
+Across four distinct live evolutionary benchmarks where every early-exited candidate was re-evaluated on the full ground-truth suite afterward, `SpecEvolve`'s conformal calibration produced zero missed frontier candidates while uncalibrated minibatch filtering dropped 12.2% of its exits from the true top-4 (including two #1 winners):
 
-SpecEval computes exact analytical Sherman-Morrison leave-one-out residuals and scales each prediction interval by its Mahalanobis leverage, which measures how far a candidate's probe scores sit from previously seen data. Candidates with extreme standardized inputs ($|z| > 4.0$) or unseen contexts cannot be pruned by an indirect proxy. In addition, a configurable random fraction (`audit_rate`) of would-be early exits runs to full completion with Horvitz-Thompson importance weighting, which removes selection bias from the calibration set and exposes surrogate blind spots live. On Benchmark 3, those guards preserve the #1 breakthrough and 1.00 Top-3 recall at 0.000 false negatives while still saving 58.0% of evaluation cost (2.38× speedup).
+| Live Evolution Showdown | `SpecEvolve` Oracle Missed Top-4 | `SpecEvolve` Eval Speedup | `GEPA-Curator` Oracle Missed Top-4 |
+|---|---:|---:|---:|
+| Black-Box Function Optimization (BBOB, 5 min) | **0 / 8 (0.0%)** | 1.20× items | 2 / 6 (33.3%, incl. #1 killed) |
+| Tabular Machine Learning (5 real datasets) | **0 / 2 (0.0%)** | 1.04× items (#1 on 5/5 datasets) | 2 / 11 (18.2%, incl. #1 killed) |
+| Vehicle Routing (200-instance CVRP) | **0 / 83 (0.0%)** | 3.99× items / 3.73× CPU | 0 / 19 (0.0%) |
+| Multi-Modal Data Compression (400 streams) | **0 / 168 (0.0%)** | 4.00× items / 3.41× CPU (#1 overall) | 1 / 5 (20.0%) |
+| **Cumulative Total** | **0 / 261 (0.00%, 0 missed #1)** | — | **5 / 41 (12.2%, 2 missed #1)** |
 
-## Measured results across benchmarks, real traces, and stress suites
+---
 
-Run `python benchmarks/run_benchmarks.py` to reproduce all three regimes locally.
+## Install
 
-| Benchmark | Policy | Speedup | Cost Saved | Top-1 Found | Top-K Recall | Empirical FNR |
-|---|---|---:|---:|:---:|---:|---:|
-| **1. Context-flipping failure modes** (`n=120`) | `AlwaysFullPolicy` | `1.00x` | `0.0%` | Yes | `1.00` | — |
-| | `FixedCascade (A -> B)` | `1.42x` | `29.5%` | Yes | `1.00` | `0.000` |
-| | `FixedCascade (B -> A)` | `1.07x` | `6.7%` | Yes | `1.00` | `0.046` |
-| | **`AdaptiveVOIPolicy`** | **`1.98x`** | **`49.5%`** | **Yes** | **`1.00`** | **`0.000`** |
-| **2. Zero-overhead 64-item sharding** (`n=100`, causal IRT) | `AlwaysFullPolicy` | `1.00x` | `0.0%` | Yes | `1.00` | — |
-| | `AdaptiveVOI (naive order)` | `1.26x` | `20.5%` | Yes | `0.60` | `0.095` |
-| | **`AdaptiveVOI (causal IRT)`** | **`1.90x`** | **`47.2%`** | **Yes** | **`1.00`** | **`0.000`** |
-| **3. OOD breakthrough survival** (`n=100`, OOD top-1 at `i=75`) | `FixedCascade (no OOD guard)` | `2.94x` | `66.0%` | **No** | `0.67` | `0.056` |
-| | `AdaptiveVOI (no leverage / ctx guard)` | `2.94x` | `66.0%` | **No** | `0.67` | `0.056` |
-| | **`AdaptiveVOI (full guard)`** | **`2.38x`** | **`58.0%`** | **Yes** | **`1.00`** | **`0.000`** |
-
-To test generalization beyond synthetic benchmarks, SpecEval was replayed chronologically on 33 non-synthetic evaluation runs. Twelve are multi-fidelity hyperparameter and 5-fold cross-validation sharding runs on real `scikit-learn` datasets (`digits`, `breast_cancer`, `wine`, and `diabetes` across neural nets, trees, SVMs, linear models, and KNN). Twenty-one are real production optimization traces, including short 15-to-40-candidate runs where warmup occupies most of the budget. We also tested 200 multi-regime sealed holdout episodes spanning non-monotone curves, opposing context slopes, heavy-tail outliers, abrupt distribution shifts, and high-dimensional distractor probes.
-
-| Evaluation Suite | Episodes | Mean Cost Saved | Top-1 Found | Top-K Recall | Excess FNR above $\alpha$ |
-|---|---:|---:|---:|---:|---:|
-| Real `scikit-learn` multi-fidelity HPO and CV sharding (`conformal`) | `12` | `25.8%` | `100.0%` | `0.983` | `0.0023` |
-| Real production optimization traces (`conformal`, incl. warmup) | `21` | `1.7%` | `100.0%` | `1.000` | `0.0001` |
-| Pooled real non-synthetic tasks (`conformal`) | `33` | `10.5%` | `100.0%` | `0.994` | `0.0009` |
-| Pooled real non-synthetic tasks (`expected_value`, `ev_ratio=0.25`) | `33` | `13.7%` | `100.0%` | `0.960` | `0.0070` |
-| Multi-regime sealed holdout stress tests | `200` | `38.2%` | `98.0%` | `0.959` | `0.0240` |
-
-Across all 33 real non-synthetic runs, SpecEval kept 100.0% Top-1 recovery under both default `conformal` (0.994 Top-K recall) and opt-in `expected_value` (`ev_ratio=0.25`, which more than doubles savings on tight production optimization traces from 1.7% to 4.0% at 0.74% FNR and lifts `scikit-learn` HPO savings from 25.8% to 30.8%).
-
-### Multi-hop RAG flagship demo (MuSiQue + HotpotQA, 120 real pipelines)
-
-To evaluate SpecEval on an expensive real-world LLM evaluation loop, we built an open-corpus multi-hop RAG benchmark over 12,576 Wikipedia passages (`500` DEV + `500` strictly sealed disjoint-title HOLDOUT questions split evenly between 2–4 hop MuSiQue and 2-hop HotpotQA, scored by a cross-vendor LLM judge). SpecEval cascades a `$0` local all-hop retrieval proxy into three zero-overhead causal IRT shards (`50` → `100` → `350` questions).
-
-![SpecEval Multi-Hop RAG Flagship Demo](docs/rag_flagship_demo.png)
-
-Across 25 randomized causal orderings of 120 real RAG pipelines (`16` warmup → `104` test pipelines = `52,000` full LLM question evaluations per order, $\alpha = 0.05$):
-
-| Policy | Mean DEV Qs Used | Speedup (95% CI) | LLM Cost Saved | Top-1 Recovery | Top-5 Recall | Exit FNR |
-|---|---:|---:|---:|---:|---:|---:|
-| `AlwaysFull (500-Q)` | `52,000` | `1.00x` | `0.0%` | `100.0%` | `100.0%` | `0.00%` |
-| `Fixed Shard-50 Gate (s1 >= best-4%)` | `32,380` | `1.62x [1.49, 2.02]` | `37.7%` | `100.0%` | `100.0%` | `0.00%` |
-| **`SpecEval (IRT Shards Only, zero proxy)`** | **`19,536`** | **`2.74x [2.02, 3.59]`** | **`62.4%`** | **`100.0%`** | `91.2%` | **`0.67%`** |
-| **`SpecEval (Proxy + IRT, Conformal)`** | **`16,958`** | **`3.14x [2.37, 4.07]`** | **`67.4%`** | **`96.0%`** | **`92.0%`** | **`0.70%`** |
-| `Fixed Recall Gate (recall >= best-6%)` | `16,420` | `3.18x [2.94, 3.57]` | `68.4%` | `100.0%` | `100.0%` | `2.31%` |
-| **`SpecEval (Proxy + IRT, Expected-Value)`** | **`14,542`** | **`3.69x [2.69, 4.91]`** | **`72.0%`** | **`96.0%`** | `88.8%` | **`1.85%`** |
-| `Successive Halving (50->150->500, eta=3)` | `12,450` | `4.18x [4.18, 4.18]` | `76.1%` | **88.0%** | **81.6%** | `0.99%` |
-
-In equal-budget live LLM evolution (`12,000` DEV question evaluations per arm), `SpecEval Conformal (500-Q)` won sealed 500-Q holdout accuracy at **65.6%** (`+9.4` pp over Gen-0, `-1.0` pp overfitting gap, `0/1` oracle FNR), while shrinking the benchmark to 100 questions (`Shrunk-100`) drove 73.0% DEV accuracy down to 63.2% on sealed holdout (`+9.8` pp overfitting gap). Pairing `exit_mode="expected_value"` with MAP-Elites anti-clustering increased live-evolution early exits 5× and cost saved 6× (`1.20x` / `16.5%` saved) with `0/5` (`0.0%`) ground-truth oracle FNR.
-
-## Install and quickstart
-
-Install directly from GitHub with no third-party dependencies.
+Install directly from GitHub with zero third-party runtime dependencies:
 
 ```bash
-pip install git+https://github.com/ShinMegamiBoson/speceval.git
+pip install git+https://github.com/ShinMegamiBoson/specevolve.git
 ```
 
-For local development and unit tests, clone the repository and run `pytest`.
+For local development and unit tests:
 
 ```bash
-git clone https://github.com/ShinMegamiBoson/speceval.git
-cd speceval
+git clone https://github.com/ShinMegamiBoson/specevolve.git
+cd specevolve
 pip install -e ".[dev]"
 pytest
 ```
 
-The snippet below defines two cheap probes (`probe_kl` and `probe_nll`), one expensive target (`full_eval`), and a `top_k=5` frontier threshold at nominal error rate $\alpha = 0.05$. When a candidate exits early, `format_asi` formats the cheap probe values as actionable side information (ASI) so reflective LLM optimizers still learn why the candidate failed.
+> **Upgrading from `speceval`?** `specevolve` ships a full `speceval` compatibility alias (`import speceval` and `from speceval import SpecEval, SpecEvolve` resolve to the exact same objects), so existing code continues working unchanged.
+
+---
+
+## Two Ways to Use It
+
+1. **Primary mode — `SpecEvolve` (full evolutionary optimizer + speculative cascade):** Use `SpecEvolve` when you want an end-to-end, LLM-agnostic evolutionary loop that maximizes diversity and evaluation speedup together.
+2. **Alternative mode — `SpecEval` (standalone speculative evaluator):** Use `SpecEval` when you already have an outer optimizer (GEPA, AlphaEvolve, OpenEvolve, Optuna, DSPy, or a custom sweep) and want calibrated early exits, zero-overhead benchmark sharding, and partial diagnostic feedback underneath it.
+
+### Way 1: Evolutionary Optimization with `SpecEvolve`
+
+Speculative evaluation delivers its largest speedups when proposals span genuinely different ideas: failed swings exit cleanly at a fraction of full evaluation cost, freeing compute to run more generations and discover breakthroughs. `SpecEvolve` pairs `SpecEval` with a zero-dependency diversity-preserving evolutionary loop:
+
+- **Role-balanced MAP-Elites and anti-clustering:** Each generation allocates explicit `exploit`, `niche`, `crossover`, and clean-slate `explore` slots (hiding the incumbent champion's payload on `explore` slots so reflective LLMs cannot clone it), tracks per-context and per-probe specialist elites automatically, and escalates exploration whenever `diversity_stats()["clustering_detected"]` fires.
+- **Per-slice specialist islands and Pareto complementary crossover:** Tracks independent per-slice / per-regime specialist elites (`slice_scores_fn` / `ProbeOutput.meta["slice_scores"]`, exposed on `result.slice_elites`) routed via upper-confidence-bound bandits (UCB1) alongside per-item and multi-objective Pareto fronts, pairing the overall leader with the specialist that solves the most cases the leader failed (`ctx.complementary_items`).
+- **Failure-slice reflection and component-focused mutation:** Formats early-exit diagnostics, concrete failing traces (`failure_traces_fn` / `ProbeOutput.meta["failure_traces"]`), and lowest-scoring items (`ctx.worst_items`) directly inside `ctx.to_prompt_context()`, and rotates `ctx.focus_component` across mutation slots for multi-component dictionary payloads.
+- **Zero-cost novelty filtering and improvement-velocity adaptation:** Rejects near-clones against both the archive and earlier candidates in the same batch before spending any evaluation compute via pure-Python unigram/bigram Jaccard similarity (`max_similarity=0.88`, or custom `similarity_fn`), tracks Adam-style global and per-island improvement velocity, supports multi-model proposer routing (`{"fast": ..., "deep": ...}`) via cost-normalized UCB1, and accepts an optional `meta_guidance_fn` for strategic pivots on stall.
+- **Crash-safe resumable journaling and distributed `ask` / `tell`:** Append-only JSONL `journal_path` (plus companion `SpecEval` ledger) restores cleanly across restarts, `timeout_s` and `cost_budget` enforce hard stops, `catch_exceptions=True` converts proposer/evaluator crashes into reflective feedback, and sans-I/O `ask()` / `tell()` supports any external scheduler.
 
 ```python
-from speceval import AdaptiveVOIPolicy, Probe, ProbeOutput, SpecEval, ThresholdSpec
+from specevolve import Candidate, Probe, ProbeOutput, ProposalContext, SpecEvolve, ThresholdSpec
+
+def propose(ctx: ProposalContext) -> Candidate:
+    # Ready-to-use prompt block (hides #1 payload on "explore" slots, injects SpecEval
+    # early-exit diagnostics, Diversity Alerts, parent failure traces, and focus_component)
+    prompt = ctx.to_prompt_context()
+    code, family = call_your_llm_or_mutator(prompt)
+    return Candidate(payload=code, context=family)
+
+evo = SpecEvolve(
+    probes,                             # or pass a pre-configured SpecEval instance
+    seeds=[Candidate(baseline_code, context="baseline")],
+    batch_size=4,
+    threshold=ThresholdSpec(mode="top_k", top_k=5),
+    score_bounds=(0.0, 100.0),
+    journal_path="runs/evolve.jsonl",   # crash-safe resume across restarts
+)
+result = evo.run(propose, generations=20, cost_budget=500.0, timeout_s=3600, max_workers=4)
+print(result.best_result.score, result.eval_stats["speedup_x"], len(result.slice_elites))
+```
+
+Run `python examples/builtin_evolution.py` to watch `SpecEvolve` escape a deceptive two-basin optimum (`67.7` → `95.0`, populating all four niches while cutting `52.4%` / `2.10×` of evaluation cost).
+
+---
+
+### Way 2: Standalone Speculative Evaluation with `SpecEval`
+
+If you already have an optimizer, evaluation script, or hyperparameter sweep, import `SpecEval` directly and wrap your probes. `SpecEval` brings the draft-then-verify idea of speculative decoding to candidate evaluation: it runs cheap probes first, computes an empirically calibrated upper confidence bound on the final score, and exits early only when that optimistic upper bound still falls below the frontier threshold. When a candidate exits early, `format_asi` summarizes the cheap probe signals as actionable side information (ASI) so reflective optimizers still learn why it failed.
+
+```python
+from specevolve import AdaptiveVOIPolicy, Probe, ProbeOutput, SpecEval, ThresholdSpec
 
 probes = [
     Probe("probe_kl", fn=lambda c, _: ProbeOutput({"probe_kl": -c["kl"]}, cost=2.0), cost_prior=2.0),
@@ -122,12 +133,12 @@ if res.exited_early:
     print(se.format_asi(res))
 ```
 
-## Run zero-overhead shards on remote GPU workers
+#### Zero-overhead benchmark sharding on remote GPU workers (sans-I/O)
 
-Distributed schedulers such as Modal, Ray, Slurm, and Celery work best when the evaluation controller does not serialize Python closures. Step through each candidate with the sans-I/O `start`, `next_action`, `record_probe`, and `finish` methods. Setting `shard_weight` on each split stage tells SpecEval that the stages sum to the exact full benchmark score.
+Distributed schedulers such as Modal, Ray, Slurm, and Celery work best without serializing Python closures. Step through each candidate with `start`, `next_action`, `record_probe`, and `finish`. Setting `shard_weight` tells `SpecEval` that sequential shards sum to the exact full benchmark score with zero redundant evaluations on surviving candidates.
 
 ```python
-from speceval import AdaptiveShardSplitter, Probe, SpecEval
+from specevolve import AdaptiveShardSplitter, Probe, SpecEval
 
 # Fit causal item ordering on warmup item-level outcomes (shape: n_warmup x 64).
 # Pass optional groups=regime_labels to stratify every regime proportionally across early shards.
@@ -154,98 +165,87 @@ while True:
 result = se.finish(sess)
 ```
 
-## Co-evolve new cheap probes mid-run
+#### Mid-run probe co-evolution and expected-value exits
 
-When existing cheap probes fail to spot a failure mode, a reflective optimizer can inspect the largest surrogate errors, synthesize a new cheap probe, and register it mid-run. By default, `backfill_probe` marks backfilled historical rows as in-sample so newly proposed probes cannot trigger early exits until genuine out-of-sample trials earn conformal coverage.
+- **Co-evolve new cheap probes mid-run:** Inspect surrogate blind spots with `se.surrogate_blindspots(top_k=5)`, register a synthesized cheap probe with `se.register_probe(probe, trial_budget=8)`, backfill historical candidates safely with `se.backfill_probe(...)` (marked in-sample by default so new probes must earn out-of-sample conformal coverage before pruning), and retire weak probes via `se.retire_probe(...)`.
+- **Cost-aware expected-value exits:** Default `exit_mode="conformal"` enforces a strict finite-sample upper confidence bound (`UCB < tau`). Opt into `exit_mode="expected_value"` (e.g., `ev_ratio=0.25`) to compute distribution-free conformal expected improvement per unit of remaining cost $\widehat{\text{EI}}(x;\tau) / C_{\text{rem}}(x)$ and prune tightly clustered near-frontier variants whose expected upside does not justify remaining evaluation cost. Call `se.diversity_stats()` to detect when proposals collapse in spread without improving the frontier.
 
-```python
-blindspots = se.surrogate_blindspots(top_k=5)
-se.register_probe(Probe("repetition_risk", fn=score_repetition, cost_prior=1.2), trial_budget=8)
-se.backfill_probe("repetition_risk", archived_scores_by_id)
+---
 
-print(se.probe_leaderboard())
-se.retire_probe("weak_proxy")
-```
+## Three Ways Naive Early-Exit Fails and How SpecEval Prevents Each
 
-## Built-in diversity-aware evolution loop (`SpecEvolve`)
+### 1. Candidate families fail in opposite ways → learned probe order per context
 
-SpecEval runs in **either mode**:
+Aggressive candidates may fail through KL divergence on `probe_a`, while conservative candidates stall on loss in `probe_b`. Any fixed probe order runs the wrong cheap test first on half the stream. `AdaptiveVOIPolicy` tracks how often each probe catches duds within each candidate family (`context`), estimates how much each remaining probe cuts leave-one-out prediction error per unit of runtime cost, and runs the probe with the highest expected net savings first.
 
-1. **Standalone evaluator (`SpecEval`):** drop it underneath any existing optimizer (GEPA, AlphaEvolve, OpenEvolve, Optuna, DSPy, or a custom sweep).
-2. **Built-in evolutionary loop (`SpecEvolve`):** because SpecEval delivers its highest speedups when proposals span genuinely diverse ideas — cheaply pruning failed swings while protecting unusual breakthroughs — `SpecEvolve` couples SpecEval directly with a zero-dependency **MAP-Elites + anti-clustering** loop.
+### 2. External proxies tax winning candidates → zero-overhead causal IRT shards
 
-Each generation allocates explicit **exploit**, **niche**, **crossover**, and clean-slate **explore** slots (intentionally hiding the incumbent champion's payload on explore slots so reflective LLMs cannot clone it), tracks per-context and per-probe specialist elites automatically, rejects duplicate clones at zero evaluation cost, and escalates explore slots automatically whenever `se.diversity_stats()["clustering_detected"]` fires. It also incorporates four battle-tested mechanisms from GEPA and Optuna without adding external dependencies:
+An external cheap proxy adds extra work to every candidate that survives to full evaluation. When the full benchmark averages over individual test items or cross-validation folds, `AdaptiveShardSplitter` splits those items into sequential additive shards (`shard_1`, `shard_2`, `shard_rest`) ranked by Item Response Theory (IRT) corrected item-total discrimination, orthogonal residual diversity, optional regime stratification (`groups`), and optional per-item runtime cost. Once a candidate completes the first shard, `SpecEval` predicts only the unobserved remainder and adds the exact score already measured on completed shards with zero shrinkage.
 
-- **Per-item and multi-objective Pareto selection + complementary crossover (GEPA):** Tracks non-dominated per-item winners (`item_scores` / `item_scores_fn`) or multi-objective fronts (`objectives_fn`), samples Pareto specialists proportionally to coverage, and pairs `#1` with the Pareto candidate that solves the most items `#1` failed (`ctx.complementary_items`).
-- **Targeted failure-slice reflection & component-focused mutation (GEPA):** Surfaces concrete failing examples (`failure_traces_fn` / `ProbeOutput.meta["failure_traces"]`) and lowest-scoring items (`ctx.worst_items`) inside `ctx.to_prompt_context()`, and cycles `ctx.focus_component` across mutation slots for multi-component `dict` payloads.
-- **Near-duplicate novelty rejection & intra-batch diversity curation (ShinkaEvolve / GEPA-Curator):** Rejects near-clones against both the archive and earlier candidates in the same batch at `$0` eval cost via pure-Python unigram/bigram shingle Jaccard (`max_similarity=0.88`, or custom `similarity_fn`), plus an optional `curate_batch_fn` batch filter.
-- **Improvement-velocity adaptation, per-slice specialist islands, UCB1 bandits & meta-guidance (AdaEvolve / ShinkaEvolve):** Tracks an Adam-style global and per-island (`ctx.island_velocity`) improvement-velocity EMA to ramp exploration while keeping `exploit` + `niche` protected during mild cooling, maintains independent per-slice/per-regime specialist islands (`slice_scores_fn` / `ProbeOutput.meta["slice_scores"]`, exposed on `result.slice_elites`) routed via UCB1 alongside GEPA Pareto, routes multi-model proposer dicts (`{"fast": ..., "deep": ...}`) via cost-normalized UCB1, and triggers optional `meta_guidance_fn(summary, blindspots)` strategic pivots on stall.
-- **Crash-safe resumable journaling, wall-clock timeouts & exception guards (Optuna):** Append-only JSONL `journal_path` (plus companion `SpecEval` ledger) restores seamlessly across restarts, `timeout_s` caps wall-clock runtime alongside `cost_budget`, and `catch_exceptions=True` turns proposer/eval crashes into reflective error feedback instead of aborting long runs.
+### 3. Unusual breakthroughs fool simple proxies → Studentized leverage bounds and unbiased audits
 
-Supports both integrated (`run` / `step` with `max_workers`) and sans-I/O distributed (`ask` / `tell`) execution, with zero LLM SDK dependencies.
+Hand-written early-exit rules fail most dangerously when an out-of-distribution (OOD) breakthrough arrives late in a run. `SpecEval` computes exact analytical Sherman-Morrison leave-one-out residuals and scales each prediction interval by its Mahalanobis leverage, refusing to prune candidates with extreme standardized inputs ($|z| > 4.0$) or unseen contexts via indirect proxies. A configurable random fraction (`audit_rate`) of would-be early exits runs to full completion with Horvitz-Thompson importance weighting, removing selection bias from the calibration set and exposing surrogate blind spots live.
 
-```python
-from speceval import Candidate, ProposalContext, SpecEvolve, ThresholdSpec
+---
 
-def propose(ctx: ProposalContext) -> Candidate:
-    # Ready-to-use prompt block (hides #1 payload on "explore" slots, injects SpecEval
-    # early-exit ASI, Diversity Alerts, parent failure traces, and focus_component)
-    prompt = ctx.to_prompt_context()
-    code, family = call_your_llm_or_mutator(prompt)
-    return Candidate(payload=code, context=family)
+## Additional Verified Benchmarks and Real-Trace Suites
 
-evo = SpecEvolve(
-    probes,                          # or pass a pre-configured SpecEval instance
-    seeds=[Candidate(baseline_code, context="baseline")],
-    batch_size=4,
-    threshold=ThresholdSpec(mode="top_k", top_k=5),
-    score_bounds=(0.0, 100.0),
-    journal_path="runs/evolve.jsonl",  # crash-safe resume across restarts
-)
-result = evo.run(propose, generations=20, cost_budget=500.0, timeout_s=3600, max_workers=4)
-print(result.best_result.score, result.eval_stats["speedup_x"], len(result.pareto_front))
-```
+### Multi-hop RAG flagship benchmark (MuSiQue + HotpotQA, 120 real pipelines)
 
-Run `python examples/builtin_evolution.py` to see `SpecEvolve` escape a deceptive local optimum (`67.7` → `95.0`, populating all 4 niches while cutting 57.5% / `2.35x` of evaluation cost).
+We built an open-corpus multi-hop retrieval-augmented generation (RAG) benchmark over 12,576 Wikipedia passages (`500` development + `500` strictly sealed disjoint-title holdout questions split evenly between 2–4 hop MuSiQue and 2-hop HotpotQA, scored by a cross-vendor LLM judge). `SpecEval` cascades a `$0` local all-hop retrieval proxy into three zero-overhead causal IRT shards (`50` → `100` → `350` questions).
 
-## Cost-aware expected-value exits and clustering detection
+![SpecEval Multi-Hop RAG Flagship Demo](docs/rag_flagship_demo.png)
 
-Default `exit_mode="conformal"` enforces a strict finite-sample upper confidence bound (`UCB < tau`). When an LLM optimizer generates tightly clustered near-frontier variants, conformal intervals often overlap `tau` even when expected upside is negligible compared to the remaining evaluation cost.
+Across 25 randomized causal orderings of 120 real RAG pipelines (`16` warmup → `104` test pipelines = `52,000` full LLM question evaluations per order, nominal error rate $\alpha = 0.05$):
 
-Opt into `exit_mode="expected_value"` to compute distribution-free conformal expected improvement $\widehat{\text{EI}}(x;\tau) = \mathbb{E}[\max(0, Y-\tau)\mid S,x]$ directly over the weighted Studentized leave-one-out residual distribution and prune candidates whose value per remaining unit of cost $\widehat{\text{EI}}(x;\tau) / C_{\text{rem}}(x)$ falls below `ev_ratio` times the archive baseline $\overline{\text{EI}} / C_{\text{full}}$ — naturally requiring stronger evidence to abort late than early. Call `se.diversity_stats()` (also included in `se.stats()["diversity"]` and automatically surfaced as a `Diversity Alert:` line in `se.format_asi()`) to detect when recent proposals collapse in spread without improving the frontier.
+| Policy | Mean Dev Questions Used | Speedup (95% CI) | LLM Eval Cost Saved | Top-1 Recovery | Top-5 Recall | Exit False-Negative Rate |
+|---|---:|---:|---:|---:|---:|---:|
+| `AlwaysFull` (500 questions) | 52,000 | 1.00× | 0.0% | 100.0% | 100.0% | 0.00% |
+| Fixed Shard-50 Gate (`s1 >= best - 4%`) | 32,380 | 1.62× [1.49, 2.02] | 37.7% | 100.0% | 100.0% | 0.00% |
+| **`SpecEval` (IRT Shards Only, zero proxy)** | **19,536** | **2.74× [2.02, 3.59]** | **62.4%** | **100.0%** | 91.2% | **0.67%** |
+| **`SpecEval` (Proxy + IRT, Conformal)** | **16,958** | **3.14× [2.37, 4.07]** | **67.4%** | **96.0%** | **92.0%** | **0.70%** |
+| Fixed Recall Gate (`recall >= best - 6%`) | 16,420 | 3.18× [2.94, 3.57] | 68.4% | 100.0% | 100.0% | 2.31% |
+| **`SpecEval` (Proxy + IRT, Expected-Value)** | **14,542** | **3.69× [2.69, 4.91]** | **72.0%** | **96.0%** | 88.8% | **1.85%** |
+| Successive Halving (`50 -> 150 -> 500`, `eta=3`) | 12,450 | 4.18× [4.18, 4.18] | 76.1% | 88.0% | 81.6% | 0.99% |
 
-```python
-se = SpecEval(
-    probes,
-    policy=AdaptiveVOIPolicy(
-        alpha=0.05,
-        threshold=ThresholdSpec(mode="top_k", top_k=5),
-        exit_mode="expected_value",
-        ev_ratio=0.25,
-    ),
-)
+In equal-budget live LLM evolution (`12,000` development question evaluations per arm), `SpecEval Conformal (500-Q)` won sealed 500-question holdout accuracy at **65.6%** (`+9.4` percentage points over Generation-0, `-1.0` percentage point overfitting gap, `0 / 1` oracle false-negative rate), whereas shrinking the benchmark to 100 questions pushed development accuracy to `73.0%` while dropping sealed holdout accuracy to `63.2%` (`+9.8` percentage point overfitting gap).
 
-if se.diversity_stats()["clustering_detected"]:
-    # Switch outer optimizer to MAP-Elites / niche exploration
-    ...
-```
+### Three shipped local benchmarks (`benchmarks/run_benchmarks.py`)
 
-## How the statistical engine stays calibrated and fast
+Run `python benchmarks/run_benchmarks.py` to reproduce all three evaluation regimes locally in seconds:
 
-Every component in `speceval` runs in pure Python standard library math and is chosen to generalize across unseen optimization domains without hand-tuned heuristics.
+| Benchmark | Policy | Speedup | Cost Saved | Top-1 Found | Top-K Recall | Empirical False-Negative Rate |
+|---|---|---:|---:|:---:|---:|---:|
+| **1. Context-flipping failure modes** (`n=120`) | `AlwaysFullPolicy` | 1.00× | 0.0% | Yes | 1.00 | — |
+| | `FixedCascade (A -> B)` | 1.42× | 29.5% | Yes | 1.00 | 0.000 |
+| | `FixedCascade (B -> A)` | 1.07× | 6.7% | Yes | 1.00 | 0.046 |
+| | **`AdaptiveVOIPolicy`** | **1.98×** | **49.5%** | **Yes** | **1.00** | **0.000** |
+| **2. Zero-overhead 64-item sharding** (`n=100`, causal IRT) | `AlwaysFullPolicy` | 1.00× | 0.0% | Yes | 1.00 | — |
+| | `AdaptiveVOI` (naive order) | 1.26× | 20.5% | Yes | 0.60 | 0.095 |
+| | **`AdaptiveVOI` (causal IRT)** | **1.90×** | **47.2%** | **Yes** | **1.00** | **0.000** |
+| **3. OOD breakthrough survival** (`n=100`, OOD #1 at `i=75`) | `FixedCascade` (no OOD guard) | 2.94× | 66.0% | No | 0.67 | 0.056 |
+| | `AdaptiveVOI` (no leverage / ctx guard) | 2.94× | 66.0% | No | 0.67 | 0.056 |
+| | **`AdaptiveVOI` (full guard)** | **2.38×** | **58.0%** | **Yes** | **1.00** | **0.000** |
 
-### Outlier-resistant conformal regression
+### Real non-synthetic traces and sealed holdout stress suites
 
-For each observed probe subset, `ConformalSurrogate` fits standardized Smooth Schweppe-Tukey Ridge regression with soft-log compression on extreme input spikes ($\pm 5\sigma$) for point prediction while computing leverage and OOD distance on uncompressed features. Calibration residuals remain exact and unclipped so finite-sample conformal coverage still holds when catastrophic failures appear in the archive.
+`SpecEval` was replayed chronologically across 33 non-synthetic evaluation runs (12 multi-fidelity `scikit-learn` hyperparameter and 5-fold cross-validation sharding runs plus 21 real production optimization traces) and 200 multi-regime sealed holdout stress episodes (non-monotone curves, opposing context slopes, heavy-tail outliers, abrupt distribution shifts, and high-dimensional distractor probes):
 
-### Guarded nonlinearities and bounded heteroscedasticity
+| Evaluation Suite | Episodes | Mean Cost Saved | Top-1 Found | Top-K Recall | Excess False-Negative Rate above $\alpha$ |
+|---|---:|---:|---:|---:|---:|
+| Real `scikit-learn` multi-fidelity HPO and CV sharding (`conformal`) | 12 | 25.8% | 100.0% | 0.983 | 0.0023 |
+| Real production optimization traces (`conformal`, incl. warmup) | 21 | 1.7% | 100.0% | 1.000 | 0.0001 |
+| Pooled real non-synthetic tasks (`conformal`) | 33 | 10.5% | 100.0% | 0.994 | 0.0009 |
+| Pooled real non-synthetic tasks (`expected_value`, `ev_ratio=0.25`) | 33 | 13.7% | 100.0% | 0.960 | 0.0070 |
+| Multi-regime sealed holdout stress tests | 200 | 38.2% | 98.0% | 0.959 | 0.0240 |
 
-Context intercepts, context-specific slopes, monotone `signed_log1p` transforms, interior-vertex support-clamped quadratics, anti-collinear pairwise interactions ($|r| < 0.60$), and bounded $[0, 1]$ Nyström RBF features activate only when they reduce leave-one-out MSE without widening the upper conformal quantile. Bounded targets (`score_bounds=(lo, hi)`) use a concave Bernoulli variance envelope that tightens near the score boundaries, while unbounded targets remain cleanly homoscedastic.
+---
 
-### Drift adaptation and multi-stage safety
+## How the Statistical Engine Stays Calibrated and Fast
 
-Passive Welch change-point Non-exchangeable Conformal Prediction (NexCP, Barber et al. 2023) reweights calibration residuals under upward distribution shifts, and a degrees-of-freedom guard prevents post-reset collapse on nonlinear bases. An opt-in exceedance-only Page CUSUM (`online_drift_adaptation=True`) handles explicit streaming regime flips without firing false alarms on stationary runs. Multi-stage cascades apply sequential alpha-spending (`stage_alpha_power=0.25`) to control cumulative false negatives across screening stages, and `warmup_aux_cost_cap=0.45` skips optional auxiliary probes costlier than target evaluation during warmup.
+Every component in `specevolve` runs in pure Python standard library math and is designed to generalize across unseen optimization domains without hand-tuned heuristics:
 
-### Exact caching and chronological replay before deployment
-
-Single-context deduplication, lazy normal-equation inversion, $O(d^2/2)$ triangular forward-solve leverage, and exact usable-subset and subset-fit surrogate caching keep pure-Python decision overhead sub-millisecond. Before deploying a cascade on expensive hardware, call `replay_archive` or `compare_policies` to measure exact savings, Top-K recall, and empirical false-negative rate chronologically on past logs.
+- **Outlier-resistant conformal regression:** For each observed probe subset, `ConformalSurrogate` fits standardized Smooth Schweppe-Tukey Ridge regression with soft-log compression on extreme input spikes ($\pm 5\sigma$) for point prediction while computing leverage and out-of-distribution distance on uncompressed features. Calibration residuals remain exact and unclipped so finite-sample conformal coverage holds even when catastrophic failures appear in the archive.
+- **Guarded nonlinearities and bounded heteroscedasticity:** Context intercepts, context-specific slopes, monotone `signed_log1p` transforms, interior-vertex support-clamped quadratics, anti-collinear pairwise interactions ($|r| < 0.60$), and bounded $[0, 1]$ Nyström RBF features activate only when they reduce leave-one-out MSE without widening the upper conformal quantile. Bounded targets (`score_bounds=(lo, hi)`) use a concave Bernoulli variance envelope that tightens near score boundaries, while unbounded targets stay cleanly homoscedastic.
+- **Drift adaptation and multi-stage safety:** Passive Welch change-point Non-exchangeable Conformal Prediction (NexCP, Barber et al. 2023) reweights calibration residuals under upward distribution shifts, and a degrees-of-freedom guard prevents post-reset collapse on nonlinear bases. An opt-in exceedance-only Page CUSUM (`online_drift_adaptation=True`) handles streaming regime flips without false alarms on stationary runs. Multi-stage cascades apply sequential alpha-spending (`stage_alpha_power=0.25`) to control cumulative false negatives across screening stages, and `warmup_aux_cost_cap=0.45` skips optional auxiliary probes costlier than target evaluation during warmup.
+- **Sub-millisecond caching and chronological replay:** Single-context deduplication, lazy normal-equation inversion, $O(d^2/2)$ triangular forward-solve leverage, and exact subset-fit surrogate caching keep pure-Python decision overhead sub-millisecond. Before deploying a cascade on expensive hardware, call `replay_archive` or `compare_policies` to measure exact savings, Top-K recall, and empirical false-negative rate chronologically on past logs.

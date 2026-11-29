@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import random
 
-from speceval import Candidate, Probe, ProbeOutput, ProposalContext, SpecEvolve, ThresholdSpec
+from specevolve import Candidate, Probe, ProbeOutput, ProposalContext, SpecEvolve, ThresholdSpec
 
 
 def make_probes() -> list[Probe]:

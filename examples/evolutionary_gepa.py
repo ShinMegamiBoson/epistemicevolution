@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import random
 
-from speceval import AdaptiveVOIPolicy, Probe, SpecEval, ThresholdSpec, format_batch_asi
+from specevolve import AdaptiveVOIPolicy, Probe, SpecEval, ThresholdSpec, format_batch_asi
 
 
 def run_remote_probe(probe_name: str, cand: dict[str, float]) -> tuple[float, float]:

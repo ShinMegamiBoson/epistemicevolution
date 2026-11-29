@@ -1,13 +1,49 @@
-"""SpecEval: Speculative evaluation cascades with adaptive test ordering and conformal early exit."""
+"""Backward-compatible alias package for ``specevolve`` (standalone ``SpecEval`` API)."""
 
-from .asi import format_asi, format_batch_asi
-from .conformal import ConformalSurrogate, PredictionInterval
-from .engine import EvalSession, SpecEval
-from .evolve import Candidate, EliteEntry, EvolutionResult, ProposalContext, SpecEvolve
-from .policy import AdaptiveVOIPolicy, AlwaysFullPolicy, CascadePolicy, FixedCascadePolicy, ThresholdSpec
-from .replay import ReplayItem, ReplayReport, compare_policies, replay_archive
-from .sharding import AdaptiveShardSplitter, ItemStat
-from .types import CascadeResult, EvaluationRecord, Probe, ProbeOutput, ProbeState, StepAction, StepTrace
+from __future__ import annotations
+
+import importlib
+import sys
+
+from specevolve import (
+    AdaptiveShardSplitter,
+    AdaptiveVOIPolicy,
+    AlwaysFullPolicy,
+    Candidate,
+    CascadePolicy,
+    CascadeResult,
+    ConformalSurrogate,
+    EliteEntry,
+    EvalSession,
+    EvaluationRecord,
+    EvolutionResult,
+    FixedCascadePolicy,
+    ItemStat,
+    PredictionInterval,
+    Probe,
+    ProbeOutput,
+    ProbeState,
+    ProposalContext,
+    ReplayItem,
+    ReplayReport,
+    SpecEval,
+    SpecEvolve,
+    StepAction,
+    StepTrace,
+    ThresholdSpec,
+    __version__,
+    compare_policies,
+    format_asi,
+    format_batch_asi,
+    replay_archive,
+)
+
+for _sub in ("asi", "conformal", "engine", "evolve", "linalg", "policy", "replay", "sharding", "types"):
+    _mod = importlib.import_module(f"specevolve.{_sub}")
+    sys.modules.setdefault(f"speceval.{_sub}", _mod)
+    globals()[_sub] = _mod
+
+del importlib, sys, _sub, _mod
 
 __all__ = [
     "AdaptiveShardSplitter",
@@ -35,10 +71,9 @@ __all__ = [
     "StepAction",
     "StepTrace",
     "ThresholdSpec",
+    "__version__",
     "compare_policies",
     "format_asi",
     "format_batch_asi",
     "replay_archive",
 ]
-
-__version__ = "0.9.1"
