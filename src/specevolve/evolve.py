@@ -616,6 +616,8 @@ class SpecEvolve:
         self,
         cand: Candidate,
         extra_pool: Sequence[tuple[Candidate, frozenset[str]]] = (),
+        *,
+        min_novel_shingles: int = 0,
     ) -> tuple[float, Candidate | None]:
         if self.max_similarity is None:
             return 0.0, None
@@ -634,6 +636,8 @@ class SpecEvolve:
             return 0.0, None
         for other, other_sh in (*self._archived_shingles, *extra_pool):
             if not other_sh:
+                continue
+            if min_novel_shingles > 0 and len(cand_sh ^ other_sh) >= min_novel_shingles:
                 continue
             sim = _shingle_jaccard(cand_sh, other_sh)
             if sim > best_sim:
@@ -1352,12 +1356,23 @@ class SpecEvolve:
         cand: Candidate,
         batch_fps: set[Hashable],
         batch_shingles: list[tuple[Candidate, frozenset[str]]],
+        *,
+        role: SlotRole = "explore",
     ) -> tuple[Literal["ok", "clone", "near_dup"], float]:
         fp = self.fingerprint_fn(cand) if self.fingerprint_fn is not None else None
         if fp is not None and (fp in self._seen_fingerprints or fp in batch_fps):
             return "clone", 1.0
         if self.max_similarity is not None:
-            sim, _ = self._max_similarity_against(cand, extra_pool=batch_shingles)
+            # On parent-guided roles (exploit/niche/crossover), a real multi-line edit to a
+            # large (20+ KB) program can keep raw Jaccard >= 0.88 while adding hundreds of novel
+            # shingles. Require <24 differing shingles before flagging a parent-guided edit as a
+            # cosmetic near-duplicate, while keeping strict raw Jaccard on explore slots.
+            min_novel = 0 if role == "explore" else 24
+            sim, _ = self._max_similarity_against(
+                cand,
+                extra_pool=batch_shingles,
+                min_novel_shingles=min_novel,
+            )
             if sim >= self.max_similarity:
                 return "near_dup", sim
         return "ok", 0.0
@@ -1406,7 +1421,7 @@ class SpecEvolve:
             if ctx.proposer_name and "proposer" not in cand.meta:
                 cand.meta["proposer"] = ctx.proposer_name
 
-            status, sim = self._check_novelty(cand, batch_fps, batch_shingles)
+            status, sim = self._check_novelty(cand, batch_fps, batch_shingles, role=cur_ctx.role)
             if status == "ok":
                 self._accept_into_batch(cand, batch_fps, batch_shingles)
                 return cand, ("ok" if retries == 0 else last_reject)
@@ -1426,13 +1441,16 @@ class SpecEvolve:
                     f"{self.max_similarity:.2f}): too close to an existing or in-batch candidate. "
                     "Take a structurally distinct approach."
                 )
-            cur_ctx = replace(
-                cur_ctx,
-                role="explore",
-                hide_champion=True,
-                parents=(),
-                recent_asi=cur_ctx.recent_asi + (reject_msg,),
-            )
+            if cur_ctx.role != "explore" and retries == 1:
+                cur_ctx = replace(cur_ctx, recent_asi=cur_ctx.recent_asi + (reject_msg,))
+            else:
+                cur_ctx = replace(
+                    cur_ctx,
+                    role="explore",
+                    hide_champion=True,
+                    parents=(),
+                    recent_asi=cur_ctx.recent_asi + (reject_msg,),
+                )
 
     def _record_dup_flag(self, had_dup: bool) -> None:
         self._recent_dup_flags.append(had_dup)
@@ -1496,7 +1514,7 @@ class SpecEvolve:
                 )
                 if ctx.proposer_name and "proposer" not in cand.meta:
                     cand.meta["proposer"] = ctx.proposer_name
-                status, sim = self._check_novelty(cand, batch_fps, batch_shingles)
+                status, sim = self._check_novelty(cand, batch_fps, batch_shingles, role=ctx.role)
                 if status == "ok":
                     self._record_dup_flag(False)
                     self._accept_into_batch(cand, batch_fps, batch_shingles)
@@ -1507,15 +1525,18 @@ class SpecEvolve:
                         reject_msg = (
                             "CLONE REJECTED: duplicated an archived/in-batch candidate."
                             if status == "clone"
-                            else f"NEAR-DUPLICATE REJECTED (similarity={sim:.2f}): invent a distinct variant."
+                            else f"NEAR-DUPLICATE REJECTED (similarity={sim:.2f}): make a substantive structural change."
                         )
-                        retry_ctx = replace(
-                            ctx,
-                            role="explore",
-                            hide_champion=True,
-                            parents=(),
-                            recent_asi=ctx.recent_asi + (reject_msg,),
-                        )
+                        if ctx.role != "explore":
+                            retry_ctx = replace(ctx, recent_asi=ctx.recent_asi + (reject_msg,))
+                        else:
+                            retry_ctx = replace(
+                                ctx,
+                                role="explore",
+                                hide_champion=True,
+                                parents=(),
+                                recent_asi=ctx.recent_asi + (reject_msg,),
+                            )
                         cand, final_status = self._propose_unique(
                             fn,
                             retry_ctx,

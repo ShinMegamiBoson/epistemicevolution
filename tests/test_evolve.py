@@ -600,3 +600,57 @@ def test_specevolve_primary_and_speceval_compat_alias() -> None:
     assert specevolve_evolve._shingle_jaccard is speceval_evolve._shingle_jaccard
     for name in specevolve.__all__:
         assert getattr(speceval, name) is getattr(specevolve, name)
+
+
+def test_substantive_surgical_edit_on_large_parent_is_not_rejected_as_near_dup() -> None:
+    """On a 20+ KB parent, a multi-line exploit/niche edit passes while 1-token tweaks and explore copies reject."""
+    large_parent = "\n".join(
+        f"def stage_{i}(buf_{i}):\n    acc_{i} = buf_{i} ^ {i * 17 + 3}\n    return acc_{i} + {i}\n"
+        for i in range(180)
+    )
+    cosmetic_tweak = large_parent.replace("acc_5 = buf_5 ^ 88", "acc_5 = buf_5 ^ 89", 1)
+    surgical_edit_a = (
+        large_parent
+        + "\ndef custom_float32_predictor(arr):\n"
+        + "    planes = deinterleave_ieee754_lanes(arr, channels=4)\n"
+        + "    residuals = second_order_delta_zigzag(planes)\n"
+        + "    return encode_order1_rans_segments(residuals, table_bits=12)\n"
+    )
+    surgical_edit_b = (
+        large_parent
+        + "\ndef custom_ndjson_dictionary_lz(raw_bytes):\n"
+        + "    keys = harvest_repeated_json_fields(raw_bytes, min_len=6)\n"
+        + "    tokens = greedy_rep_distance_lz77(raw_bytes, dictionary=keys)\n"
+        + "    return pack_split_literal_distance_streams(tokens)\n"
+    )
+
+    probes = [
+        Probe("score", fn=lambda c, _: ProbeOutput({"score": float(len(c) % 97)}, cost=5.0), cost_prior=5.0, is_target=True)
+    ]
+    evo = SpecEvolve(
+        probes,
+        seeds=[Candidate(large_parent, candidate_id="large_champ")],
+        batch_size=4,
+        max_similarity=0.88,
+        max_clone_retries=0,
+        seed=9,
+    )
+
+    batch_fps: set = set()
+    batch_shingles: list = []
+    # 1. Cosmetic 1-token tweak on exploit -> still rejected!
+    st_tweak, _ = evo._check_novelty(Candidate(cosmetic_tweak), batch_fps, batch_shingles, role="exploit")
+    assert st_tweak == "near_dup"
+
+    # 2. Substantive surgical edit on exploit -> ACCEPTED even though raw Jaccard > 0.95!
+    st_a, _ = evo._check_novelty(Candidate(surgical_edit_a), batch_fps, batch_shingles, role="exploit")
+    assert st_a == "ok"
+    evo._accept_into_batch(Candidate(surgical_edit_a), batch_fps, batch_shingles)
+
+    # 3. Independent surgical edit on niche in the SAME batch -> ACCEPTED!
+    st_b, _ = evo._check_novelty(Candidate(surgical_edit_b), batch_fps, batch_shingles, role="niche")
+    assert st_b == "ok"
+
+    # 4. Explore slot copying the large parent (+ surgical edit) -> still REJECTED as near_dup!
+    st_exp, _ = evo._check_novelty(Candidate(surgical_edit_b), batch_fps, batch_shingles, role="explore")
+    assert st_exp == "near_dup"
