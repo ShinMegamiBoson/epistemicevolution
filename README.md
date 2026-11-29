@@ -129,8 +129,9 @@ Distributed schedulers such as Modal, Ray, Slurm, and Celery work best when the 
 ```python
 from speceval import AdaptiveShardSplitter, Probe, SpecEval
 
-# Fit causal item ordering on warmup item-level outcomes (shape: n_warmup x 64)
-shards = AdaptiveShardSplitter(n_items=64, shard_sizes=(16, 16, 32)).fit(warmup_outcomes).shards()
+# Fit causal item ordering on warmup item-level outcomes (shape: n_warmup x 64).
+# Pass optional groups=regime_labels to stratify every regime proportionally across early shards.
+shards = AdaptiveShardSplitter(n_items=64, shard_sizes=(16, 16, 32), groups=item_regimes).fit(warmup_outcomes).shards()
 
 probes = [
     Probe("prose_kl", cost_prior=2.7, hard_max=0.045),
@@ -178,7 +179,7 @@ Each generation allocates explicit **exploit**, **niche**, **crossover**, and cl
 - **Per-item and multi-objective Pareto selection + complementary crossover (GEPA):** Tracks non-dominated per-item winners (`item_scores` / `item_scores_fn`) or multi-objective fronts (`objectives_fn`), samples Pareto specialists proportionally to coverage, and pairs `#1` with the Pareto candidate that solves the most items `#1` failed (`ctx.complementary_items`).
 - **Targeted failure-slice reflection & component-focused mutation (GEPA):** Surfaces concrete failing examples (`failure_traces_fn` / `ProbeOutput.meta["failure_traces"]`) and lowest-scoring items (`ctx.worst_items`) inside `ctx.to_prompt_context()`, and cycles `ctx.focus_component` across mutation slots for multi-component `dict` payloads.
 - **Near-duplicate novelty rejection & intra-batch diversity curation (ShinkaEvolve / GEPA-Curator):** Rejects near-clones against both the archive and earlier candidates in the same batch at `$0` eval cost via pure-Python unigram/bigram shingle Jaccard (`max_similarity=0.88`, or custom `similarity_fn`), plus an optional `curate_batch_fn` batch filter.
-- **Improvement-velocity adaptation, UCB1 niche/model bandits & strategic meta-guidance (AdaEvolve / ShinkaEvolve):** Tracks an Adam-style improvement-velocity EMA to smoothly ramp exploration as progress cools, routes niche mutations and multi-model proposer dicts (`{"fast": ..., "deep": ...}`) via cost-normalized UCB1 bandits, and triggers optional `meta_guidance_fn(summary, blindspots)` strategic pivots on stall.
+- **Improvement-velocity adaptation, per-slice specialist islands, UCB1 bandits & meta-guidance (AdaEvolve / ShinkaEvolve):** Tracks an Adam-style global and per-island (`ctx.island_velocity`) improvement-velocity EMA to ramp exploration while keeping `exploit` + `niche` protected during mild cooling, maintains independent per-slice/per-regime specialist islands (`slice_scores_fn` / `ProbeOutput.meta["slice_scores"]`, exposed on `result.slice_elites`) routed via UCB1 alongside GEPA Pareto, routes multi-model proposer dicts (`{"fast": ..., "deep": ...}`) via cost-normalized UCB1, and triggers optional `meta_guidance_fn(summary, blindspots)` strategic pivots on stall.
 - **Crash-safe resumable journaling, wall-clock timeouts & exception guards (Optuna):** Append-only JSONL `journal_path` (plus companion `SpecEval` ledger) restores seamlessly across restarts, `timeout_s` caps wall-clock runtime alongside `cost_budget`, and `catch_exceptions=True` turns proposer/eval crashes into reflective error feedback instead of aborting long runs.
 
 Supports both integrated (`run` / `step` with `max_workers`) and sans-I/O distributed (`ask` / `tell`) execution, with zero LLM SDK dependencies.

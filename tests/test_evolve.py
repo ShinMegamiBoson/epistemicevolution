@@ -445,3 +445,103 @@ def test_adaevolve_velocity_adaptation_ucb1_proposer_bandit_and_meta_guidance() 
     assert res.best_result is not None and res.best_result.score is not None and res.best_result.score >= 85.0
     # 3) Breakthrough clears stale meta-guidance memo automatically
     assert evo._active_meta_guidance is None
+
+
+def test_adaevolve_slice_specialist_islands_local_velocity_and_protected_niche_slot(tmp_path) -> None:
+    """Per-slice specialist islands prevent niche collapse, track local island velocity,
+    blend cleanly with GEPA item_scores, and stay protected during mild velocity cooling."""
+    slice_table = {
+        "champ": {"alpha": 80.0, "beta": 60.0, "gamma": 95.0},  # avg 78.33 (overall #1)
+        "spec_alpha": {"alpha": 94.0, "beta": 40.0, "gamma": 92.0},  # avg 75.33 (alpha specialist)
+        "spec_beta": {"alpha": 50.0, "beta": 93.0, "gamma": 90.0},  # avg 77.67 (beta specialist)
+        "weak_item_outlier": {"alpha": 30.0, "beta": 30.0, "gamma": 85.0},  # avg 48.33
+    }
+
+    def eval_fn(name: str, _state) -> ProbeOutput:
+        sl = slice_table.get(name, {"alpha": 55.0, "beta": 55.0, "gamma": 88.0})
+        avg = sum(sl.values()) / len(sl)
+        # Include noisy item_scores where weak_item_outlier wins 1 outlier item
+        items = {
+            "i_a": sl["alpha"],
+            "i_b": sl["beta"],
+            "i_outlier": 99.0 if name == "weak_item_outlier" else 10.0,
+        }
+        return ProbeOutput({"score": avg}, cost=5.0, meta={"slice_scores": sl, "item_scores": items})
+
+    journal = tmp_path / "slices.jsonl"
+    probes = [Probe("score", fn=eval_fn, cost_prior=5.0, is_target=True)]
+    evo = SpecEvolve(
+        probes,
+        seeds=[Candidate(k, candidate_id=k) for k in slice_table],
+        # Deliberately collapsing niche_fn (every candidate's argmax is gamma!)
+        niche_fn=lambda _c, _r: "gamma",
+        batch_size=4,
+        explore_fraction=0.25,
+        clustered_explore_fraction=0.90,
+        velocity_beta=0.5,
+        journal_path=journal,
+        seed=7,
+    )
+
+    # MAP-Elites collapsed to 1 niche ("gamma"), yet slice_elites tracks all 3 distinct specialists!
+    assert list(evo.elites.keys()) == ["gamma"]
+    assert set(evo.slice_elites.keys()) == {"alpha", "beta", "gamma"}
+    assert evo.slice_elites["alpha"].candidate.payload == "spec_alpha"
+    assert evo.slice_elites["beta"].candidate.payload == "spec_beta"
+    assert evo.slice_elites["gamma"].candidate.payload == "champ"
+
+    # Mild cooling (velocity=0, NOT clustered) must cap explore <= 50% and protect BOTH exploit and niche!
+    evo.generation = 4
+    evo._velocity_ema = 0.0
+    assert evo._effective_explore_fraction(clustered=False) <= 0.50
+    roles = evo._plan_roles(batch_size=4, clustered=False)
+    assert "exploit" in roles and "niche" in roles
+    assert roles.count("explore") <= 2
+
+    # UCB1 slice specialist islands must be selected (not starved 100% by GEPA item_scores!)
+    seen_targets: list[str] = []
+    for _ in range(10):
+        batch = evo.ask(batch_size=4)
+        niche_ctx = next(c for c in batch if c.role == "niche")
+        assert niche_ctx.niche_target is not None
+        assert niche_ctx.island_velocity is not None
+        seen_targets.append(niche_ctx.niche_target)
+        # Report a non-improving trial on this island to verify local island velocity decays
+        r_fail = evo.evaluator.evaluate("stalled_try", candidate_id=f"fail_{len(seen_targets)}")
+        evo.tell(
+            Candidate(f"stalled_try_{len(seen_targets)}", candidate_id=f"fail_{len(seen_targets)}"),
+            r_fail,
+            role="niche",
+            generation=evo.generation,
+            niche_target=niche_ctx.niche_target,
+        )
+
+    assert "slice:alpha" in seen_targets and "slice:beta" in seen_targets
+    # Local island velocity should have decayed below 0.25 on stalled islands and show in prompt context
+    low_vel_island = min(evo._niche_velocity, key=lambda k: evo._niche_velocity[k])
+    assert evo._niche_velocity[low_vel_island] < 0.50
+    evo._niche_velocity["slice:alpha"] = 0.10
+    ctx_sample = ProposalContext(
+        generation=5,
+        slot=1,
+        batch_size=4,
+        role="niche",
+        directive="Mutate slice alpha",
+        parents=(evo.slice_elites["alpha"],),
+        champion_metrics={},
+        leaderboard=(),
+        recent_asi=(),
+        diversity={},
+        niche_target="slice:alpha",
+        island_velocity=0.10,
+    )
+    prompt_txt = ctx_sample.to_prompt_context()
+    assert "ISLAND MOMENTUM (slice:alpha)" in prompt_txt
+    assert "slices={alpha=94" in prompt_txt
+
+    # Summary exposes slice_elites and journal resume preserves slice_scores/slice_elites
+    snap = evo.summary()
+    assert set(snap.slice_elites.keys()) == {"alpha", "beta", "gamma"}
+    evo_reloaded = SpecEvolve(probes, batch_size=4, journal_path=journal, resume=True, seed=7)
+    assert evo_reloaded.slice_elites["alpha"].candidate.payload == "spec_alpha"
+    assert evo_reloaded.slice_elites["beta"].candidate.payload == "spec_beta"

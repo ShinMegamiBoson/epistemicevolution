@@ -48,16 +48,20 @@ class AdaptiveShardSplitter:
         *,
         diversity: bool = True,
         cost_power: float = 0.75,
+        groups: Sequence[str] | None = None,
     ) -> None:
         if n_items <= 0:
             raise ValueError("n_items must be > 0")
         sizes = tuple(int(s) for s in shard_sizes)
         if sum(sizes) != n_items or any(s <= 0 for s in sizes):
             raise ValueError(f"shard_sizes {sizes} must be positive and sum to n_items={n_items}")
+        if groups is not None and len(groups) != n_items:
+            raise ValueError(f"groups length {len(groups)} != n_items={n_items}")
         self.n_items = n_items
         self.shard_sizes = sizes
         self.diversity = bool(diversity)
         self.cost_power = float(cost_power)
+        self.groups: tuple[str, ...] | None = tuple(str(g) for g in groups) if groups is not None else None
         self.item_order: list[int] = list(range(n_items))
         self.item_stats: list[ItemStat] = []
 
@@ -67,6 +71,7 @@ class AdaptiveShardSplitter:
         total_scores: Sequence[float] | None = None,
         *,
         item_costs: Sequence[float] | None = None,
+        groups: Sequence[str] | None = None,
     ) -> AdaptiveShardSplitter:
         """Compute empirical corrected item-total discrimination and build causal shard order.
 
@@ -79,8 +84,15 @@ class AdaptiveShardSplitter:
         item_costs:
             Optional per-item latency/token/dollar costs (length ``n_items``). When supplied,
             early shards maximize information gain per unit ``cost ** cost_power``.
+        groups:
+            Optional per-item stratum/regime labels (length ``n_items``). When supplied,
+            early shards pick the highest-IRT items balanced proportionally across all groups
+            so ``shard_1`` cannot omit entire benchmark regimes.
         """
         n_cands = len(outcome_matrix)
+        eff_groups = tuple(str(g) for g in groups) if groups is not None else self.groups
+        if eff_groups is not None and len(eff_groups) != self.n_items:
+            raise ValueError(f"groups length {len(eff_groups)} != n_items={self.n_items}")
         if n_cands < 3:
             self.item_order = list(range(self.n_items))
             return self
@@ -128,7 +140,32 @@ class AdaptiveShardSplitter:
         cpow = max(0.0, min(2.0, self.cost_power))
 
         if not self.diversity or len(self.shard_sizes) <= 1:
-            if costs is not None:
+            if eff_groups is not None and len(self.shard_sizes) > 1:
+                remaining = set(range(self.n_items))
+                g_totals: dict[str, int] = {}
+                for g in eff_groups:
+                    g_totals[g] = g_totals.get(g, 0) + 1
+                g_counts: dict[str, int] = {g: 0 for g in g_totals}
+                order = []
+                while remaining:
+                    active_g = {eff_groups[j] for j in remaining}
+                    min_frac = min(g_counts[g] / g_totals[g] for g in active_g)
+                    elig = [
+                        j
+                        for j in remaining
+                        if (g_counts[eff_groups[j]] / g_totals[eff_groups[j]]) <= min_frac + 1e-12
+                    ]
+                    best_j = max(
+                        elig,
+                        key=lambda j: (
+                            marg_prio[j] / (costs[j] ** cpow) if costs is not None else marg_prio[j],
+                            -j,
+                        ),
+                    )
+                    order.append(best_j)
+                    remaining.remove(best_j)
+                    g_counts[eff_groups[best_j]] += 1
+            elif costs is not None:
                 order = [
                     st.item_idx
                     for st in sorted(
@@ -139,19 +176,35 @@ class AdaptiveShardSplitter:
             else:
                 order = [st.item_idx for st in sorted(stats, key=lambda st: (-st.priority, st.item_idx))]
         else:
-            # Damped greedy orthogonal residual selection: avoids packing redundant duplicate items
-            # into shard_1 while preserving strong marginal discrimination and optional cost awareness.
+            # Damped greedy orthogonal residual selection (optionally stratified across item groups)
             remaining = set(range(self.n_items))
             order = []
             sel_sum = [0.0] * n_cands
             resid = [t - t_mean for t in totals]
             target_greedy = sum(self.shard_sizes[:-1])
+            g_totals = {}
+            g_counts = {}
+            if eff_groups is not None:
+                for g in eff_groups:
+                    g_totals[g] = g_totals.get(g, 0) + 1
+                g_counts = {g: 0 for g in g_totals}
 
             for n_sel in range(target_greedy):
+                if eff_groups is not None:
+                    active_g = {eff_groups[j] for j in remaining}
+                    min_frac = min(g_counts[g] / g_totals[g] for g in active_g)
+                    candidates_j = [
+                        j
+                        for j in remaining
+                        if (g_counts[eff_groups[j]] / g_totals[eff_groups[j]]) <= min_frac + 1e-12
+                    ]
+                else:
+                    candidates_j = list(remaining)
+
                 best_j = -1
                 best_score = -1e18
                 sel_v = (sum(s * s for s in sel_sum) / n_cands) if n_sel > 0 else 0.0
-                for j in remaining:
+                for j in candidates_j:
                     cc = col_centered[j]
                     v_j = col_vars[j]
                     if v_j <= 1e-12:
@@ -174,6 +227,8 @@ class AdaptiveShardSplitter:
                         best_j = j
                 order.append(best_j)
                 remaining.remove(best_j)
+                if eff_groups is not None:
+                    g_counts[eff_groups[best_j]] += 1
                 cc_b = col_centered[best_j]
                 for i in range(n_cands):
                     sel_sum[i] += cc_b[i]

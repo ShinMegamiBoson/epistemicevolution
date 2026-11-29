@@ -93,3 +93,50 @@ def test_shard_splitter_cost_aware_prefers_fast_informative_items() -> None:
     )
     fast_in_s1 = sum(1 for idx in s_cost[0] if idx >= 20)
     assert fast_in_s1 >= 9, f"Expected >=9/10 fast items in cost-aware shard 1, got {fast_in_s1}"
+
+
+def test_shard_splitter_group_stratification_covers_all_regimes_in_shard1() -> None:
+    """When groups is passed, shard 1 must cover every regime proportionally while still
+    selecting the most discriminative items inside each regime."""
+    rng = random.Random(2026)
+    regimes = ["reg_a", "reg_b", "reg_c", "reg_d", "reg_e"]
+    n_per = 12
+    n_items = len(regimes) * n_per
+    groups = [r for r in regimes for _ in range(n_per)]
+
+    # Regimes A & B dominate Gen-0 spread; C/D/E have weaker Gen-0 signal (would be omitted without groups)
+    matrix: list[list[float]] = []
+    for _ in range(24):
+        latent = rng.gauss(0.0, 1.0)
+        row: list[float] = []
+        for r_idx in range(len(regimes)):
+            strength = 2.8 if r_idx < 2 else 0.55
+            for k in range(n_per):
+                # Last 4 items of each regime are sharpest within that regime
+                item_boost = 1.6 if k >= 8 else 0.3
+                val = strength * item_boost * latent + rng.gauss(0.0, 0.7)
+                row.append(val)
+        matrix.append(row)
+
+    unstrat = AdaptiveShardSplitter(n_items=n_items, shard_sizes=(10, 15, 35)).fit(matrix)
+    strat_div = AdaptiveShardSplitter(n_items=n_items, shard_sizes=(10, 15, 35), groups=groups).fit(matrix)
+    strat_marg = AdaptiveShardSplitter(n_items=n_items, shard_sizes=(10, 15, 35), diversity=False).fit(
+        matrix, groups=groups
+    )
+
+    s1_unstrat_regs = {groups[i] for i in unstrat.shards()[0]}
+    assert len(s1_unstrat_regs) < len(regimes), "Unstratified fixture should omit weak Gen-0 regimes"
+
+    for splitter in (strat_div, strat_marg):
+        shards = splitter.shards()
+        assert [len(s) for s in shards] == [10, 15, 35]
+        assert sorted(idx for s in shards for idx in s) == list(range(n_items))
+        counts: dict[str, int] = {}
+        for idx in shards[0]:
+            g = groups[idx]
+            counts[g] = counts.get(g, 0) + 1
+        # Every one of the 5 regimes gets exactly 2 items in shard_1 (10 / 5 = 2)
+        assert counts == {r: 2 for r in regimes}, f"Expected balanced 2/regime in shard_1, got {counts}"
+        # Within each regime, high-signal items (offset >= 8) should dominate shard_1
+        sharp_in_s1 = sum(1 for idx in shards[0] if (idx % n_per) >= 8)
+        assert sharp_in_s1 >= 8, f"Expected >=8/10 sharp within-regime items, got {sharp_in_s1}"

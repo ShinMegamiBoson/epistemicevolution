@@ -79,6 +79,7 @@ class EliteEntry:
     role: str
     niche: str
     item_scores: dict[str, float] = field(default_factory=dict)
+    slice_scores: dict[str, float] = field(default_factory=dict)
     objectives: dict[str, float] = field(default_factory=dict)
     failure_traces: tuple[str, ...] = ()
 
@@ -94,6 +95,7 @@ class EliteEntry:
             "role": self.role,
             "niche": self.niche,
             "item_scores": dict(self.item_scores),
+            "slice_scores": dict(self.slice_scores),
             "objectives": dict(self.objectives),
             "failure_traces": list(self.failure_traces),
         }
@@ -107,6 +109,7 @@ class EliteEntry:
             role=str(d.get("role", "external")),
             niche=str(d.get("niche", "default")),
             item_scores={str(k): float(v) for k, v in (d.get("item_scores") or {}).items()},
+            slice_scores={str(k): float(v) for k, v in (d.get("slice_scores") or {}).items()},
             objectives={str(k): float(v) for k, v in (d.get("objectives") or {}).items()},
             failure_traces=tuple(str(x) for x in (d.get("failure_traces") or ())),
         )
@@ -134,6 +137,7 @@ class ProposalContext:
     complementary_items: tuple[str, ...] = ()
     meta_guidance: str | None = None
     proposer_name: str | None = None
+    island_velocity: float | None = None
 
     def to_prompt_context(self, *, max_payload_chars: int = 4000) -> str:
         """Format a ready-to-use reflection block for LLM-based proposers.
@@ -150,6 +154,11 @@ class ProposalContext:
             lines.append(
                 f"FOCUS COMPONENT: Primarily modify '{self.focus_component}' while keeping "
                 "other components stable unless a coordinated change is clearly required."
+            )
+        if self.niche_target and self.island_velocity is not None and self.island_velocity < 0.25:
+            lines.append(
+                f"ISLAND MOMENTUM ({self.niche_target}): local improvement velocity is low "
+                f"({self.island_velocity:.2f}) — take a bolder structural change tailored to {self.niche_target}."
             )
         if self.meta_guidance:
             lines.append(f"STRATEGIC META-GUIDANCE: {self.meta_guidance}")
@@ -186,7 +195,13 @@ class ProposalContext:
             for idx, parent in enumerate(self.parents, start=1):
                 sc = f"{parent.score:.4g}" if parent.score is not None else "N/A"
                 label = f"PARENT {idx}" if len(self.parents) > 1 else "PARENT"
-                lines.append(f"{label} ({parent.result.candidate_id}, niche={parent.niche}, score={sc}):")
+                slices_txt = ""
+                if parent.slice_scores:
+                    s_items = ", ".join(f"{k}={v:.4g}" for k, v in sorted(parent.slice_scores.items()))
+                    slices_txt = f", slices={{{s_items}}}"
+                lines.append(
+                    f"{label} ({parent.result.candidate_id}, niche={parent.niche}, score={sc}{slices_txt}):"
+                )
                 payload_txt = _render_payload(parent.candidate.payload, max_chars=max_payload_chars)
                 lines.append(payload_txt)
                 lines.append("")
@@ -233,6 +248,7 @@ class EvolutionResult:
     role_improvements: dict[str, int]
     proposer_stats: dict[str, dict[str, Any]]
     stopped_reason: str
+    slice_elites: dict[str, EliteEntry] = field(default_factory=dict)
 
 
 def _render_payload(payload: Any, *, max_chars: int = 4000) -> str:
@@ -375,6 +391,7 @@ class SpecEvolve:
         batch_size: int = 4,
         niche_fn: Callable[[Candidate, CascadeResult], str | Sequence[str] | None] | None = None,
         item_scores_fn: Callable[[Candidate, CascadeResult], Mapping[str, float] | None] | None = None,
+        slice_scores_fn: Callable[[Candidate, CascadeResult], Mapping[str, float] | None] | None = None,
         objectives_fn: Callable[[Candidate, CascadeResult], Mapping[str, float] | None] | None = None,
         failure_traces_fn: Callable[[Candidate, CascadeResult], Sequence[str] | None] | None = None,
         component_keys: Sequence[str] | None = None,
@@ -431,6 +448,7 @@ class SpecEvolve:
         self.batch_size = int(batch_size)
         self.niche_fn = niche_fn
         self.item_scores_fn = item_scores_fn
+        self.slice_scores_fn = slice_scores_fn
         self.objectives_fn = objectives_fn
         self.failure_traces_fn = failure_traces_fn
         self.component_keys: tuple[str, ...] | None = (
@@ -460,9 +478,11 @@ class SpecEvolve:
         self.generation: int = 0
         self.history: list[EliteEntry] = []
         self.elites: dict[str, EliteEntry] = {}
+        self._slice_elites: dict[str, tuple[float, EliteEntry]] = {}
         self._feature_specialists: dict[str, tuple[float, EliteEntry]] = {}
         self._niche_pulls: dict[str, int] = {}
         self._niche_rewards: dict[str, float] = {}
+        self._niche_velocity: dict[str, float] = {}
         self._pareto_visits: dict[str, int] = {}
         self._component_visits: dict[str, int] = {}
         self._seen_fingerprints: set[Hashable] = set()
@@ -550,6 +570,7 @@ class SpecEvolve:
                     role=entry.role,
                     generation=entry.generation,
                     item_scores=entry.item_scores or None,
+                    slice_scores=entry.slice_scores or None,
                     objectives=entry.objectives or None,
                     failure_traces=entry.failure_traces or None,
                 )
@@ -691,6 +712,28 @@ class SpecEvolve:
             return {}
         return {str(k): float(v) for k, v in raw.items()}
 
+    def _extract_slice_scores(
+        self,
+        candidate: Candidate,
+        result: CascadeResult,
+        explicit: Mapping[str, float] | None,
+    ) -> dict[str, float]:
+        raw = explicit
+        if raw is None and self.slice_scores_fn is not None:
+            raw = self.slice_scores_fn(candidate, result)
+        if raw is None and isinstance(result.meta.get("slice_scores"), Mapping):
+            raw = result.meta["slice_scores"]
+        if raw is None and isinstance(result.meta.get("regime_means"), Mapping):
+            raw = result.meta["regime_means"]
+        if not raw:
+            return {}
+        return {str(k): float(v) for k, v in raw.items()}
+
+    @property
+    def slice_elites(self) -> dict[str, EliteEntry]:
+        """Per-slice / per-regime specialist elites tracked independently of overall rank."""
+        return {k: entry for k, (_, entry) in self._slice_elites.items()}
+
     def _extract_objectives(
         self,
         candidate: Candidate,
@@ -768,6 +811,7 @@ class SpecEvolve:
         role: str = "external",
         generation: int | None = None,
         item_scores: Mapping[str, float] | None = None,
+        slice_scores: Mapping[str, float] | None = None,
         objectives: Mapping[str, float] | None = None,
         failure_traces: Sequence[str] | None = None,
         niche_target: str | None = None,
@@ -792,6 +836,7 @@ class SpecEvolve:
         niches = self._assign_niches(cand, result)
         primary_niche = niches[0]
         parsed_items = self._extract_item_scores(cand, result, item_scores)
+        parsed_slices = self._extract_slice_scores(cand, result, slice_scores)
         parsed_objs = self._extract_objectives(cand, result, objectives)
         parsed_traces = self._extract_failure_traces(cand, result, failure_traces)
 
@@ -802,6 +847,7 @@ class SpecEvolve:
             role=role,
             niche=primary_niche,
             item_scores=parsed_items,
+            slice_scores=parsed_slices,
             objectives=parsed_objs,
             failure_traces=parsed_traces,
         )
@@ -813,6 +859,9 @@ class SpecEvolve:
 
         improved_frontier = False
         improved_niche = False
+        improved_slice = False
+        improved_target_slice = False
+        target_slice_delta = 0.0
         survived_full = not result.invalid and not result.exited_early and result.score is not None
 
         if survived_full:
@@ -832,6 +881,24 @@ class SpecEvolve:
                     self.elites[niche] = replace(entry, niche=niche)
                     improved_niche = True
 
+            for sname, sval in parsed_slices.items():
+                cur_sl = self._slice_elites.get(sname)
+                better_slice = (
+                    cur_sl is None
+                    or sval > cur_sl[0] + 1e-12
+                    or (
+                        abs(sval - cur_sl[0]) <= 1e-12
+                        and (cur_sl[1].score is None or sc > float(cur_sl[1].score))
+                    )
+                )
+                if better_slice:
+                    prev_sval = cur_sl[0] if cur_sl is not None else sval
+                    self._slice_elites[sname] = (float(sval), replace(entry, niche=f"slice:{sname}"))
+                    improved_slice = True
+                    if eff_niche_target == f"slice:{sname}":
+                        improved_target_slice = True
+                        target_slice_delta = max(0.0, float(sval) - prev_sval)
+
             for pname, pval in result.probe_scalars.items():
                 probe = self.evaluator.probes.get(pname)
                 if probe is not None and (probe.is_target or probe.is_validation):
@@ -840,10 +907,31 @@ class SpecEvolve:
                 if cur_sp is None or pval > cur_sp[0]:
                     self._feature_specialists[pname] = (float(pval), entry)
 
-        # Update UCB1 rewards for niche & proposer bandits
-        reward = 1.0 if improved_frontier else (0.5 if improved_niche else (0.2 if survived_full else 0.0))
+        # Update UCB1 rewards and per-island local improvement velocity
+        reward = (
+            1.0
+            if improved_frontier
+            else (
+                0.65
+                if improved_target_slice
+                else (0.5 if (improved_niche or improved_slice) else (0.2 if survived_full else 0.0))
+            )
+        )
         if eff_niche_target:
             self._niche_rewards[eff_niche_target] = self._niche_rewards.get(eff_niche_target, 0.0) + reward
+            prev_v = self._niche_velocity.get(eff_niche_target, 1.0)
+            if improved_frontier:
+                local_sig = 1.0
+            elif improved_target_slice:
+                spread = self._archive_score_spread()
+                local_sig = max(0.5, min(1.0, 4.0 * target_slice_delta / spread))
+            elif improved_niche or improved_slice:
+                local_sig = 0.5
+            else:
+                local_sig = 0.0
+            self._niche_velocity[eff_niche_target] = self.velocity_beta * prev_v + (
+                1.0 - self.velocity_beta
+            ) * (local_sig * local_sig)
         if role != "seed":
             self._record_proposer_outcome(eff_proposer, reward, improved_frontier)
 
@@ -925,10 +1013,13 @@ class SpecEvolve:
     def _pick_niche_elite(self) -> tuple[str | None, EliteEntry | None]:
         champ_id = self.best_entry.result.candidate_id if self.best_entry is not None else None
 
-        # GEPA instance-Pareto weighted sampling when item_scores are available
+        # Blend GEPA instance-Pareto weighted sampling with AdaEvolve UCB1 specialist islands:
+        # when per-slice specialist islands exist, reserve ~70% of niche slots for UCB1 islands
+        # so item-level Pareto outliers cannot starve structured slice specialists.
         inst = self._instance_pareto_weights()
         pareto_alts = [(cid, wt, entry) for cid, (wt, entry) in inst.items() if cid != champ_id]
-        if pareto_alts:
+        has_slice_islands = bool(self._slice_elites)
+        if pareto_alts and (not has_slice_islands or self.rng.random() < 0.30):
             weights = [wt / (1.0 + self._pareto_visits.get(cid, 0)) for cid, wt, _ in pareto_alts]
             total = sum(weights)
             if total > 0.0:
@@ -947,18 +1038,36 @@ class SpecEvolve:
 
         pool: list[tuple[str, EliteEntry]] = []
         seen_ids: set[str] = {champ_id} if champ_id is not None else set()
+
+        # Per-slice specialist islands (each slice is its own UCB1 island; prefer non-champion specialists)
+        non_champ_slices = [
+            (f"slice:{sname}", entry)
+            for sname, (_, entry) in self._slice_elites.items()
+            if entry.result.candidate_id != champ_id
+        ]
+        if non_champ_slices:
+            pool.extend(non_champ_slices)
+            for _, entry in non_champ_slices:
+                seen_ids.add(entry.result.candidate_id)
+
         for niche, entry in self.elites.items():
             if entry.result.candidate_id not in seen_ids:
                 pool.append((niche, entry))
                 seen_ids.add(entry.result.candidate_id)
-        for entry in self.pareto_front():
-            if entry.result.candidate_id not in seen_ids:
-                pool.append((f"pareto:{entry.niche}", entry))
-                seen_ids.add(entry.result.candidate_id)
+        if not has_slice_islands:
+            for entry in self.pareto_front():
+                if entry.result.candidate_id not in seen_ids:
+                    pool.append((f"pareto:{entry.niche}", entry))
+                    seen_ids.add(entry.result.candidate_id)
         for pname, (_, entry) in self._feature_specialists.items():
             if entry.result.candidate_id not in seen_ids:
                 pool.append((f"specialist:{pname}", entry))
                 seen_ids.add(entry.result.candidate_id)
+
+        # If every slice is currently led by the overall champion and no distinct alt exists,
+        # still allow targeted per-slice specialist refinement over all slice islands.
+        if not pool and self._slice_elites:
+            pool.extend((f"slice:{sname}", entry) for sname, (_, entry) in self._slice_elites.items())
 
         if not pool:
             ranked = self._valid_ranked()
@@ -968,18 +1077,19 @@ class SpecEvolve:
                 return self.best_entry.niche, self.best_entry
             return None, None
 
-        # AdaEvolve-style UCB1 niche allocation: try every niche once, then balance reward vs uncertainty
+        # AdaEvolve-style UCB1 niche allocation: try every island once, then balance reward vs uncertainty
         total_pulls = sum(self._niche_pulls.get(k, 0) for k, _ in pool)
 
         def _ucb_score(item: tuple[str, EliteEntry]) -> tuple[int, float, float]:
             nkey, entry = item
             pulls = self._niche_pulls.get(nkey, 0)
             if pulls == 0:
-                return (
-                    1,
-                    float(entry.score) if entry.score is not None else float("-inf"),
-                    self.rng.random(),
-                )
+                if nkey.startswith("slice:"):
+                    sname = nkey[len("slice:") :]
+                    init_sc = self._slice_elites.get(sname, (float("-inf"), entry))[0]
+                else:
+                    init_sc = float(entry.score) if entry.score is not None else float("-inf")
+                return (1, init_sc, self.rng.random())
             mean_r = self._niche_rewards.get(nkey, 0.0) / pulls
             ucb = mean_r + self.ucb_c * math.sqrt(math.log(total_pulls + 1.0) / pulls)
             return (0, ucb, self.rng.random())
@@ -1012,6 +1122,27 @@ class SpecEvolve:
                     best_items = sorted(gains, reverse=True)
             if best_partner is not None:
                 top_comp = tuple(k for _, k in best_items[: self.max_failure_traces])
+                return (p1, best_partner), top_comp
+
+        if p1.slice_scores:
+            best_gain = 0.0
+            best_partner = None
+            best_slices: list[tuple[float, str]] = []
+            for cand in self._valid_ranked():
+                if cand.result.candidate_id == p1.result.candidate_id or not cand.slice_scores:
+                    continue
+                gains = [
+                    (cand.slice_scores[k] - p1.slice_scores[k], k)
+                    for k in p1.slice_scores
+                    if k in cand.slice_scores and cand.slice_scores[k] > p1.slice_scores[k] + 1e-12
+                ]
+                total_gain = sum(g for g, _ in gains)
+                if total_gain > best_gain:
+                    best_gain = total_gain
+                    best_partner = cand
+                    best_slices = sorted(gains, reverse=True)
+            if best_partner is not None:
+                top_comp = tuple(k for _, k in best_slices[: self.max_failure_traces])
                 return (p1, best_partner), top_comp
 
         _, partner = self._pick_niche_elite()
@@ -1047,11 +1178,13 @@ class SpecEvolve:
             return self.clustered_explore_fraction
         if self.generation < 2 or self.clustered_explore_fraction <= self.explore_fraction:
             return self.explore_fraction
-        # AdaEvolve smooth modulation: ramp exploration up as normalized improvement velocity cools
+        # AdaEvolve smooth modulation: ramp exploration gently as normalized improvement velocity
+        # cools, capped at <= 0.50 unless hard clustering triggers so exploit + niche stay protected.
         stall_pressure = max(0.0, min(1.0, 1.0 - math.sqrt(max(0.0, self._velocity_ema))))
-        return self.explore_fraction + 0.5 * stall_pressure * (
-            self.clustered_explore_fraction - self.explore_fraction
-        )
+        max_mild = min(0.50, self.clustered_explore_fraction)
+        if max_mild <= self.explore_fraction:
+            return self.explore_fraction
+        return self.explore_fraction + 0.8 * stall_pressure * (max_mild - self.explore_fraction)
 
     def _plan_roles(self, batch_size: int, clustered: bool) -> list[SlotRole]:
         if self.best_entry is None:
@@ -1060,7 +1193,8 @@ class SpecEvolve:
         if batch_size == 1:
             return ["explore"] if eff_frac >= 0.5 else ["exploit"]
 
-        n_explore = min(batch_size - 1, max(1 if eff_frac > 0 else 0, round(batch_size * eff_frac)))
+        max_explore = (batch_size - 1) if (clustered or batch_size < 3) else (batch_size - 2)
+        n_explore = min(max_explore, max(1 if eff_frac > 0 else 0, round(batch_size * eff_frac)))
         remaining = batch_size - n_explore
         roles: list[SlotRole] = ["exploit"]
         remaining -= 1
@@ -1187,6 +1321,11 @@ class SpecEvolve:
                     worst_items=worst_items,
                     complementary_items=complementary_items,
                     meta_guidance=self._active_meta_guidance,
+                    island_velocity=(
+                        round(self._niche_velocity.get(niche_target, 1.0), 4)
+                        if niche_target is not None
+                        else None
+                    ),
                 )
             )
         return contexts
@@ -1526,4 +1665,5 @@ class SpecEvolve:
             role_improvements=dict(self.role_improvements),
             proposer_stats=p_stats,
             stopped_reason=stopped_reason,
+            slice_elites=self.slice_elites,
         )
