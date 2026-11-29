@@ -574,10 +574,15 @@ def test_prompt_context_preserves_full_algorithm_and_default_clustering_keeps_ni
     assert "... [truncated]" in cut_prompt
     assert "return x" not in cut_prompt
 
-    # Default clustered_explore_fraction=0.50 preserves exploit + niche on batch_size=4 even under hard clustering
-    roles_clustered = evo._plan_roles(4, clustered=True)
-    assert roles_clustered.count("explore") == 2
-    assert "exploit" in roles_clustered and "niche" in roles_clustered
+    # Default clustered_explore_fraction=0.50 keeps exploit+niche every gen and keeps crossover alive on even gens
+    evo.generation = 1
+    roles_odd = evo._plan_roles(4, clustered=True)
+    assert roles_odd.count("explore") == 2
+    assert "exploit" in roles_odd and "niche" in roles_odd
+    evo.generation = 2
+    roles_even = evo._plan_roles(4, clustered=True)
+    assert roles_even.count("explore") == 1
+    assert {"exploit", "niche", "crossover", "explore"} == set(roles_even)
 
 
 def test_specevolve_primary_and_speceval_compat_alias() -> None:

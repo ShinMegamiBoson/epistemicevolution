@@ -1199,6 +1199,10 @@ class SpecEvolve:
 
         max_explore = (batch_size - 1) if (clustered or batch_size < 3) else (batch_size - 2)
         n_explore = min(max_explore, max(1 if eff_frac > 0 else 0, round(batch_size * eff_frac)))
+        # On 4+ batches under clustering/cooling, reserve 1 crossover slot on even generations
+        # so specialist-merging crossover is never permanently starved to 0%.
+        if batch_size >= 4 and n_explore >= 2 and (batch_size - n_explore) == 2 and self.generation >= 2 and (self.generation % 2 == 0):
+            n_explore -= 1
         remaining = batch_size - n_explore
         roles: list[SlotRole] = ["exploit"]
         remaining -= 1
