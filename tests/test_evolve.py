@@ -789,8 +789,12 @@ def test_niche_skips_stale_low_score_behavioral_dinosaurs_when_slices_exist():
             item_scores=items,
         )
 
-    _tell_one("dino_1", "old_fifo", 30.0, {"s1": 30.0, "s2": 30.0}, {"a": 30.0, "b": 30.0, "fluke": 99.0}, gen=0)
-    _tell_one("dino_2", "old_lpt", 35.0, {"s1": 35.0, "s2": 35.0}, {"a": 35.0, "b": 35.0, "fluke": 10.0}, gen=0)
+    _tell_one(
+        "dino_1", "old_fifo", 30.0, {"s1": 30.0, "s2": 30.0}, {"a": 30.0, "b": 30.0, "fluke": 99.0}, gen=0
+    )
+    _tell_one(
+        "dino_2", "old_lpt", 35.0, {"s1": 35.0, "s2": 35.0}, {"a": 35.0, "b": 35.0, "fluke": 10.0}, gen=0
+    )
     _tell_one("ev_1", "tabu", 60.0, {"s1": 62.0, "s2": 58.0}, {"a": 62.0, "b": 58.0, "fluke": 50.0}, gen=1)
     _tell_one("ev_2", "ils", 59.5, {"s1": 57.0, "s2": 62.0}, {"a": 57.0, "b": 62.0, "fluke": 50.0}, gen=1)
     _tell_one("ev_3", "sa", 58.8, {"s1": 59.0, "s2": 58.6}, {"a": 59.0, "b": 58.6, "fluke": 50.0}, gen=1)
@@ -799,3 +803,340 @@ def test_niche_skips_stale_low_score_behavioral_dinosaurs_when_slices_exist():
     picked = [evo._pick_niche_elite()[1].result.candidate_id for _ in range(12)]
     assert "dino_1" not in picked
     assert "dino_2" not in picked
+
+
+def test_ast_structural_features_and_auto_ast_niching(tmp_path) -> None:
+    from specevolve import (
+        AST_FEATURE_NAMES,
+        ast_structural_features,
+    )
+
+    assert len(AST_FEATURE_NAMES) == 14
+    assert ast_structural_features("") is None
+    assert ast_structural_features("def broken(:\n") is None
+    assert ast_structural_features("cand_A", require_code=True) is None
+    assert ast_structural_features({"x": 1}, require_code=True) is None
+
+    programs = [
+        "def flat_sum(xs):\n    return sum(xs)\n",
+        (
+            "def nested_loops(grid):\n"
+            "    total = 0\n"
+            "    for row in grid:\n"
+            "        for cell in row:\n"
+            "            if cell > 0:\n"
+            "                total += cell * 2\n"
+            "    return total\n"
+        ),
+        (
+            "import math\nimport heapq\n\n"
+            "class Cache:\n"
+            "    def __init__(self, cap):\n"
+            "        self.cap = cap\n"
+            "        self.heap = []\n"
+            "    def score(self, x):\n"
+            "        return math.log1p(x) + (1.0 / (x + 1.0))\n"
+        ),
+        (
+            "def comp_filter(items):\n"
+            "    vals = [x * x + 3 for x in items if x > 1]\n"
+            "    lookup = {i: v for i, v in enumerate(vals) if v < 100}\n"
+            "    return sum(lookup[k] for k in lookup)\n"
+        ),
+        (
+            "def multi_branch(a, b, c):\n"
+            "    if a > b and b > c:\n"
+            "        return a - c\n"
+            "    if a == b or b == c:\n"
+            "        return a + b + c\n"
+            "    if c > 10:\n"
+            "        return c * 3 - 1\n"
+            "    return 0\n"
+        ),
+        (
+            "def helpers_chain(xs):\n"
+            "    def f1(v):\n"
+            "        return v + 1\n"
+            "    def f2(v):\n"
+            "        return v * 2\n"
+            "    def f3(v):\n"
+            "        return f2(f1(v))\n"
+            "    return [f3(x) for x in xs]\n"
+        ),
+        (
+            "def nested_loops_v2(grid):\n"
+            "    total = 1\n"
+            "    for row in grid:\n"
+            "        for cell in row:\n"
+            "            if cell > 2:\n"
+            "                total += cell * 3\n"
+            "    return total\n"
+        ),
+    ]
+    vec = ast_structural_features(programs[1], require_code=True)
+    assert vec is not None and len(vec) == 14
+    assert vec[2] > 0.0 and vec[3] > 0.0  # loop_count and loop_nesting_max
+
+    journal = tmp_path / "ast_niches.jsonl"
+    probes = [
+        Probe(
+            "score",
+            fn=lambda code, _: ProbeOutput({"score": float(len(code))}, cost=5.0),
+            cost_prior=5.0,
+            is_target=True,
+        )
+    ]
+    # No niche_fn and no context -> auto AST structural clustering should open multiple ast_* niches!
+    evo = SpecEvolve(
+        probes,
+        seeds=[Candidate(p, candidate_id=f"p{i}") for i, p in enumerate(programs)],
+        ast_n_clusters=4,
+        journal_path=journal,
+        seed=3,
+    )
+    assert len(evo.elites) >= 3
+    assert all(k.startswith("ast_") for k in evo.elites)
+    assert evo.best_entry is not None and evo.best_entry.niche.startswith("ast_")
+
+    # Reload from journal -> exact same AST niches restored deterministically
+    evo2 = SpecEvolve(probes, ast_n_clusters=4, journal_path=journal, resume=True, seed=3)
+    assert set(evo2.elites.keys()) == set(evo.elites.keys())
+
+    # Opt-out auto_ast_niches=False collapses to single "default" niche as before
+    evo_off = SpecEvolve(
+        probes,
+        seeds=[Candidate(p, candidate_id=f"p{i}") for i, p in enumerate(programs[:3])],
+        auto_ast_niches=False,
+        seed=3,
+    )
+    assert list(evo_off.elites.keys()) == ["default"]
+
+
+def test_recurring_error_knowledge_deduplication_prompt_and_resume(tmp_path) -> None:
+    from specevolve import error_signature
+
+    s1 = error_signature(
+        "ERROR (evaluate) at gen=2 slot=0 role=exploit: ValueError: Job 14 op 3 violates precedence"
+    )
+    s2 = error_signature("ValueError: Job 9 op 1 violates precedence")
+    assert s1 == s2 and "precedence" in s1
+
+    def eval_fn(cand: dict, _state) -> ProbeOutput:
+        if cand.get("bad_prec"):
+            return ProbeOutput(
+                {},
+                cost=1.0,
+                invalid=True,
+                fail_reason=f"ValueError: Job {cand['job']} op {cand['op']} violates precedence",
+            )
+        if cand.get("boom"):
+            raise RuntimeError(f"ZeroDivisionError at /tmp/run_{cand['id']}/kernel.py line {cand['id']}")
+        return ProbeOutput(
+            {"score": float(cand["score"])},
+            cost=5.0,
+            meta={"failure_traces": cand.get("traces", [])},
+        )
+
+    journal = tmp_path / "errors.jsonl"
+    probes = [Probe("score", fn=eval_fn, cost_prior=5.0, is_target=True)]
+    evo = SpecEvolve(
+        probes,
+        batch_size=2,
+        asi_window=2,
+        max_error_knowledge=4,
+        journal_path=journal,
+        seed=5,
+    )
+    evo.seed([Candidate({"id": 0, "score": 50.0}, candidate_id="s0")])
+
+    # Trigger 3 variable-numbered precedence errors, 2 runtime crash errors, and 2 recurring traces
+    for i in range(3):
+        c = Candidate({"id": i + 1, "bad_prec": True, "job": 10 + i, "op": i}, candidate_id=f"bad_{i}")
+        r = evo.evaluator.evaluate(c.payload, candidate_id=c.candidate_id)
+        evo.tell(c, r, role="exploit", generation=1)
+
+    evo.step(
+        lambda ctx: Candidate({"id": 90 + ctx.slot, "boom": True}, candidate_id=f"boom_{ctx.slot}"),
+        batch_size=2,
+        catch_exceptions=True,
+    )
+
+    for i in range(2):
+        c = Candidate(
+            {"id": 20 + i, "score": 55.0 + i, "traces": [f"case_{i}: missed cache eviction cap 64"]}
+        )
+        r = evo.evaluator.evaluate(c.payload, candidate_id=f"tr_{i}")
+        evo.tell(c, r, role="exploit", generation=2)
+
+    # Flush _recent_asi with 6 unrelated diagnostics so raw ASI scrolls off while error_knowledge retains it!
+    for j in range(6):
+        evo._append_asi(f"unrelated early exit #{j}")
+
+    rec = evo.recurring_errors(min_count=2)
+    assert len(rec) >= 3
+    assert rec[0]["count"] == 3 and "precedence" in rec[0]["signature"]
+    assert any("zerodivisionerror" in r["signature"] and r["count"] == 2 for r in rec)
+
+    ctxs = evo.ask(batch_size=2)
+    assert len(ctxs[0].recurring_errors) >= 2
+    prompt = ctxs[0].to_prompt_context()
+    assert "RECURRING FAILURE MODES TO AVOID:" in prompt
+    assert "(3x)" in prompt and "precedence" in prompt
+
+    # Persisted across both journal resume and save()/load()
+    evo_resumed = SpecEvolve(probes, batch_size=2, journal_path=journal, resume=True, seed=5)
+    assert evo_resumed.recurring_errors(min_count=2)[0]["count"] == 3
+
+    snap_path = tmp_path / "snap.jsonl"
+    evo.save(snap_path)
+    evo_loaded = SpecEvolve.load(snap_path, probes, batch_size=2, seed=5)
+    assert evo_loaded.recurring_errors(min_count=2)[0]["count"] == 3
+
+
+def test_trajectory_digest_and_iterative_periodic_advisor(tmp_path) -> None:
+    from specevolve import format_trajectory_digest
+
+    advisor_history: list[tuple[int, str | None]] = []
+
+    def advisor(digest: dict, prev_advice: str | None) -> str:
+        advisor_history.append((digest["generation"], prev_advice))
+        sat = [r["niche"] for r in digest["saturated_niches"]]
+        und = [r["niche"] for r in digest["under_explored_niches"]]
+        prev_tag = "refined" if prev_advice else "initial"
+        return f"[{prev_tag}@g{digest['generation']}] avoid={sat} explore={und}"
+
+    probes = [
+        Probe(
+            "score",
+            fn=lambda c, _: ProbeOutput({"score": float(c["s"])}, cost=5.0),
+            cost_prior=5.0,
+            is_target=True,
+        )
+    ]
+    journal = tmp_path / "advisor.jsonl"
+    evo = SpecEvolve(
+        probes,
+        niche_fn=lambda c, _: str(c.payload["niche"]),
+        advisor_fn=advisor,
+        advisor_interval=2,
+        max_similarity=None,
+        batch_size=2,
+        journal_path=journal,
+        seed=4,
+    )
+    # Seed 3 niches: "busy_stale" gets 4 non-improving tries at gen 0..4, "rising" improves at gen 4, "untouched" has 1 try
+    for cid, niche, sc, gen in [
+        ("s_stale_0", "busy_stale", 60.0, 0),
+        ("s_stale_1", "busy_stale", 55.0, 1),
+        ("s_stale_2", "busy_stale", 54.0, 2),
+        ("s_stale_3", "busy_stale", 53.0, 3),
+        ("s_untouched", "untouched", 58.0, 0),
+        ("s_rising_0", "rising", 50.0, 0),
+        ("s_rising_1", "rising", 72.0, 4),
+    ]:
+        cand = Candidate({"id": cid, "niche": niche, "s": sc}, candidate_id=cid)
+        res = evo.evaluator.evaluate(cand.payload, candidate_id=cid)
+        evo.tell(cand, res, role="seed" if gen == 0 else "exploit", generation=gen)
+
+    evo.generation = 4
+    digest = evo.trajectory_digest(window_gens=3)
+    assert any(r["niche"] == "rising" for r in digest["improving_niches"])
+    assert any(r["niche"] == "busy_stale" for r in digest["saturated_niches"])
+    assert any(r["niche"] == "untouched" for r in digest["under_explored_niches"])
+
+    rendered = format_trajectory_digest(digest)
+    assert "Improving niches" in rendered and "rising" in rendered
+    assert "Saturated niches" in rendered and "busy_stale" in rendered
+    assert "Under-explored niches" in rendered and "untouched" in rendered
+
+    # First ask at gen 5 triggers advisor (interval=2, last=0); next at gen 7 passes previous advice!
+    ctxs_g5 = evo.ask(generation=5)
+    assert evo.advisor_calls == 1
+    assert advisor_history[0] == (5, None)
+    assert ctxs_g5[0].advisor_notes is not None and "[initial@g5]" in ctxs_g5[0].advisor_notes
+    assert "SEARCH TRAJECTORY ADVISOR NOTES:" in ctxs_g5[0].to_prompt_context()
+
+    ctxs_g7 = evo.ask(generation=7)
+    assert evo.advisor_calls == 2
+    assert advisor_history[1][0] == 7 and advisor_history[1][1] is not None
+    assert ctxs_g7[0].advisor_notes is not None and "[refined@g7]" in ctxs_g7[0].advisor_notes
+
+    # Advisor notes survive journal resume and save()/load()
+    evo_reloaded = SpecEvolve(probes, batch_size=2, journal_path=journal, resume=True, seed=4)
+    assert evo_reloaded.advisor_calls == 2
+    assert evo_reloaded._active_advisor_notes == ctxs_g7[0].advisor_notes
+
+
+def test_two_tier_speculator_and_sparse_frontier_navigator() -> None:
+    probes = [
+        Probe("cheap", fn=lambda c, _: ProbeOutput({"cheap": float(c["score"])}, cost=1.0), cost_prior=1.0),
+        Probe(
+            "full",
+            fn=lambda c, _: ProbeOutput({"full": float(c["score"])}, cost=20.0),
+            cost_prior=20.0,
+            is_target=True,
+        ),
+    ]
+    evo = SpecEvolve(
+        probes,
+        seeds=[Candidate({"id": f"s{i}", "score": 30.0 + 3.0 * i, "paradigm": "old"}) for i in range(4)],
+        batch_size=4,
+        max_similarity=None,
+        proposer_costs={"speculator": 1.0, "navigator": 15.0},
+        min_warmup=4,
+        seed=9,
+    )
+
+    spec_calls = {"n": 0}
+    nav_contexts: list[ProposalContext] = []
+
+    def cheap_speculator(ctx: ProposalContext) -> Candidate:
+        spec_calls["n"] += 1
+        assert ctx.is_navigator is False
+        assert ctx.proposer_name == "speculator"
+        # Speculator can only improve locally within whatever paradigm its parent has!
+        parent_p = ctx.parents[0].candidate.payload if ctx.parents else {"score": 35.0, "paradigm": "old"}
+        if parent_p.get("paradigm") == "breakthrough":
+            sc = min(98.0, float(parent_p["score"]) + 2.5)
+            return Candidate({"id": f"sp_{spec_calls['n']}", "score": sc, "paradigm": "breakthrough"})
+        sc = 40.0 + (spec_calls["n"] % 5) * 0.5
+        return Candidate({"id": f"sp_{spec_calls['n']}", "score": sc, "paradigm": "old"})
+
+    def frontier_navigator(ctx: ProposalContext) -> Candidate:
+        nav_contexts.append(ctx)
+        assert ctx.is_navigator is True
+        assert ctx.proposer_name == "navigator"
+        prompt = ctx.to_prompt_context()
+        assert "FRONTIER NAVIGATOR INTERVENTION" in prompt
+        assert "SEARCH TRAJECTORY DIGEST:" in prompt
+        return Candidate(
+            {
+                "id": f"nav_g{ctx.generation}_s{ctx.slot}",
+                "score": 85.0 + ctx.generation,
+                "paradigm": "breakthrough",
+            },
+            hypothesis="navigator paradigm jump",
+        )
+
+    res = evo.run(
+        cheap_speculator,
+        navigator=frontier_navigator,
+        navigator_interval=3,
+        navigator_on_stall=True,
+        generations=8,
+        max_workers=2,
+    )
+
+    # Frontier navigator fired sparsely (<= 4 slots out of 32 total), while cheap speculator did >85% of calls
+    assert res.navigator_interventions >= 2
+    assert 2 <= len(nav_contexts) <= 4
+    assert res.proposer_stats["speculator"]["calls"] >= 26
+    assert res.proposer_stats["navigator"]["calls"] == len(nav_contexts)
+    assert res.proposer_stats["navigator"]["frontier_wins"] >= 1
+    # Navigator unlocked the breakthrough paradigm, and cheap Speculator then climbed even higher on top of it!
+    assert res.best_result is not None and res.best_result.score is not None
+    assert res.best_result.score >= 92.0
+    # SpecEval pruned weak trials cheaply while letting the breakthrough climb to >= 95
+    assert res.best_result.score >= 95.0
+    assert res.eval_stats["early_exits"] >= 3
+    assert res.eval_stats["speedup_x"] > 1.10

@@ -6,9 +6,11 @@ import importlib
 import sys
 
 from specevolve import (
+    AST_FEATURE_NAMES,
     AdaptiveShardSplitter,
     AdaptiveVOIPolicy,
     AlwaysFullPolicy,
+    AstClusterArchive,
     Candidate,
     CascadePolicy,
     CascadeResult,
@@ -32,13 +34,27 @@ from specevolve import (
     StepTrace,
     ThresholdSpec,
     __version__,
+    ast_structural_features,
     compare_policies,
+    error_signature,
     format_asi,
     format_batch_asi,
+    format_trajectory_digest,
     replay_archive,
 )
 
-for _sub in ("asi", "conformal", "engine", "evolve", "linalg", "policy", "replay", "sharding", "types"):
+for _sub in (
+    "asi",
+    "conformal",
+    "engine",
+    "evolve",
+    "features",
+    "linalg",
+    "policy",
+    "replay",
+    "sharding",
+    "types",
+):
     _mod = importlib.import_module(f"specevolve.{_sub}")
     sys.modules.setdefault(f"speceval.{_sub}", _mod)
     globals()[_sub] = _mod
@@ -46,9 +62,11 @@ for _sub in ("asi", "conformal", "engine", "evolve", "linalg", "policy", "replay
 del importlib, sys, _sub, _mod
 
 __all__ = [
+    "AST_FEATURE_NAMES",
     "AdaptiveShardSplitter",
     "AdaptiveVOIPolicy",
     "AlwaysFullPolicy",
+    "AstClusterArchive",
     "Candidate",
     "CascadePolicy",
     "CascadeResult",
@@ -72,8 +90,11 @@ __all__ = [
     "StepTrace",
     "ThresholdSpec",
     "__version__",
+    "ast_structural_features",
     "compare_policies",
+    "error_signature",
     "format_asi",
     "format_batch_asi",
+    "format_trajectory_digest",
     "replay_archive",
 ]

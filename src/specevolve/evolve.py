@@ -27,6 +27,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .engine import SpecEval
+from .features import (
+    AstClusterArchive,
+    ast_structural_features,
+    error_signature,
+    format_trajectory_digest,
+)
 from .policy import AdaptiveVOIPolicy
 from .types import CascadeResult, EvaluationRecord, Probe
 
@@ -138,6 +144,10 @@ class ProposalContext:
     meta_guidance: str | None = None
     proposer_name: str | None = None
     island_velocity: float | None = None
+    recurring_errors: tuple[str, ...] = ()
+    advisor_notes: str | None = None
+    trajectory_digest: dict[str, Any] = field(default_factory=dict)
+    is_navigator: bool = False
 
     def to_prompt_context(self, *, max_payload_chars: int | None = None) -> str:
         """Format a ready-to-use reflection block for LLM-based proposers.
@@ -166,6 +176,12 @@ class ProposalContext:
             )
         if self.meta_guidance:
             lines.append(f"STRATEGIC META-GUIDANCE: {self.meta_guidance}")
+        if self.advisor_notes:
+            lines.append("SEARCH TRAJECTORY ADVISOR NOTES:")
+            lines.append(self.advisor_notes)
+        if self.is_navigator and self.trajectory_digest:
+            lines.append("SEARCH TRAJECTORY DIGEST:")
+            lines.append(format_trajectory_digest(self.trajectory_digest))
         if self.diversity.get("clustering_detected"):
             lines.append(
                 "DIVERSITY ALERT: Recent proposals clustered narrowly without frontier gain "
@@ -223,6 +239,11 @@ class ProposalContext:
             for trace in self.parent_failures:
                 lines.append(f"  - {trace}")
 
+        if self.recurring_errors:
+            lines.append("RECURRING FAILURE MODES TO AVOID:")
+            for err_line in self.recurring_errors:
+                lines.append(f"  - {err_line}")
+
         if self.recent_asi:
             lines.append("RECENT SPECEVAL DIAGNOSTICS (early exits & failures):")
             lines.extend(self.recent_asi)
@@ -253,6 +274,10 @@ class EvolutionResult:
     proposer_stats: dict[str, dict[str, Any]]
     stopped_reason: str
     slice_elites: dict[str, EliteEntry] = field(default_factory=dict)
+    advisor_calls: int = 0
+    navigator_interventions: int = 0
+    recurring_errors: list[dict[str, Any]] = field(default_factory=list)
+    trajectory_digest: dict[str, Any] = field(default_factory=dict)
 
 
 def _render_payload(payload: Any, *, max_chars: int | None = None) -> str:
@@ -418,6 +443,12 @@ class SpecEvolve:
         | None = None,
         meta_guidance_fn: Callable[[EvolutionResult, list[dict[str, Any]]], str | None] | None = None,
         meta_guidance_cooldown: int = 3,
+        advisor_fn: Callable[[dict[str, Any], str | None], str | None] | None = None,
+        advisor_interval: int = 4,
+        auto_ast_niches: bool = True,
+        ast_n_clusters: int = 8,
+        ast_recluster_every: int = 12,
+        max_error_knowledge: int = 24,
         explore_fraction: float = 0.25,
         clustered_explore_fraction: float = 0.50,
         velocity_beta: float = 0.70,
@@ -476,6 +507,10 @@ class SpecEvolve:
         self.curate_batch_fn = curate_batch_fn
         self.meta_guidance_fn = meta_guidance_fn
         self.meta_guidance_cooldown = max(1, int(meta_guidance_cooldown))
+        self.advisor_fn = advisor_fn
+        self.advisor_interval = max(1, int(advisor_interval))
+        self.auto_ast_niches = bool(auto_ast_niches)
+        self.max_error_knowledge = max(1, int(max_error_knowledge))
         self.explore_fraction = float(explore_fraction)
         self.clustered_explore_fraction = float(clustered_explore_fraction)
         self.velocity_beta = float(velocity_beta)
@@ -499,6 +534,13 @@ class SpecEvolve:
         self._niche_pulls: dict[str, int] = {}
         self._niche_rewards: dict[str, float] = {}
         self._niche_velocity: dict[str, float] = {}
+        self._niche_attempts: dict[str, int] = {}
+        self._niche_last_improved_gen: dict[str, int] = {}
+        self._ast_archive = AstClusterArchive(
+            n_clusters=ast_n_clusters,
+            recluster_every=ast_recluster_every,
+        )
+        self._error_knowledge: dict[str, dict[str, Any]] = {}
         self._pareto_visits: dict[str, int] = {}
         self._exploit_visits: dict[str, int] = {}
         self._component_visits: dict[str, int] = {}
@@ -512,6 +554,11 @@ class SpecEvolve:
         self._active_meta_guidance: str | None = None
         self._last_meta_gen: int = -10_000
         self.meta_guidance_calls: int = 0
+        self._active_advisor_notes: str | None = None
+        self._last_advisor_gen: int = 0
+        self.advisor_calls: int = 0
+        self._last_navigator_gen: int = 0
+        self.navigator_interventions: int = 0
         self.best_entry: EliteEntry | None = None
         self.clone_skips: int = 0
         self.novelty_rejections: int = 0
@@ -570,6 +617,9 @@ class SpecEvolve:
                     msg = str(row.get("message", ""))
                     if msg:
                         self._append_asi(msg)
+                        self._record_error_knowledge(
+                            msg, generation=int(row.get("generation", self.generation))
+                        )
                     continue
                 if kind == "meta_guidance":
                     memo = str(row.get("memo", "")).strip()
@@ -577,6 +627,41 @@ class SpecEvolve:
                         self._active_meta_guidance = memo
                         self._last_meta_gen = int(row.get("generation", self.generation))
                         self.meta_guidance_calls += 1
+                    continue
+                if kind == "advisor":
+                    notes = str(row.get("notes", "")).strip()
+                    if notes:
+                        self._active_advisor_notes = notes
+                        self._last_advisor_gen = int(row.get("generation", self.generation))
+                        self.advisor_calls += 1
+                    continue
+                if kind == "navigator":
+                    self._last_navigator_gen = max(
+                        self._last_navigator_gen, int(row.get("generation", self.generation))
+                    )
+                    self.navigator_interventions += 1
+                    continue
+                if kind == "error_knowledge":
+                    entries_map = row.get("entries")
+                    if isinstance(entries_map, Mapping):
+                        for sig, meta in entries_map.items():
+                            if not isinstance(meta, Mapping):
+                                continue
+                            cur = self._error_knowledge.get(str(sig))
+                            cnt = int(meta.get("count", 0))
+                            lgen = int(meta.get("last_gen", 0))
+                            sample = str(meta.get("sample", ""))
+                            if cur is None:
+                                self._error_knowledge[str(sig)] = {
+                                    "count": cnt,
+                                    "sample": sample,
+                                    "last_gen": lgen,
+                                }
+                            else:
+                                cur["count"] = max(int(cur["count"]), cnt)
+                                cur["last_gen"] = max(int(cur["last_gen"]), lgen)
+                                if sample and not cur.get("sample"):
+                                    cur["sample"] = sample
                     continue
                 entry = EliteEntry.from_dict(row.get("entry", row))
                 self.generation = max(self.generation, entry.generation)
@@ -599,6 +684,35 @@ class SpecEvolve:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         lines = [json.dumps({"kind": "entry", "entry": e.to_dict()}, default=str) for e in self.history]
+        if self._active_meta_guidance:
+            lines.append(
+                json.dumps(
+                    {
+                        "kind": "meta_guidance",
+                        "generation": self._last_meta_gen,
+                        "memo": self._active_meta_guidance,
+                    },
+                    default=str,
+                )
+            )
+        if self._active_advisor_notes:
+            lines.append(
+                json.dumps(
+                    {
+                        "kind": "advisor",
+                        "generation": self._last_advisor_gen,
+                        "notes": self._active_advisor_notes,
+                    },
+                    default=str,
+                )
+            )
+        if self._error_knowledge:
+            lines.append(
+                json.dumps(
+                    {"kind": "error_knowledge", "entries": self._error_knowledge},
+                    default=str,
+                )
+            )
         target.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8")
         self.evaluator.save(self._speceval_ledger_path(target))
 
@@ -616,6 +730,62 @@ class SpecEvolve:
         self._recent_asi.append(msg)
         if len(self._recent_asi) > self.asi_window * 2:
             self._recent_asi = self._recent_asi[-self.asi_window * 2 :]
+
+    def _record_error_knowledge(
+        self,
+        message: str,
+        *,
+        generation: int | None = None,
+        seen_sigs: set[str] | None = None,
+    ) -> None:
+        sig = error_signature(message)
+        if not sig:
+            return
+        if seen_sigs is not None:
+            if sig in seen_sigs:
+                return
+            seen_sigs.add(sig)
+        gen = self.generation if generation is None else int(generation)
+        sample = " ".join(str(message).strip().split())[:140]
+        cur = self._error_knowledge.get(sig)
+        if cur is None:
+            self._error_knowledge[sig] = {"count": 1, "sample": sample, "last_gen": gen}
+            if len(self._error_knowledge) > self.max_error_knowledge:
+                drop_sig = min(
+                    self._error_knowledge,
+                    key=lambda k: (
+                        int(self._error_knowledge[k]["count"]),
+                        int(self._error_knowledge[k]["last_gen"]),
+                        k,
+                    ),
+                )
+                del self._error_knowledge[drop_sig]
+        else:
+            cur["count"] = int(cur["count"]) + 1
+            cur["last_gen"] = max(int(cur["last_gen"]), gen)
+            if sample:
+                cur["sample"] = sample
+
+    def recurring_errors(self, *, min_count: int = 2, top_k: int = 6) -> list[dict[str, Any]]:
+        """Return deduplicated recurring failure modes observed across the run."""
+        rows = [
+            {
+                "signature": sig,
+                "count": int(meta["count"]),
+                "sample": str(meta["sample"]),
+                "last_gen": int(meta["last_gen"]),
+            }
+            for sig, meta in self._error_knowledge.items()
+            if int(meta["count"]) >= min_count
+        ]
+        rows.sort(key=lambda r: (-r["count"], -r["last_gen"], r["signature"]))
+        return rows[: max(0, int(top_k))]
+
+    def _format_recurring_errors(self, *, min_count: int = 2, top_k: int = 4) -> tuple[str, ...]:
+        return tuple(
+            f"({row['count']}x) {row['sample']}"
+            for row in self.recurring_errors(min_count=min_count, top_k=top_k)
+        )
 
     def _remember_candidate(self, cand: Candidate) -> None:
         fp = self.fingerprint_fn(cand) if self.fingerprint_fn is not None else None
@@ -714,19 +884,29 @@ class SpecEvolve:
         return clustered, div
 
     def _assign_niches(self, candidate: Candidate, result: CascadeResult) -> list[str]:
+        niches, _ = self._assign_niches_with_ast(candidate, result)
+        return niches
+
+    def _assign_niches_with_ast(
+        self, candidate: Candidate, result: CascadeResult
+    ) -> tuple[list[str], tuple[float, ...] | None]:
         if self.niche_fn is not None:
             raw = self.niche_fn(candidate, result)
             if isinstance(raw, str):
-                return [raw]
+                return [raw], None
             if raw is not None:
                 niches = [str(x) for x in raw if x is not None and str(x)]
                 if niches:
-                    return niches
+                    return niches, None
         if candidate.niche:
-            return [candidate.niche]
+            return [candidate.niche], None
         if result.context:
-            return [f"ctx:{result.context}"]
-        return ["default"]
+            return [f"ctx:{result.context}"], None
+        if self.auto_ast_niches:
+            vec = ast_structural_features(candidate.payload, require_code=True)
+            if vec is not None:
+                return [self._ast_archive.assign(vec)], vec
+        return ["default"], None
 
     def _extract_item_scores(
         self,
@@ -864,7 +1044,7 @@ class SpecEvolve:
 
         self._remember_candidate(cand)
 
-        niches = self._assign_niches(cand, result)
+        niches, ast_vec = self._assign_niches_with_ast(cand, result)
         primary_niche = niches[0]
         parsed_items = self._extract_item_scores(cand, result, item_scores)
         parsed_slices = self._extract_slice_scores(cand, result, slice_scores)
@@ -882,11 +1062,19 @@ class SpecEvolve:
             objectives=parsed_objs,
             failure_traces=parsed_traces,
         )
+        entry_idx = len(self.history)
         self.history.append(entry)
         self.role_counts[role] = self.role_counts.get(role, 0) + 1
 
         if result.exited_early or result.invalid:
             self._append_asi(self.evaluator.format_asi(result, include_steps=False))
+
+        cand_err_sigs: set[str] = set()
+        if result.invalid:
+            err_msg = result.exit_reason or f"invalid at {result.exit_stage}"
+            self._record_error_knowledge(err_msg, generation=gen, seen_sigs=cand_err_sigs)
+        for trace in parsed_traces[:3]:
+            self._record_error_knowledge(trace, generation=gen, seen_sigs=cand_err_sigs)
 
         improved_frontier = False
         improved_niche = False
@@ -897,6 +1085,43 @@ class SpecEvolve:
 
         if survived_full:
             sc = float(result.score)  # type: ignore[arg-type]
+            if ast_vec is not None:
+                assigned_niche, remap = self._ast_archive.add(entry_idx, ast_vec)
+                if remap is not None:
+                    for old_k in [k for k in self.elites if k.startswith("ast_")]:
+                        del self.elites[old_k]
+                    for r_idx, new_niche in remap.items():
+                        if isinstance(r_idx, int) and 0 <= r_idx < len(self.history):
+                            updated = replace(self.history[r_idx], niche=new_niche)
+                            self.history[r_idx] = updated
+                            cur_ast = self.elites.get(new_niche)
+                            if updated.score is not None and (
+                                cur_ast is None or cur_ast.score is None or updated.score > cur_ast.score
+                            ):
+                                self.elites[new_niche] = updated
+                    for k, el in self.elites.items():
+                        if k.startswith("ast_"):
+                            self._niche_last_improved_gen[k] = el.generation
+                    entry = self.history[entry_idx]
+                    primary_niche = assigned_niche
+                    niches = [assigned_niche]
+                    cur_assigned = self.elites.get(assigned_niche)
+                    if (
+                        cur_assigned is not None
+                        and cur_assigned.result.candidate_id == entry.result.candidate_id
+                    ):
+                        improved_niche = True
+                    if self.best_entry is not None:
+                        for h_ent in reversed(self.history):
+                            if h_ent.result.candidate_id == self.best_entry.result.candidate_id:
+                                self.best_entry = h_ent
+                                break
+                elif assigned_niche != primary_niche:
+                    entry = replace(entry, niche=assigned_niche)
+                    self.history[entry_idx] = entry
+                    primary_niche = assigned_niche
+                    niches = [assigned_niche]
+
             improved_frontier = self._best_score is None or sc > self._best_score
             if improved_frontier:
                 self._best_score = sc
@@ -910,6 +1135,7 @@ class SpecEvolve:
                 cur = self.elites.get(niche)
                 if cur is None or cur.score is None or sc > cur.score:
                     self.elites[niche] = replace(entry, niche=niche)
+                    self._niche_last_improved_gen[niche] = gen
                     improved_niche = True
 
             for sname, sval in parsed_slices.items():
@@ -925,6 +1151,7 @@ class SpecEvolve:
                 if better_slice:
                     prev_sval = cur_sl[0] if cur_sl is not None else sval
                     self._slice_elites[sname] = (float(sval), replace(entry, niche=f"slice:{sname}"))
+                    self._niche_last_improved_gen[f"slice:{sname}"] = gen
                     improved_slice = True
                     if eff_niche_target == f"slice:{sname}":
                         improved_target_slice = True
@@ -937,6 +1164,12 @@ class SpecEvolve:
                 cur_sp = self._feature_specialists.get(pname)
                 if cur_sp is None or pval > cur_sp[0]:
                     self._feature_specialists[pname] = (float(pval), entry)
+
+        attempt_keys = set(niches)
+        if eff_niche_target:
+            attempt_keys.add(eff_niche_target)
+        for ak in attempt_keys:
+            self._niche_attempts[ak] = self._niche_attempts.get(ak, 0) + 1
 
         # Update UCB1 rewards and per-island local improvement velocity
         reward = (
@@ -1074,10 +1307,7 @@ class SpecEvolve:
             return champ
 
         items = list(pool.items())
-        weights = [
-            wt / ((1.0 + self._exploit_visits.get(cid, 0)) ** 2)
-            for cid, (wt, _) in items
-        ]
+        weights = [wt / ((1.0 + self._exploit_visits.get(cid, 0)) ** 2) for cid, (wt, _) in items]
         total = sum(weights)
         chosen_cid, (_, chosen_entry) = items[-1]
         if total > 0.0:
@@ -1106,9 +1336,7 @@ class SpecEvolve:
         # so item-level Pareto outliers cannot starve structured slice specialists.
         inst = self._instance_pareto_weights()
         pareto_alts = [(cid, wt, entry) for cid, (wt, entry) in inst.items() if cid != champ_id]
-        comp_pareto = [
-            x for x in pareto_alts if x[2].score is not None and float(x[2].score) >= niche_floor
-        ]
+        comp_pareto = [x for x in pareto_alts if x[2].score is not None and float(x[2].score) >= niche_floor]
         if comp_pareto:
             pareto_alts = comp_pareto
         has_slice_islands = bool(self._slice_elites)
@@ -1308,6 +1536,141 @@ class SpecEvolve:
         roles.extend(["explore"] * n_explore)
         return roles
 
+    def trajectory_digest(self, *, window_gens: int = 3) -> dict[str, Any]:
+        """Synthesize region-level search progress (leaders, improving, saturated, and under-explored niches)."""
+        win = max(1, int(window_gens))
+        ranked = self._valid_ranked()
+        total = len(self.history)
+        valid_count = len(ranked)
+        early_exits = sum(1 for e in self.history if e.result.exited_early)
+        invalid_count = sum(1 for e in self.history if e.result.invalid)
+        stagnant_gens = (
+            max(0, self.generation - self.best_entry.generation) if self.best_entry is not None else 0
+        )
+
+        leaders = [
+            {
+                "candidate_id": e.result.candidate_id,
+                "score": float(e.score),  # type: ignore[arg-type]
+                "niche": e.niche,
+                "generation": e.generation,
+                "role": e.role,
+                "hypothesis": e.candidate.hypothesis[:100],
+                "proposer": e.candidate.meta.get("proposer"),
+            }
+            for e in ranked[:5]
+            if e.score is not None
+        ]
+
+        regions: list[dict[str, Any]] = []
+        for niche, entry in self.elites.items():
+            if entry.score is None:
+                continue
+            elite_gen = self._niche_last_improved_gen.get(niche, entry.generation)
+            attempts = max(1, self._niche_attempts.get(niche, 0))
+            regions.append(
+                {
+                    "niche": niche,
+                    "best_score": float(entry.score),
+                    "elite_generation": elite_gen,
+                    "stale_generations": max(0, self.generation - elite_gen),
+                    "attempts": attempts,
+                }
+            )
+        for sname, (sval, entry) in self._slice_elites.items():
+            skey = f"slice:{sname}"
+            elite_gen = self._niche_last_improved_gen.get(skey, entry.generation)
+            attempts = max(1, self._niche_attempts.get(skey, 0))
+            regions.append(
+                {
+                    "niche": skey,
+                    "best_score": float(sval),
+                    "elite_generation": elite_gen,
+                    "stale_generations": max(0, self.generation - elite_gen),
+                    "attempts": attempts,
+                }
+            )
+
+        improving = sorted(
+            [r for r in regions if r["elite_generation"] > 0 and r["stale_generations"] <= win],
+            key=lambda r: (-r["elite_generation"], -r["best_score"], r["niche"]),
+        )
+        saturated = sorted(
+            [r for r in regions if r["attempts"] >= 3 and r["stale_generations"] >= win],
+            key=lambda r: (-r["attempts"], -r["stale_generations"], r["niche"]),
+        )
+        saturated_keys = {r["niche"] for r in saturated}
+        under_explored = sorted(
+            [r for r in regions if r["niche"] not in saturated_keys],
+            key=lambda r: (r["attempts"], -r["best_score"], r["niche"]),
+        )[:6]
+
+        role_summary = {
+            role: {
+                "count": cnt,
+                "frontier_wins": self.role_improvements.get(role, 0),
+            }
+            for role, cnt in sorted(self.role_counts.items())
+        }
+
+        return {
+            "generation": self.generation,
+            "total_evaluated": total,
+            "valid_count": valid_count,
+            "early_exits": early_exits,
+            "invalid_count": invalid_count,
+            "accept_rate": round(valid_count / total, 3) if total else 0.0,
+            "best_score": self._best_score,
+            "stagnant_generations": stagnant_gens,
+            "improvement_velocity": round(self._velocity_ema, 4),
+            "leaders": leaders,
+            "improving_niches": improving[:6],
+            "saturated_niches": saturated[:6],
+            "under_explored_niches": under_explored,
+            "role_summary": role_summary,
+            "recurring_errors": self.recurring_errors(min_count=2, top_k=6),
+        }
+
+    def _maybe_refresh_advisor(
+        self,
+        clustered: bool,
+        digest: dict[str, Any],
+        *,
+        catch_exceptions: bool = True,
+    ) -> None:
+        if self.advisor_fn is None or not self.history:
+            return
+        periodic_due = (
+            self.generation >= self.advisor_interval
+            and (self.generation - self._last_advisor_gen) >= self.advisor_interval
+        )
+        stall_due = (clustered or (self.generation >= 2 and self._velocity_ema < 0.15)) and (
+            self.generation - self._last_advisor_gen
+        ) >= max(2, self.advisor_interval // 2)
+        if not (periodic_due or stall_due):
+            return
+        try:
+            notes = self.advisor_fn(digest, self._active_advisor_notes)
+        except Exception as exc:
+            if not catch_exceptions:
+                raise
+            msg = f"ERROR (advisor): {type(exc).__name__}: {exc}"
+            self._append_asi(msg)
+            self._record_error_knowledge(msg, generation=self.generation)
+            self._last_advisor_gen = self.generation
+            return
+        self._last_advisor_gen = self.generation
+        if notes and str(notes).strip():
+            self._active_advisor_notes = str(notes).strip()
+            self.advisor_calls += 1
+            self._append_journal_row(
+                {
+                    "kind": "advisor",
+                    "generation": self.generation,
+                    "notes": self._active_advisor_notes,
+                }
+            )
+
     def _maybe_refresh_meta_guidance(self, clustered: bool, *, catch_exceptions: bool = True) -> None:
         if self.meta_guidance_fn is None:
             return
@@ -1354,7 +1717,9 @@ class SpecEvolve:
         if clustered:
             self.clustering_triggers += 1
 
+        digest = self.trajectory_digest()
         self._maybe_refresh_meta_guidance(clustered, catch_exceptions=self.catch_exceptions)
+        self._maybe_refresh_advisor(clustered, digest, catch_exceptions=self.catch_exceptions)
 
         roles = self._plan_roles(k, clustered)
         leaderboard = tuple(self._valid_ranked()[: self.leaderboard_size])
@@ -1367,6 +1732,7 @@ class SpecEvolve:
                 "probe_scalars": dict(self.best_entry.result.probe_scalars),
             }
         recent_asi = tuple(self._recent_asi[-self.asi_window :])
+        recurring_errs = self._format_recurring_errors()
 
         contexts: list[ProposalContext] = []
         for slot, role in enumerate(roles):
@@ -1431,6 +1797,9 @@ class SpecEvolve:
                         if niche_target is not None
                         else None
                     ),
+                    recurring_errors=recurring_errs,
+                    advisor_notes=self._active_advisor_notes,
+                    trajectory_digest=digest,
                 )
             )
         return contexts
@@ -1442,7 +1811,10 @@ class SpecEvolve:
             f"{type(exc).__name__}: {exc}"
         )
         self._append_asi(msg)
-        self._append_journal_row({"kind": "error", "stage": stage, "message": msg})
+        self._record_error_knowledge(f"{type(exc).__name__}: {exc}", generation=ctx.generation)
+        self._append_journal_row(
+            {"kind": "error", "stage": stage, "generation": ctx.generation, "message": msg}
+        )
 
     def _check_novelty(
         self,
@@ -1551,6 +1923,34 @@ class SpecEvolve:
         if len(self._recent_dup_flags) > 48:
             self._recent_dup_flags = self._recent_dup_flags[-48:]
 
+    def _should_invoke_navigator(
+        self,
+        gen: int,
+        clustered: bool,
+        *,
+        navigator_interval: int,
+        navigator_on_stall: bool,
+    ) -> bool:
+        interval = int(navigator_interval)
+        periodic = interval > 0 and gen >= interval and (gen - self._last_navigator_gen) >= interval
+        cooldown = max(2, interval // 2) if interval > 0 else 2
+        stalled = (
+            navigator_on_stall
+            and gen >= 2
+            and (clustered or self._velocity_ema < 0.15)
+            and (gen - self._last_navigator_gen) >= cooldown
+        )
+        return periodic or stalled
+
+    @staticmethod
+    def _select_navigator_slots(contexts: Sequence[ProposalContext], n_slots: int) -> set[int]:
+        priority = {"explore": 0, "crossover": 1, "niche": 2, "exploit": 3}
+        ordered = sorted(
+            range(len(contexts)),
+            key=lambda i: (priority.get(contexts[i].role, 9), i),
+        )
+        return set(ordered[: max(1, min(int(n_slots), len(contexts)))])
+
     def step(
         self,
         propose_fn: ProposerFn | Mapping[str, ProposerFn],
@@ -1560,20 +1960,60 @@ class SpecEvolve:
         deadline: float | None = None,
         max_workers: int = 1,
         catch_exceptions: bool | None = None,
+        navigator: ProposerFn | None = None,
+        navigator_interval: int = 5,
+        navigator_on_stall: bool = True,
+        navigator_slots: int = 1,
     ) -> list[EliteEntry]:
-        """Run one generation: ask -> propose (single or UCB1 ensemble) -> curate -> SpecEval -> tell."""
+        """Run one generation: ask -> propose (single, UCB1 ensemble, or Speculator+Navigator) -> curate -> SpecEval -> tell."""
         safe = self.catch_exceptions if catch_exceptions is None else bool(catch_exceptions)
         self._gen_start_best = self._best_score
         contexts = self.ask(batch_size=batch_size)
 
+        clustered_now = bool(contexts and contexts[0].diversity.get("clustering_detected"))
+        nav_indices: set[int] = set()
+        if (
+            navigator is not None
+            and contexts
+            and self._should_invoke_navigator(
+                self.generation,
+                clustered_now,
+                navigator_interval=navigator_interval,
+                navigator_on_stall=navigator_on_stall,
+            )
+        ):
+            nav_indices = self._select_navigator_slots(contexts, navigator_slots)
+            self._last_navigator_gen = self.generation
+            self.navigator_interventions += 1
+            self._append_journal_row({"kind": "navigator", "generation": self.generation})
+
         proposers: Mapping[str, ProposerFn] | None = propose_fn if isinstance(propose_fn, Mapping) else None
         slot_fns: list[tuple[ProposalContext, ProposerFn]] = []
         pending_pulls: dict[str, int] = {}
-        for ctx in contexts:
-            if proposers is not None:
+        for idx, ctx in enumerate(contexts):
+            if idx in nav_indices and navigator is not None:
+                nav_directive = (
+                    "FRONTIER NAVIGATOR INTERVENTION: Use the full trajectory digest below to break "
+                    "into an under-explored or qualitatively new paradigm rather than refining "
+                    "saturated regions. " + ctx.directive
+                )
+                slot_fns.append(
+                    (
+                        replace(
+                            ctx,
+                            proposer_name="navigator",
+                            is_navigator=True,
+                            directive=nav_directive,
+                        ),
+                        navigator,
+                    )
+                )
+            elif proposers is not None:
                 pname = self._select_proposer(proposers, pending_pulls)
                 pending_pulls[pname] = pending_pulls.get(pname, 0) + 1
                 slot_fns.append((replace(ctx, proposer_name=pname), proposers[pname]))
+            elif navigator is not None:
+                slot_fns.append((replace(ctx, proposer_name="speculator"), propose_fn))  # type: ignore[arg-type]
             else:
                 slot_fns.append((ctx, propose_fn))  # type: ignore[arg-type]
 
@@ -1735,6 +2175,10 @@ class SpecEvolve:
         timeout_s: float | None = None,
         max_workers: int = 1,
         catch_exceptions: bool | None = None,
+        navigator: ProposerFn | None = None,
+        navigator_interval: int = 5,
+        navigator_on_stall: bool = True,
+        navigator_slots: int = 1,
     ) -> EvolutionResult:
         """Run up to ``generations`` of SpecEval-coupled evolution."""
         deadline = (time.monotonic() + float(timeout_s)) if timeout_s is not None else None
@@ -1752,6 +2196,10 @@ class SpecEvolve:
                 deadline=deadline,
                 max_workers=max_workers,
                 catch_exceptions=catch_exceptions,
+                navigator=navigator,
+                navigator_interval=navigator_interval,
+                navigator_on_stall=navigator_on_stall,
+                navigator_slots=navigator_slots,
             )
             if cost_budget is not None and self.total_cost >= cost_budget:
                 stopped_reason = "cost_budget_reached"
@@ -1772,6 +2220,7 @@ class SpecEvolve:
                 "frontier_wins": self._proposer_wins.get(name, 0),
                 "cost": self.proposer_costs.get(name, 1.0),
             }
+        digest = self.trajectory_digest()
         return EvolutionResult(
             best_candidate=self.best_entry.candidate if self.best_entry is not None else None,
             best_result=self.best_entry.result if self.best_entry is not None else None,
@@ -1792,4 +2241,8 @@ class SpecEvolve:
             proposer_stats=p_stats,
             stopped_reason=stopped_reason,
             slice_elites=self.slice_elites,
+            advisor_calls=self.advisor_calls,
+            navigator_interventions=self.navigator_interventions,
+            recurring_errors=digest["recurring_errors"],
+            trajectory_digest=digest,
         )
