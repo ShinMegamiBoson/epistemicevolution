@@ -625,7 +625,12 @@ def test_substantive_surgical_edit_on_large_parent_is_not_rejected_as_near_dup()
     )
 
     probes = [
-        Probe("score", fn=lambda c, _: ProbeOutput({"score": float(len(c) % 97)}, cost=5.0), cost_prior=5.0, is_target=True)
+        Probe(
+            "score",
+            fn=lambda c, _: ProbeOutput({"score": float(len(c) % 97)}, cost=5.0),
+            cost_prior=5.0,
+            is_target=True,
+        )
     ]
     evo = SpecEvolve(
         probes,
@@ -654,3 +659,73 @@ def test_substantive_surgical_edit_on_large_parent_is_not_rejected_as_near_dup()
     # 4. Explore slot copying the large parent (+ surgical edit) -> still REJECTED as near_dup!
     st_exp, _ = evo._check_novelty(Candidate(surgical_edit_b), batch_fps, batch_shingles, role="explore")
     assert st_exp == "near_dup"
+
+
+def test_weakest_slice_first_champion_led_slice_velocity_spread_and_retry_role() -> None:
+    """Verify three evolution fixes:
+    1) Unpulled slice islands prioritize the weakest (highest-headroom) slice first, even when #1 leads it.
+    2) Weak Gen-0 baseline seeds do not inflate _archive_score_spread() and suppress breakthrough velocity.
+    3) Novelty retry fallback to explore records role='explore' instead of the original slot role.
+    """
+    slice_map = {
+        "zero_seed": {"hard": 0.0, "easy": 0.0},
+        "champ": {"hard": 50.0, "easy": 88.0},  # avg 69.0 (#1 overall AND leads weak 'hard' slice!)
+        "easy_spec": {"hard": 30.0, "easy": 92.0},  # avg 61.0 (leads already-strong 'easy' slice)
+    }
+
+    def eval_fn(name: str, _state) -> ProbeOutput:
+        sl = slice_map.get(name, {"hard": 70.0, "easy": 72.0})
+        return ProbeOutput({"score": sum(sl.values()) / len(sl)}, cost=5.0, meta={"slice_scores": sl})
+
+    evo = SpecEvolve(
+        [Probe("score", fn=eval_fn, cost_prior=5.0, is_target=True)],
+        seeds=[Candidate(k, candidate_id=k) for k in slice_map],
+        batch_size=4,
+        max_similarity=None,
+        seed=0,
+    )
+
+    # 1) First unpulled slice island must target the weakest slice ('hard' = 50.0), even though #1 leads it!
+    nkey, nparent = evo._pick_niche_elite()
+    assert nkey == "slice:hard"
+    assert nparent is not None and nparent.candidate.payload == "champ"
+
+    # 2) Add 4 evolved entries around 70..75 and check _archive_score_spread ignores the 0.0 Gen-0 seed
+    for idx, sc in enumerate((70.0, 71.0, 72.0, 74.0)):
+        c = Candidate(f"ev_{idx}", candidate_id=f"ev_{idx}")
+        r = evo.evaluator.evaluate("ev_dummy", candidate_id=f"ev_{idx}")
+        r.score = sc
+        evo.tell(c, r, role="exploit", generation=1)
+    assert evo._archive_score_spread() < 10.0  # NOT inflated to 74.0 by zero_seed!
+
+    # 3) Retry fallback to explore records role='explore' on the returned entry
+    base_code = "def f(x):\n    y = x + 1\n    z = y * 2\n    return z + 3\n"
+    evo_r = SpecEvolve(
+        [
+            Probe(
+                "score",
+                fn=lambda c, _: ProbeOutput({"score": float(len(c))}, cost=1.0),
+                cost_prior=1.0,
+                is_target=True,
+            )
+        ],
+        seeds=[Candidate(base_code, candidate_id="s0")],
+        batch_size=1,
+        max_similarity=0.80,
+        max_clone_retries=2,
+        explore_fraction=0.0,
+        seed=1,
+    )
+    calls = {"n": 0}
+
+    def stubborn_then_fresh(ctx: ProposalContext) -> Candidate:
+        calls["n"] += 1
+        if ctx.role != "explore":
+            return Candidate(base_code)  # exact clone -> retry 1 (same role) -> retry 2 (fallback explore)
+        return Candidate("def totally_new_algorithm(arr):\n    return sum(v * v for v in arr)\n")
+
+    entries = evo_r.step(stubborn_then_fresh, batch_size=1)
+    assert len(entries) == 1
+    assert entries[0].role == "explore"
+    assert evo_r.role_counts.get("explore", 0) == 1
+    assert evo_r.role_counts.get("exploit", 0) == 0

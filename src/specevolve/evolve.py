@@ -348,6 +348,12 @@ def _role_directive(
             + comp_hint
         )
     if role == "niche":
+        if niche_target and niche_target.startswith("slice:"):
+            sname = niche_target[len("slice:") :]
+            return (
+                f"Mutate this specialist to push slice '{sname}' substantially higher "
+                "without regressing overall performance." + comp_hint
+            )
         target = f" in niche '{niche_target}'" if niche_target else ""
         return (
             f"Mutate the specialist elite{target} to push its distinct strategy higher rather than "
@@ -663,7 +669,17 @@ class SpecEvolve:
         return entries
 
     def _archive_score_spread(self) -> float:
-        scores = [float(e.score) for e in self._valid_ranked() if e.score is not None]
+        ranked = self._valid_ranked()
+        evolved = [float(e.score) for e in ranked if e.role != "seed" and e.score is not None]
+        if len(evolved) >= 4:
+            # Measure spread across the active upper 75% of evolved candidates so weak
+            # Gen-0 baseline seeds or single catastrophic outliers cannot inflate spread
+            # and suppress improvement velocity during real breakthroughs.
+            q75_idx = max(1, int(0.75 * (len(evolved) - 1)))
+            evolved_spread = evolved[0] - evolved[q75_idx]
+            if evolved_spread > 1e-6:
+                return evolved_spread
+        scores = [float(e.score) for e in ranked if e.score is not None]
         if len(scores) < 2:
             return 1.0
         return max(max(scores) - min(scores), 1e-6)
@@ -1047,15 +1063,12 @@ class SpecEvolve:
         pool: list[tuple[str, EliteEntry]] = []
         seen_ids: set[str] = {champ_id} if champ_id is not None else set()
 
-        # Per-slice specialist islands (each slice is its own UCB1 island; prefer non-champion specialists)
-        non_champ_slices = [
-            (f"slice:{sname}", entry)
-            for sname, (_, entry) in self._slice_elites.items()
-            if entry.result.candidate_id != champ_id
-        ]
-        if non_champ_slices:
-            pool.extend(non_champ_slices)
-            for _, entry in non_champ_slices:
+        # Per-slice specialist islands: keep EVERY slice eligible (including slices currently
+        # led by the overall champion) so lagging slices led by #1 are never dropped from
+        # specialist optimization.
+        if self._slice_elites:
+            for sname, (_, entry) in self._slice_elites.items():
+                pool.append((f"slice:{sname}", entry))
                 seen_ids.add(entry.result.candidate_id)
 
         for niche, entry in self.elites.items():
@@ -1067,15 +1080,10 @@ class SpecEvolve:
                 if entry.result.candidate_id not in seen_ids:
                     pool.append((f"pareto:{entry.niche}", entry))
                     seen_ids.add(entry.result.candidate_id)
-        for pname, (_, entry) in self._feature_specialists.items():
-            if entry.result.candidate_id not in seen_ids:
-                pool.append((f"specialist:{pname}", entry))
-                seen_ids.add(entry.result.candidate_id)
-
-        # If every slice is currently led by the overall champion and no distinct alt exists,
-        # still allow targeted per-slice specialist refinement over all slice islands.
-        if not pool and self._slice_elites:
-            pool.extend((f"slice:{sname}", entry) for sname, (_, entry) in self._slice_elites.items())
+            for pname, (_, entry) in self._feature_specialists.items():
+                if entry.result.candidate_id not in seen_ids:
+                    pool.append((f"specialist:{pname}", entry))
+                    seen_ids.add(entry.result.candidate_id)
 
         if not pool:
             ranked = self._valid_ranked()
@@ -1085,22 +1093,23 @@ class SpecEvolve:
                 return self.best_entry.niche, self.best_entry
             return None, None
 
-        # AdaEvolve-style UCB1 niche allocation: try every island once, then balance reward vs uncertainty
+        # AdaEvolve-style UCB1 niche allocation: try every island once (weakest / highest-headroom
+        # slice islands first, then strongest behavioral niches), then balance reward vs uncertainty.
         total_pulls = sum(self._niche_pulls.get(k, 0) for k, _ in pool)
 
-        def _ucb_score(item: tuple[str, EliteEntry]) -> tuple[int, float, float]:
+        def _ucb_score(item: tuple[str, EliteEntry]) -> tuple[int, float, float, float]:
             nkey, entry = item
             pulls = self._niche_pulls.get(nkey, 0)
+            ov_sc = float(entry.score) if entry.score is not None else float("-inf")
             if pulls == 0:
                 if nkey.startswith("slice:"):
                     sname = nkey[len("slice:") :]
-                    init_sc = self._slice_elites.get(sname, (float("-inf"), entry))[0]
-                else:
-                    init_sc = float(entry.score) if entry.score is not None else float("-inf")
-                return (1, init_sc, self.rng.random())
+                    sl_sc = self._slice_elites.get(sname, (float("inf"), entry))[0]
+                    return (2, -sl_sc, ov_sc, self.rng.random())
+                return (1, ov_sc, 0.0, self.rng.random())
             mean_r = self._niche_rewards.get(nkey, 0.0) / pulls
             ucb = mean_r + self.ucb_c * math.sqrt(math.log(total_pulls + 1.0) / pulls)
-            return (0, ucb, self.rng.random())
+            return (0, ucb, ov_sc, self.rng.random())
 
         chosen_niche, chosen_entry = max(pool, key=_ucb_score)
         self._niche_pulls[chosen_niche] = self._niche_pulls.get(chosen_niche, 0) + 1
@@ -1205,7 +1214,13 @@ class SpecEvolve:
         n_explore = min(max_explore, max(1 if eff_frac > 0 else 0, round(batch_size * eff_frac)))
         # On 4+ batches under clustering/cooling, reserve 1 crossover slot on even generations
         # so specialist-merging crossover is never permanently starved to 0%.
-        if batch_size >= 4 and n_explore >= 2 and (batch_size - n_explore) == 2 and self.generation >= 2 and (self.generation % 2 == 0):
+        if (
+            batch_size >= 4
+            and n_explore >= 2
+            and (batch_size - n_explore) == 2
+            and self.generation >= 2
+            and (self.generation % 2 == 0)
+        ):
             n_explore -= 1
         remaining = batch_size - n_explore
         roles: list[SlotRole] = ["exploit"]
@@ -1399,8 +1414,8 @@ class SpecEvolve:
         *,
         max_retries: int | None = None,
         catch_exceptions: bool = True,
-    ) -> tuple[Candidate | None, str]:
-        """Returns ``(candidate_or_None, status)`` where status is ``'ok'|'clone'|'near_dup'|'error'``."""
+    ) -> tuple[Candidate | None, str, ProposalContext]:
+        """Returns ``(candidate_or_None, status, final_ctx)`` where status is ``'ok'|'clone'|'near_dup'|'error'``."""
         limit = self.max_clone_retries if max_retries is None else max(0, int(max_retries))
         retries = 0
         cur_ctx = ctx
@@ -1412,7 +1427,7 @@ class SpecEvolve:
                 if not catch_exceptions:
                     raise
                 self._record_error("propose", cur_ctx, exc)
-                return None, "error"
+                return None, "error", cur_ctx
             self._eval_counter += 1
             cand = _coerce_candidate(
                 raw,
@@ -1424,11 +1439,11 @@ class SpecEvolve:
             status, sim = self._check_novelty(cand, batch_fps, batch_shingles, role=cur_ctx.role)
             if status == "ok":
                 self._accept_into_batch(cand, batch_fps, batch_shingles)
-                return cand, ("ok" if retries == 0 else last_reject)
+                return cand, ("ok" if retries == 0 else last_reject), cur_ctx
 
             last_reject = status
             if retries >= limit:
-                return None, status
+                return None, status, cur_ctx
             retries += 1
             if status == "clone":
                 reject_msg = (
@@ -1449,6 +1464,7 @@ class SpecEvolve:
                     role="explore",
                     hide_champion=True,
                     parents=(),
+                    niche_target=None,
                     recent_asi=cur_ctx.recent_asi + (reject_msg,),
                 )
 
@@ -1535,9 +1551,10 @@ class SpecEvolve:
                                 role="explore",
                                 hide_champion=True,
                                 parents=(),
+                                niche_target=None,
                                 recent_asi=ctx.recent_asi + (reject_msg,),
                             )
-                        cand, final_status = self._propose_unique(
+                        cand, final_status, final_ctx = self._propose_unique(
                             fn,
                             retry_ctx,
                             batch_fps,
@@ -1546,19 +1563,21 @@ class SpecEvolve:
                             catch_exceptions=safe,
                         )
                     else:
-                        cand, final_status = None, status
+                        cand, final_status, final_ctx = None, status, ctx
                     if cand is None:
                         if final_status == "near_dup":
                             self.novelty_rejections += 1
                         elif final_status == "clone":
                             self.clone_skips += 1
                         self._record_proposer_outcome(ctx.proposer_name, 0.0, False)
-                    proposed.append((ctx, cand))
+                    proposed.append((final_ctx, cand))
         else:
             for ctx, fn in slot_fns:
                 if deadline is not None and time.monotonic() >= deadline:
                     break
-                cand, status = self._propose_unique(fn, ctx, batch_fps, batch_shingles, catch_exceptions=safe)
+                cand, status, final_ctx = self._propose_unique(
+                    fn, ctx, batch_fps, batch_shingles, catch_exceptions=safe
+                )
                 self._record_dup_flag(status in ("clone", "near_dup"))
                 if cand is None:
                     if status == "near_dup":
@@ -1566,7 +1585,7 @@ class SpecEvolve:
                     elif status == "clone":
                         self.clone_skips += 1
                     self._record_proposer_outcome(ctx.proposer_name, 0.0, False)
-                proposed.append((ctx, cand))
+                proposed.append((final_ctx, cand))
 
         # Optional GEPA-Curator batch-level curation hook before evaluation
         if self.curate_batch_fn is not None:
