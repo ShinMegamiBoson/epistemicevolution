@@ -963,7 +963,15 @@ def test_recurring_error_knowledge_deduplication_prompt_and_resume(tmp_path) -> 
 
     for i in range(2):
         c = Candidate(
-            {"id": 20 + i, "score": 55.0 + i, "traces": [f"case_{i}: missed cache eviction cap 64"]}
+            {
+                "id": 20 + i,
+                "score": 55.0 + i,
+                "traces": [
+                    "weakest_regimes:prefill_std=60.5, odd_unaligned=66.6",
+                    f"dev_prefill_std_0{i}=52.5",
+                    f"case_{i}: missed cache eviction cap 64",
+                ],
+            }
         )
         r = evo.evaluator.evaluate(c.payload, candidate_id=f"tr_{i}")
         evo.tell(c, r, role="exploit", generation=2)
@@ -976,6 +984,8 @@ def test_recurring_error_knowledge_deduplication_prompt_and_resume(tmp_path) -> 
     assert len(rec) >= 3
     assert rec[0]["count"] == 3 and "precedence" in rec[0]["signature"]
     assert any("zerodivisionerror" in r["signature"] and r["count"] == 2 for r in rec)
+    assert any("eviction" in r["signature"] and r["count"] == 2 for r in rec)
+    assert not any("weakest_regimes" in r["signature"] or "prefill_std" in r["signature"] for r in rec)
 
     ctxs = evo.ask(batch_size=2)
     assert len(ctxs[0].recurring_errors) >= 2

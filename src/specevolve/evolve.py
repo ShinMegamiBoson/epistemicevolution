@@ -40,6 +40,15 @@ SlotRole = Literal["exploit", "niche", "crossover", "explore"]
 ProposerFn = Callable[["ProposalContext"], Any]
 
 _TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?")
+_SCORE_SUMMARY_TRACE_RE = re.compile(
+    r"^\s*(?:[A-Za-z0-9_.\- ]+:\s*)?"
+    r"[A-Za-z0-9_.:/\-]+=[+-]?\d+(?:\.\d+)?"
+    r"(?:\s*,\s*[A-Za-z0-9_.:/\-]+=[+-]?\d+(?:\.\d+)?)*\s*$"
+)
+
+
+def _is_score_summary_trace(trace: str) -> bool:
+    return bool(_SCORE_SUMMARY_TRACE_RE.match(trace))
 
 
 @dataclass
@@ -1073,8 +1082,14 @@ class SpecEvolve:
         if result.invalid:
             err_msg = result.exit_reason or f"invalid at {result.exit_stage}"
             self._record_error_knowledge(err_msg, generation=gen, seen_sigs=cand_err_sigs)
-        for trace in parsed_traces[:3]:
+        recorded_traces = 0
+        for trace in parsed_traces:
+            if not result.invalid and _is_score_summary_trace(trace):
+                continue
             self._record_error_knowledge(trace, generation=gen, seen_sigs=cand_err_sigs)
+            recorded_traces += 1
+            if recorded_traces >= 3:
+                break
 
         improved_frontier = False
         improved_niche = False
