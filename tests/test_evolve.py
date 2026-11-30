@@ -729,3 +729,73 @@ def test_weakest_slice_first_champion_led_slice_velocity_spread_and_retry_role()
     assert entries[0].role == "explore"
     assert evo_r.role_counts.get("explore", 0) == 1
     assert evo_r.role_counts.get("exploit", 0) == 0
+
+
+def test_exploit_diversifies_across_pareto_on_stall_and_resets_on_breakthrough():
+    probes = [Probe("score", fn=lambda c, _: ProbeOutput({"score": float(c["s"])}, cost=1.0), is_target=True)]
+    evo = SpecEvolve(probes, batch_size=4, seed=7)
+
+    def _tell_one(cid: str, score: float, items: dict[str, float], gen: int) -> None:
+        cand = Candidate({"id": cid, "s": score}, candidate_id=cid, context=cid)
+        res = evo.evaluator.evaluate(cand.payload, candidate_id=cid, context=cid)
+        evo.tell(cand, res, role="exploit", generation=gen, item_scores=items)
+
+    _tell_one("champ_g1", 60.0, {"i0": 70.0, "i1": 50.0, "i2": 60.0}, gen=1)
+    _tell_one("pareto_a", 59.6, {"i0": 55.0, "i1": 74.0, "i2": 50.0}, gen=1)
+    _tell_one("pareto_b", 59.4, {"i0": 55.0, "i1": 52.0, "i2": 71.0}, gen=1)
+
+    ctxs_g2 = evo.ask(generation=2)
+    exp_g2 = next(c for c in ctxs_g2 if c.role == "exploit")
+    assert exp_g2.parents[0].result.candidate_id == "champ_g1"
+    assert "current #1 elite" in exp_g2.directive
+
+    seen_stalled_parents: list[str] = []
+    seen_stalled_directives: list[str] = []
+    for g in range(4, 10):
+        ctxs = evo.ask(generation=g)
+        exp = next(c for c in ctxs if c.role == "exploit")
+        seen_stalled_parents.append(exp.parents[0].result.candidate_id)
+        seen_stalled_directives.append(exp.directive)
+    assert any(pid != "champ_g1" for pid in seen_stalled_parents)
+    assert any("stalled" in d for d in seen_stalled_directives)
+
+    _tell_one("champ_g9", 64.0, {"i0": 72.0, "i1": 60.0, "i2": 60.0}, gen=9)
+    ctxs_g10 = evo.ask(generation=10)
+    exp_g10 = next(c for c in ctxs_g10 if c.role == "exploit")
+    assert exp_g10.parents[0].result.candidate_id == "champ_g9"
+    assert "current #1 elite" in exp_g10.directive
+
+
+def test_niche_skips_stale_low_score_behavioral_dinosaurs_when_slices_exist():
+    probes = [Probe("score", fn=lambda c, _: ProbeOutput({"score": float(c["s"])}, cost=1.0), is_target=True)]
+    evo = SpecEvolve(
+        probes,
+        batch_size=4,
+        niche_fn=lambda c, _: str(c.payload["fam"]),
+        seed=11,
+    )
+
+    def _tell_one(
+        cid: str, fam: str, score: float, slices: dict[str, float], items: dict[str, float], gen: int
+    ) -> None:
+        cand = Candidate({"id": cid, "fam": fam, "s": score}, candidate_id=cid, context=fam)
+        res = evo.evaluator.evaluate(cand.payload, candidate_id=cid, context=fam)
+        evo.tell(
+            cand,
+            res,
+            role="seed" if gen == 0 else "exploit",
+            generation=gen,
+            slice_scores=slices,
+            item_scores=items,
+        )
+
+    _tell_one("dino_1", "old_fifo", 30.0, {"s1": 30.0, "s2": 30.0}, {"a": 30.0, "b": 30.0, "fluke": 99.0}, gen=0)
+    _tell_one("dino_2", "old_lpt", 35.0, {"s1": 35.0, "s2": 35.0}, {"a": 35.0, "b": 35.0, "fluke": 10.0}, gen=0)
+    _tell_one("ev_1", "tabu", 60.0, {"s1": 62.0, "s2": 58.0}, {"a": 62.0, "b": 58.0, "fluke": 50.0}, gen=1)
+    _tell_one("ev_2", "ils", 59.5, {"s1": 57.0, "s2": 62.0}, {"a": 57.0, "b": 62.0, "fluke": 50.0}, gen=1)
+    _tell_one("ev_3", "sa", 58.8, {"s1": 59.0, "s2": 58.6}, {"a": 59.0, "b": 58.6, "fluke": 50.0}, gen=1)
+    _tell_one("ev_4", "lns", 58.4, {"s1": 58.5, "s2": 58.3}, {"a": 58.5, "b": 58.3, "fluke": 50.0}, gen=1)
+
+    picked = [evo._pick_niche_elite()[1].result.candidate_id for _ in range(12)]
+    assert "dino_1" not in picked
+    assert "dino_2" not in picked

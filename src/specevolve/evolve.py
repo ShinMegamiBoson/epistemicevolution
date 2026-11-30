@@ -340,9 +340,15 @@ def _role_directive(
     niche_target: str | None = None,
     clustered: bool = False,
     focus_component: str | None = None,
+    parent_is_champ: bool = True,
 ) -> str:
     comp_hint = f" Focus primarily on component '{focus_component}'." if focus_component else ""
     if role == "exploit":
+        if not parent_is_champ:
+            return (
+                "The #1 elite has stalled — advance this competitive Pareto contender with targeted, "
+                "evidence-driven structural improvements to overtake #1." + comp_hint
+            )
         return (
             "Refine the current #1 elite with targeted, evidence-driven improvements using the diagnostics."
             + comp_hint
@@ -494,6 +500,7 @@ class SpecEvolve:
         self._niche_rewards: dict[str, float] = {}
         self._niche_velocity: dict[str, float] = {}
         self._pareto_visits: dict[str, int] = {}
+        self._exploit_visits: dict[str, int] = {}
         self._component_visits: dict[str, int] = {}
         self._seen_fingerprints: set[Hashable] = set()
         self._archived_shingles: list[tuple[Candidate, frozenset[str]]] = []
@@ -1034,14 +1041,76 @@ class SpecEvolve:
 
         return [self.best_entry] if self.best_entry is not None else []
 
+    def _pick_exploit_parent(self, gen: int) -> EliteEntry | None:
+        """Select the exploit parent: focus on #1 while climbing, diversify across
+        competitive Pareto/near-frontier elites once #1 stalls for >= 2 generations."""
+        if self.best_entry is None:
+            return None
+        champ = self.best_entry
+        champ_id = champ.result.candidate_id
+        stagnant_gens = max(0, (gen - 1) - champ.generation)
+        if stagnant_gens < 2:
+            self._exploit_visits[champ_id] = self._exploit_visits.get(champ_id, 0) + 1
+            return champ
+
+        spread = self._archive_score_spread()
+        best_sc = float(champ.score) if champ.score is not None else 0.0
+        floor_sc = best_sc - max(1.0, 0.75 * spread)
+
+        pool: dict[str, tuple[float, EliteEntry]] = {}
+        inst = self._instance_pareto_weights()
+        for cid, (wt, entry) in inst.items():
+            if entry.score is not None and float(entry.score) >= floor_sc:
+                pool[cid] = (max(1e-6, float(wt)), entry)
+        for entry in self._valid_ranked()[:5]:
+            cid = entry.result.candidate_id
+            if cid not in pool and entry.score is not None and float(entry.score) >= floor_sc:
+                pool[cid] = (1.0, entry)
+        if champ_id not in pool:
+            pool[champ_id] = (1.0, champ)
+
+        if len(pool) <= 1:
+            self._exploit_visits[champ_id] = self._exploit_visits.get(champ_id, 0) + 1
+            return champ
+
+        items = list(pool.items())
+        weights = [
+            wt / ((1.0 + self._exploit_visits.get(cid, 0)) ** 2)
+            for cid, (wt, _) in items
+        ]
+        total = sum(weights)
+        chosen_cid, (_, chosen_entry) = items[-1]
+        if total > 0.0:
+            pick_r = self.rng.random() * total
+            acc = 0.0
+            for (cid, (_, entry)), w in zip(items, weights):
+                acc += w
+                if acc >= pick_r:
+                    chosen_cid, chosen_entry = cid, entry
+                    break
+        self._exploit_visits[chosen_cid] = self._exploit_visits.get(chosen_cid, 0) + 1
+        return chosen_entry
+
     def _pick_niche_elite(self) -> tuple[str | None, EliteEntry | None]:
         champ_id = self.best_entry.result.candidate_id if self.best_entry is not None else None
+        spread = self._archive_score_spread()
+        best_sc = (
+            float(self.best_entry.score)
+            if self.best_entry is not None and self.best_entry.score is not None
+            else None
+        )
+        niche_floor = (best_sc - 1.5 * spread) if best_sc is not None else float("-inf")
 
         # Blend GEPA instance-Pareto weighted sampling with AdaEvolve UCB1 specialist islands:
         # when per-slice specialist islands exist, reserve ~70% of niche slots for UCB1 islands
         # so item-level Pareto outliers cannot starve structured slice specialists.
         inst = self._instance_pareto_weights()
         pareto_alts = [(cid, wt, entry) for cid, (wt, entry) in inst.items() if cid != champ_id]
+        comp_pareto = [
+            x for x in pareto_alts if x[2].score is not None and float(x[2].score) >= niche_floor
+        ]
+        if comp_pareto:
+            pareto_alts = comp_pareto
         has_slice_islands = bool(self._slice_elites)
         if pareto_alts and (not has_slice_islands or self.rng.random() < 0.30):
             weights = [wt / (1.0 + self._pareto_visits.get(cid, 0)) for cid, wt, _ in pareto_alts]
@@ -1073,6 +1142,8 @@ class SpecEvolve:
 
         for niche, entry in self.elites.items():
             if entry.result.candidate_id not in seen_ids:
+                if has_slice_islands and entry.score is not None and float(entry.score) < niche_floor:
+                    continue
                 pool.append((niche, entry))
                 seen_ids.add(entry.result.candidate_id)
         if not has_slice_islands:
@@ -1306,7 +1377,8 @@ class SpecEvolve:
                 parents: tuple[EliteEntry, ...] = ()
                 hide_champion = True
             elif role == "exploit":
-                parents = (self.best_entry,) if self.best_entry is not None else ()
+                exp_parent = self._pick_exploit_parent(gen)
+                parents = (exp_parent,) if exp_parent is not None else ()
             elif role == "niche":
                 niche_target, niche_parent = self._pick_niche_elite()
                 parents = (niche_parent,) if niche_parent is not None else ()
@@ -1324,6 +1396,11 @@ class SpecEvolve:
                     worst = sorted(p0.item_scores.items(), key=lambda kv: (kv[1], kv[0]))
                     worst_items = tuple(worst[: self.max_failure_traces])
 
+            parent_is_champ = bool(
+                parents
+                and self.best_entry is not None
+                and parents[0].result.candidate_id == self.best_entry.result.candidate_id
+            )
             contexts.append(
                 ProposalContext(
                     generation=gen,
@@ -1335,6 +1412,7 @@ class SpecEvolve:
                         niche_target=niche_target,
                         clustered=clustered,
                         focus_component=focus_comp,
+                        parent_is_champ=parent_is_champ,
                     ),
                     parents=parents,
                     champion_metrics=champion_metrics,
