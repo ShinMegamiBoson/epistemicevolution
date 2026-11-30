@@ -37,6 +37,7 @@ from .policy import AdaptiveVOIPolicy
 from .types import CascadeResult, EvaluationRecord, Probe
 
 SlotRole = Literal["exploit", "niche", "crossover", "explore"]
+ProposerSchedule = Literal["ucb1", "round_robin", "all_parallel"]
 ProposerFn = Callable[["ProposalContext"], Any]
 
 _TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?")
@@ -206,8 +207,10 @@ class ProposalContext:
             for entry in self.leaderboard:
                 sc = f"{entry.score:.4g}" if entry.score is not None else "N/A"
                 hyp = f" | {entry.candidate.hypothesis[:90]}" if entry.candidate.hypothesis else ""
+                by = entry.candidate.meta.get("proposer")
+                by_txt = f", by={by}" if by else ""
                 lines.append(
-                    f"  - {entry.result.candidate_id} (g={entry.generation}, niche={entry.niche}): "
+                    f"  - {entry.result.candidate_id} (g={entry.generation}, niche={entry.niche}{by_txt}): "
                     f"score={sc}{hyp}"
                 )
 
@@ -228,8 +231,10 @@ class ProposalContext:
                 if parent.slice_scores:
                     s_items = ", ".join(f"{k}={v:.4g}" for k, v in sorted(parent.slice_scores.items()))
                     slices_txt = f", slices={{{s_items}}}"
+                by = parent.candidate.meta.get("proposer")
+                by_txt = f", by={by}" if by else ""
                 lines.append(
-                    f"{label} ({parent.result.candidate_id}, niche={parent.niche}, score={sc}{slices_txt}):"
+                    f"{label} ({parent.result.candidate_id}, niche={parent.niche}{by_txt}, score={sc}{slices_txt}):"
                 )
                 payload_txt = _render_payload(parent.candidate.payload, max_chars=max_payload_chars)
                 lines.append(payload_txt)
@@ -463,6 +468,7 @@ class SpecEvolve:
         velocity_beta: float = 0.70,
         ucb_c: float = 1.2,
         proposer_costs: Mapping[str, float] | None = None,
+        proposer_schedule: ProposerSchedule = "ucb1",
         max_clone_retries: int = 2,
         asi_window: int = 6,
         max_failure_traces: int = 5,
@@ -485,6 +491,10 @@ class SpecEvolve:
             raise ValueError(f"max_similarity must be in (0, 1] or None, got {max_similarity}")
         if not (0.0 <= velocity_beta < 1.0):
             raise ValueError(f"velocity_beta must be in [0, 1), got {velocity_beta}")
+        if proposer_schedule not in ("ucb1", "round_robin", "all_parallel"):
+            raise ValueError(
+                f"proposer_schedule must be 'ucb1', 'round_robin', or 'all_parallel', got {proposer_schedule!r}"
+            )
 
         if isinstance(evaluator, SpecEval):
             if speceval_kwargs:
@@ -527,6 +537,7 @@ class SpecEvolve:
         self.proposer_costs: dict[str, float] = {
             str(k): max(1e-6, float(v)) for k, v in (proposer_costs or {}).items()
         }
+        self.proposer_schedule: ProposerSchedule = proposer_schedule
         self.max_clone_retries = max(0, int(max_clone_retries))
         self.asi_window = max(1, int(asi_window))
         self.max_failure_traces = max(1, int(max_failure_traces))
@@ -1715,9 +1726,43 @@ class SpecEvolve:
                 }
             )
 
-    def ask(self, *, batch_size: int | None = None, generation: int | None = None) -> list[ProposalContext]:
+    def _assign_proposers(
+        self,
+        proposer_names: Sequence[str],
+        k: int,
+        generation: int,
+    ) -> list[str]:
+        """Assign a proposer to each of ``k`` slots sharing this population pool."""
+        names = [str(n) for n in proposer_names]
+        if not names:
+            raise ValueError("proposer_names must be non-empty")
+        if len(names) == 1:
+            return [names[0]] * k
+        if self.proposer_schedule in ("round_robin", "all_parallel"):
+            # Rotate start offset by generation so every model covers exploit/niche/crossover/explore symmetrically.
+            off = max(0, generation - 1) % len(names)
+            return [names[(off + slot) % len(names)] for slot in range(k)]
+        # Default: cost-normalized UCB1 bandit with pending-pull accounting
+        dummy = {n: None for n in names}
+        assigned: list[str] = []
+        pending_pulls: dict[str, int] = {}
+        for _ in range(k):
+            pname = self._select_proposer(dummy, pending_pulls)  # type: ignore[arg-type]
+            pending_pulls[pname] = pending_pulls.get(pname, 0) + 1
+            assigned.append(pname)
+        return assigned
+
+    def ask(
+        self,
+        *,
+        batch_size: int | None = None,
+        generation: int | None = None,
+        proposer_names: Sequence[str] | None = None,
+    ) -> list[ProposalContext]:
         """Produce a diversity-balanced batch of ``ProposalContext`` assignments."""
         k = self.batch_size if batch_size is None else int(batch_size)
+        if proposer_names is not None and self.proposer_schedule == "all_parallel":
+            k = max(k, len(proposer_names))
         if k < 1:
             raise ValueError(f"batch_size must be >= 1, got {k}")
 
@@ -1749,6 +1794,9 @@ class SpecEvolve:
         recent_asi = tuple(self._recent_asi[-self.asi_window :])
         recurring_errs = self._format_recurring_errors()
 
+        assigned_proposers: list[str | None] = (
+            list(self._assign_proposers(proposer_names, k, gen)) if proposer_names else [None] * k
+        )
         contexts: list[ProposalContext] = []
         for slot, role in enumerate(roles):
             niche_target: str | None = None
@@ -1807,6 +1855,7 @@ class SpecEvolve:
                     worst_items=worst_items,
                     complementary_items=complementary_items,
                     meta_guidance=self._active_meta_guidance,
+                    proposer_name=assigned_proposers[slot],
                     island_velocity=(
                         round(self._niche_velocity.get(niche_target, 1.0), 4)
                         if niche_target is not None
@@ -1973,17 +2022,21 @@ class SpecEvolve:
         batch_size: int | None = None,
         cost_budget: float | None = None,
         deadline: float | None = None,
-        max_workers: int = 1,
+        max_workers: int | None = None,
         catch_exceptions: bool | None = None,
         navigator: ProposerFn | None = None,
         navigator_interval: int = 5,
         navigator_on_stall: bool = True,
         navigator_slots: int = 1,
     ) -> list[EliteEntry]:
-        """Run one generation: ask -> propose (single, UCB1 ensemble, or Speculator+Navigator) -> curate -> SpecEval -> tell."""
+        """Run one generation: ask -> propose (single, shared-pool ensemble, or Speculator+Navigator) -> curate -> SpecEval -> tell."""
         safe = self.catch_exceptions if catch_exceptions is None else bool(catch_exceptions)
         self._gen_start_best = self._best_score
-        contexts = self.ask(batch_size=batch_size)
+        proposers: Mapping[str, ProposerFn] | None = propose_fn if isinstance(propose_fn, Mapping) else None
+        contexts = self.ask(
+            batch_size=batch_size,
+            proposer_names=list(proposers.keys()) if proposers is not None else None,
+        )
 
         clustered_now = bool(contexts and contexts[0].diversity.get("clustering_detected"))
         nav_indices: set[int] = set()
@@ -2002,9 +2055,7 @@ class SpecEvolve:
             self.navigator_interventions += 1
             self._append_journal_row({"kind": "navigator", "generation": self.generation})
 
-        proposers: Mapping[str, ProposerFn] | None = propose_fn if isinstance(propose_fn, Mapping) else None
         slot_fns: list[tuple[ProposalContext, ProposerFn]] = []
-        pending_pulls: dict[str, int] = {}
         for idx, ctx in enumerate(contexts):
             if idx in nav_indices and navigator is not None:
                 nav_directive = (
@@ -2024,19 +2075,24 @@ class SpecEvolve:
                     )
                 )
             elif proposers is not None:
-                pname = self._select_proposer(proposers, pending_pulls)
-                pending_pulls[pname] = pending_pulls.get(pname, 0) + 1
-                slot_fns.append((replace(ctx, proposer_name=pname), proposers[pname]))
+                assert ctx.proposer_name is not None
+                slot_fns.append((ctx, proposers[ctx.proposer_name]))
             elif navigator is not None:
                 slot_fns.append((replace(ctx, proposer_name="speculator"), propose_fn))  # type: ignore[arg-type]
             else:
                 slot_fns.append((ctx, propose_fn))  # type: ignore[arg-type]
 
+        eff_workers = (
+            len(slot_fns)
+            if (max_workers is None and proposers is not None and self.proposer_schedule == "all_parallel")
+            else (1 if max_workers is None else int(max_workers))
+        )
+
         proposed: list[tuple[ProposalContext, Candidate | None]] = []
         batch_fps: set[Hashable] = set()
         batch_shingles: list[tuple[Candidate, frozenset[str]]] = []
 
-        if max_workers > 1 and len(slot_fns) > 1:
+        if eff_workers > 1 and len(slot_fns) > 1:
 
             def _safe_call(pair: tuple[ProposalContext, ProposerFn]) -> tuple[Any, Exception | None]:
                 c, fn = pair
@@ -2047,7 +2103,7 @@ class SpecEvolve:
                         raise
                     return None, exc
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(slot_fns))) as ex:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(eff_workers, len(slot_fns))) as ex:
                 raw_results = list(ex.map(_safe_call, slot_fns))
 
             for (ctx, fn), (raw, err) in zip(slot_fns, raw_results):
@@ -2188,7 +2244,7 @@ class SpecEvolve:
         generations: int = 10,
         cost_budget: float | None = None,
         timeout_s: float | None = None,
-        max_workers: int = 1,
+        max_workers: int | None = None,
         catch_exceptions: bool | None = None,
         navigator: ProposerFn | None = None,
         navigator_interval: int = 5,

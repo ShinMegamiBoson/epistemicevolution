@@ -1150,3 +1150,72 @@ def test_two_tier_speculator_and_sparse_frontier_navigator() -> None:
     assert res.best_result.score >= 95.0
     assert res.eval_stats["early_exits"] >= 3
     assert res.eval_stats["speedup_x"] > 1.10
+
+
+def test_all_parallel_shared_population_pool() -> None:
+    """All models run in parallel each generation and cross-pollinate on one shared population pool."""
+    import threading
+
+    def eval_fn(payload: str, _st) -> ProbeOutput:
+        # Score depends on tokens contributed by distinct models so cross-pollination wins
+        score = 10.0
+        if "astra" in payload:
+            score += 20.0
+        if "opus" in payload:
+            score += 25.0
+        if "neon" in payload:
+            score += 30.0
+        score += 0.1 * len(payload)
+        return ProbeOutput({"score": score}, cost=1.0)
+
+    evo = SpecEvolve(
+        [Probe("score", fn=eval_fn, cost_prior=1.0, is_target=True)],
+        seeds=[Candidate("seed_base", candidate_id="s0")],
+        batch_size=2,  # intentionally < 3 proposers: all_parallel must expand to 3!
+        proposer_schedule="all_parallel",
+        max_similarity=None,
+        seed=7,
+    )
+
+    seen_threads: set[int] = set()
+    seen_parents_by_model: dict[str, list[str]] = {"astra": [], "opus": [], "neon": []}
+    barrier = threading.Barrier(3, timeout=3.0)
+
+    def make_model_proposer(tag: str):
+        def _prop(ctx: ProposalContext) -> Candidate:
+            assert ctx.proposer_name == tag
+            seen_threads.add(threading.get_ident())
+            # Proves all 3 models execute concurrently in the same generation!
+            barrier.wait()
+            prompt_ctx = ctx.to_prompt_context()
+            for p in ctx.parents:
+                p_by = str(p.candidate.meta.get("proposer", "seed"))
+                seen_parents_by_model[tag].append(p_by)
+                if p_by != "seed":
+                    assert f"by={p_by}" in prompt_ctx
+            parent_text = "+".join(str(p.candidate.payload) for p in ctx.parents)
+            return Candidate(f"{parent_text}|{tag}_g{ctx.generation}_s{ctx.slot}")
+
+        return _prop
+
+    proposers = {
+        "astra": make_model_proposer("astra"),
+        "opus": make_model_proposer("opus"),
+        "neon": make_model_proposer("neon"),
+    }
+
+    res = evo.run(proposers, generations=3)
+    assert len(seen_threads) >= 2  # concurrent ThreadPoolExecutor dispatch
+    assert res.proposer_stats["astra"]["calls"] == 3
+    assert res.proposer_stats["opus"]["calls"] == 3
+    assert res.proposer_stats["neon"]["calls"] == 3
+    # Cross-model shared pool: later generations saw another model's elite as parent!
+    cross_hits = sum(
+        1 for m, plist in seen_parents_by_model.items() for p_by in plist if p_by not in ("seed", m)
+    )
+    assert cross_hits >= 2
+    assert res.best_candidate is not None
+    # Verify sans-I/O ask(proposer_names=...) matches all_parallel rotation cleanly
+    c_gen4 = evo.ask(proposer_names=["astra", "opus", "neon"])
+    assert len(c_gen4) == 3
+    assert {c.proposer_name for c in c_gen4} == {"astra", "opus", "neon"}
