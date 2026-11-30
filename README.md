@@ -4,13 +4,34 @@
 
 Evolutionary and hyperparameter search loops spend most of their compute scoring weak candidates that cannot beat the current frontier. `SpecEvolve` couples a high-diversity evolutionary optimizer (MAP-Elites niches, per-slice specialist islands, Pareto complementary crossover, and anti-clustering) with `SpecEval`, a calibrated speculative evaluation cascade that runs cheap probes or early benchmark shards first and stops weak candidates early only when an empirically calibrated upper confidence bound falls below the frontier threshold.
 
-On a 400-stream multi-modal lossless data compression showdown (3,000 seconds of evaluation CPU per optimizer, whole-program prompts, zero reply cut-offs), `SpecEvolve` finished **#1** on 400 sealed holdout streams (**76.65 / 100**, **12.0% smaller files than `lzma -6`** and **32.2% less coding waste above the Shannon limit**), cut evaluated streams by **31.0% (`1.45×` overall, `1.54×` post-warmup)** and evaluation CPU by **15.8% (`1.19×` overall, `1.21×` post-warmup)** with **0 / 20 (0.00%)** missed top-4 candidates under a 100% ground-truth oracle audit, and finished in **87 minutes** wall time and **`$0.78`** LLM API spend—matching or beating full-evaluation rivals on score, wall time, and API cost together.
+On two head-to-head evolutionary engineering showdowns against `AdaEvolve`, `OpenEvolve`, and `GEPA-Curator` (identical proposer LLM, whole-program prompts, equal evaluation compute budgets, and 100% ground-truth oracle audits of every early exit):
+- **GPU Triton 4-Bit Linear Kernels (`W4A16`, NVIDIA L4, 8-minute GPU budget):** `SpecEvolve` finished **#1** on 64 unseen matrix shapes (**76.59 / 100**, **`7.84×` faster than `torch.compile`**, **`57.3%` of empirical L4 hardware roofline** — `15%–44%` faster kernels than every baseline), delivered **`1.40×` oracle-verified GPU-time speedup** (`28.7%` saved, evaluating `30` vs. `15–21` valid kernels), missed **`0 / 8 (0.0%)`** top-4 kernels (vs. **`1 / 3 (33.3%)`** for `GEPA-Curator`'s uncalibrated minibatch), and cost **`$0.10`** in LLM API spend.
+- **400-Stream Multi-Modal Lossless Data Compression (3,000-second CPU budget):** `SpecEvolve` finished **#1** on 400 sealed holdout streams (**76.65 / 100**, **12.0% smaller files than `lzma -6`** and **32.2% less coding waste above the Shannon limit**), cut evaluated streams by **31.0% (`1.45×` overall, `1.54×` post-warmup)** and evaluation CPU by **15.8% (`1.19×` overall, `1.21×` post-warmup)** with **`0 / 20 (0.0%)`** missed top-4 candidates, finishing in **87 minutes** wall time and **`$0.78`** LLM API spend.
 
 The library is pure Python (`>=3.10`) with zero runtime dependencies, so it drops directly into remote GPU workers, CI pipelines, and LLM-driven code or prompt evolution loops.
 
 ---
 
-## Live Showdown: 400-Stream Multi-Modal Lossless Data Compression
+## Live Showdown 1: NVIDIA L4 GPU Triton 4-Bit Linear Kernels (`W4A16`)
+
+Four optimizers evolved fused group-wise `W4A16` (4-bit packed integer weights × FP16 activations) linear kernels from scratch in Triton on NVIDIA L4 GPUs (`228.3 GB/s` empirical memory bandwidth, `61.2 TFLOPS` FP16 Tensor Cores) with strict AST + runtime cuBLAS bans (`torch.mm`, `matmul`, `F.linear`, `torch.compile`, and `triton.autotune` all forbidden) and FP32 numerical verification on every shape. Every optimizer started from the exact same 12 starter kernels (best `45.32 / 100` holdout, `1.43×` vs. `torch.compile`), used identical whole-program prompts and an equal `480`-second GPU evaluation budget across 64 development shapes spanning 6 LLM inference regimes (`decode_bs1`, `decode_small`, `decode_med`, `prefill_std`, `aspect_extreme`, `odd_unaligned`), and was scored on 64 strictly disjoint sealed holdout shapes (`50.0` = `torch.compile`, `100.0` = empirical L4 physical roofline).
+
+`SpecEvolve` stratified the 64 development shapes into three zero-overhead causal IRT shards (`12` → `12` → `40` shapes, 2 per regime in Stage 1; `R² = 0.966`, `RMSE = 1.49`), reusing one compiled Triton module cache across stages so surviving kernels paid zero extra JIT cost. Every early-exited kernel across every arm was re-evaluated on all 64 development shapes on L4 GPUs after the run.
+
+![SpecEvolve NVIDIA L4 GPU Triton W4A16 Showdown](docs/triton_w4a16_showdown.png)
+
+| Optimizer | Sealed Holdout Score (out of 100) | Speedup vs. `torch.compile` | Share of L4 Roofline | Valid Kernels | Oracle-Verified GPU Speedup | Shape Speedup | Oracle Missed Top-4 | Arm Wall Time (min) | API Spend (USD) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`SpecEvolve` (Conformal Cascade)** | **76.59** | **7.84×** | **57.3%** | **30** | **1.40×** | **1.28×** | **0 / 8 (0.0%)** | 13.0 | `$0.10` |
+| `GEPA-Curator` (Uncalibrated Minibatch) | 73.21 | 6.84× | 51.3% | 15 | 1.14× | 1.19× | 1 / 3 (33.3%) | 10.6 | `$0.05` |
+| `OpenEvolve` (Full 64-Shape Eval) | 70.23 | 6.01× | 45.6% | 21 | 1.00× | 1.00× | 0 / 0 | 11.9 | `$0.09` |
+| `AdaEvolve` (Full 64-Shape Eval) | 68.27 | 5.43× | 42.5% | 15 | 1.00× | 1.00× | 0 / 0 | 11.3 | `$0.06` |
+
+Because slower, poorly tiled GPU kernels take `3×–5×` longer per shape (`17–60s` full eval vs. `7–12s` for strong kernels), exiting 8 weak kernels after the 12-shape first stage saved **28.7%** of real L4 GPU time (**1.40×** oracle-verified GPU speedup, larger than the **1.28×** shape-count speedup) with **0 / 8 (0.0%)** missed top-4 kernels—whereas `GEPA-Curator`'s uncalibrated 12-shape gate dropped **1 / 3 (33.3%)** top-4 kernels (`63.84` oracle score vs. `46.58` top-4 bar). `SpecEvolve` reached **`6.83×`** (`72.75`) in **`213s`** of GPU time (`2.3×` faster than `GEPA-Curator`'s final `497s` result) and finished at **`7.84×`** by evolving a nibble-plane Tensor Core GEMM (`tl.dot` over single-load `int32` packed tiles with `evict_first`, fused `-zeros * scales`, split-K reduction without `atomic_add`, and pipelined `BLOCK_KP=32` prefill), leading 5 of 6 regimes and opening a **`+13.4` percentage-point** L4 roofline lead on compute-bound prompt prefill (`52.6%` vs. `39.2%`).
+
+---
+
+## Live Showdown 2: 400-Stream Multi-Modal Lossless Data Compression
 
 To test end-to-end evolutionary search on a hard, non-saturating engineering task, four optimizers evolved pure Python + NumPy lossless data compressors from scratch (no prebuilt compression libraries such as `zlib`, `bz2`, `lzma`, `zstd`, or `lz4`) with strict bit-exact round-trip verification. Every optimizer shared the exact same code-proposing LLM, whole parent programs in every prompt, a generous `96,000`-token output limit (`0` reply cut-offs across all four arms), the same Generation-0 starter archive (`39.57 / 100` development, `39.48 / 100` sealed holdout), the same 400 development streams and 400 sealed holdout streams (`128 KB` each across 8 data modalities, normalized so `lzma -6` parity = `75.0 / 100`), and an equal `3,000`-second evaluation CPU budget.
 
