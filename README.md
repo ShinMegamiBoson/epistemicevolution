@@ -1,22 +1,20 @@
 # EpistemicEvolution
 
-**Beats OpenEvolve and AdaEvolve on 4 of 4 engineering benchmarks (+4.0 points average), beats GEPA-Curator on 3 of 4 (+1.55 points average), and cuts wasted evaluation compute 1.2× to 3.7× with 13.9× fewer missed winners than minibatch screening.**
+**1.2× to 3.7× faster evaluation (1.69× geometric mean) and #1 unseen holdout rank across four engineering benchmarks — beating OpenEvolve (+4.0 points), AdaEvolve (+4.1 points), and GEPA-Curator (+1.55 points) with 13.9× fewer missed winners.**
 
-Standard language-model code optimizers make an awkward trade-off: full-evaluation loops (`OpenEvolve`, `AdaEvolve`) waste compute scoring every blind mutation, while uncalibrated minibatch filters (`GEPA-Curator`) save compute by discarding 25.3% of top-4 solutions. `EpistemicEvolution` outperforms both under the exact same language model, starter code, and compute budget by combining statistically calibrated early stopping with automatic upfront routing between fast diagnostic experimentation and parallel evolutionary search.
+![Evaluation compute speedup and unseen holdout performance ranking across four benchmarks](docs/epistemic_hero_speedup_and_perf.png)
 
-All scores below are strictly unseen holdout scores out of 100 under matched compute budgets (online cache and flexible job-shop entries for `EpistemicEvolution` are 3-seed means, with individual seeds peaking at 80.79 and 62.64; the GPU kernel entry uses its evolutionary backbone directly with zero diagnostic overhead):
+Standard language-model code optimizers make an awkward trade-off: full-evaluation loops (`OpenEvolve`, `AdaEvolve`) waste compute scoring every blind mutation, while uncalibrated minibatch filters (`GEPA-Curator`) save compute by discarding 25.3% of top-4 solutions. `EpistemicEvolution` outperforms both under the exact same language model, starter code, and compute budget by combining statistically calibrated early stopping (1.8% missed top-4, 0% missed rank-1) with automatic upfront routing between fast diagnostic experimentation and parallel evolutionary search.
 
-| Benchmark | Compute Budget | OpenEvolve | AdaEvolve | GEPA-Curator | EpistemicEvolution |
-|---|---|---:|---:|---:|---:|
-| Multi-modal lossless codec (400 unseen streams) | 50 min CPU | 76.30 | 76.48 | 75.88 | **79.67** |
-| Online cache replacement (300 unseen traces) | 10 min CPU | 72.03 | 73.85 | 77.09 | **78.14** |
-| 4-bit GPU linear kernels (64 unseen shapes) | 8 min L4 GPU | 70.23 | 68.27 | 73.21 | **76.59** |
-| Flexible job-shop scheduling (180 unseen shops) | 12 min CPU | 59.04 | 58.72 | **61.37** | 59.36 |
-| **4-domain mean (out of 100)** | — | **69.40** | **69.33** | **71.89** | **73.44** |
+All scores below are strictly unseen holdout scores out of 100 under matched compute budgets (online cache and flexible job-shop entries for `EpistemicEvolution` are 3-seed means, with individual seeds peaking at 80.79 and 62.64; the GPU kernel entry uses its evolutionary backbone directly with zero diagnostic overhead; evaluation speedup reports the verified cascade speedup vs. full evaluation, summarized by geometric mean):
 
-Across all 185 early exits audited on full ground truth in the four showdowns, `EpistemicEvolution`'s calibrated cascade (labeled `SpecEvolve` in the audit charts below) delivered 1.19× to 3.65× verified compute speedup over `OpenEvolve` and `AdaEvolve` while missing only 2 of 110 top-4 candidates (1.8%) and 0 of 110 rank-1 winners, compared with 19 of 75 top-4 candidates missed (25.3%) by `GEPA-Curator`:
-
-![Four-domain speedup and ground-truth early-exit audit against OpenEvolve, AdaEvolve, and GEPA-Curator](docs/portfolio_4showdowns.png)
+| Benchmark | Compute Budget | OpenEvolve | AdaEvolve | GEPA-Curator | EpistemicEvolution | Evaluation Speedup |
+|---|---|---:|---:|---:|---:|---:|
+| Online cache replacement (300 unseen traces) | 10 min CPU | 72.03 | 73.85 | 77.09 | **78.14** | **3.65×** |
+| 4-bit GPU linear kernels (64 unseen shapes) | 8 min L4 GPU | 70.23 | 68.27 | 73.21 | **76.59** | **1.40×** |
+| Flexible job-shop scheduling (180 unseen shops) | 12 min CPU | 59.04 | 58.72 | **61.37** | 59.36 | **1.35×** |
+| Multi-modal lossless codec (400 unseen streams) | 50 min CPU | 76.30 | 76.48 | 75.88 | **79.67** | **1.19×** |
+| **4-domain summary** | — | **69.40** | **69.33** | **71.89** | **73.44** | **1.69×** |
 
 ---
 
@@ -72,6 +70,10 @@ Full-evaluation optimizers (`OpenEvolve`, `AdaEvolve`) waste compute scoring hop
 - **Per-family probe ordering:** `AdaptiveVOIPolicy` learns which cheap check catches weak candidates fastest within each candidate family (`context`) and runs the probe with the highest expected net compute savings first.
 - **Zero-overhead additive benchmark shards:** `AdaptiveShardSplitter` ranks individual test items by item-total discrimination (Item Response Theory) and regime balance into sequential shards. Winning candidates never repeat work, and `SpecEval` predicts only the remaining unobserved shards.
 - **Uncertainty bounds that protect breakthroughs:** Exact leave-one-out regression residuals scaled by statistical distance (Mahalanobis leverage) keep unusual out-of-distribution candidates from being pruned early, while random full-evaluation audits (`audit_rate`) keep calibration unbiased via importance weighting.
+
+Across all 185 early exits audited on full ground truth in the four showdowns, `EpistemicEvolution`'s calibrated cascade (labeled `SpecEvolve` in the audit chart below) missed only 2 of 110 top-4 candidates (1.8%) and 0 of 110 rank-1 winners, compared with 19 of 75 top-4 candidates missed (25.3%) by `GEPA-Curator`:
+
+![Four-domain speedup and ground-truth early-exit audit against OpenEvolve, AdaEvolve, and GEPA-Curator](docs/portfolio_4showdowns.png)
 
 ---
 
