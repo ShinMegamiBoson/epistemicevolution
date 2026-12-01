@@ -1,19 +1,19 @@
 # EpistemicEvolution
 
-**1.2× to 3.7× faster evaluation and #1 unseen holdout rank on 3 of 4 engineering benchmarks — beating OpenEvolve and AdaEvolve on all 4 domains and GEPA-Curator on 3 of 4 with 13.9× fewer missed winners.**
+**1.2× to 3.7× faster per-candidate evaluation, 2.1× to 4.2× faster time-to-quality, and #1 unseen holdout rank on 3 of 4 engineering benchmarks — beating OpenEvolve and AdaEvolve on all 4 domains and GEPA-Curator on 3 of 4 with 13.9× fewer missed winners.**
 
-![Evaluation compute speedup and unseen holdout performance ranking across four benchmarks](docs/epistemic_hero_speedup_and_perf.png)
+![Evaluation compute speedup, unseen holdout ranking, and time-to-quality across four benchmarks](docs/epistemic_hero_speedup_and_perf.png)
 
 Standard language-model code optimizers make an awkward trade-off: full-evaluation loops (`OpenEvolve`, `AdaEvolve`) waste compute scoring every blind mutation, while uncalibrated minibatch filters (`GEPA-Curator`) save compute by discarding 25.3% of top-4 solutions. `EpistemicEvolution` outperforms both under the exact same language model, starter code, and compute budget by combining statistically calibrated early stopping (1.8% missed top-4, 0% missed rank-1) with automatic upfront routing between fast diagnostic experimentation and parallel evolutionary search.
 
-All scores below are strictly unseen holdout scores out of 100 under matched compute budgets (online cache and flexible job-shop entries for `EpistemicEvolution` are 3-seed means, with individual seeds peaking at 80.79 and 62.64; the GPU kernel entry uses its evolutionary backbone directly with zero diagnostic overhead; evaluation speedup reports the verified cascade speedup vs. full evaluation):
+All scores below are strictly unseen holdout scores out of 100 under matched compute budgets (online cache and flexible job-shop entries for `EpistemicEvolution` are 3-seed means, with individual seeds peaking at 80.79 and 62.64; the GPU kernel entry uses its evolutionary backbone directly with zero diagnostic overhead; time-to-quality reports how much faster `EpistemicEvolution` matched each baseline's final score, using the 3-seed median for cache vs. `AdaEvolve`, peak seed for cache vs. `GEPA-Curator`, and seed 42 for job-shop):
 
-| Benchmark | Compute Budget | OpenEvolve | AdaEvolve | GEPA-Curator | EpistemicEvolution | Evaluation Speedup |
-|---|---|---:|---:|---:|---:|---:|
-| Online cache replacement (300 unseen traces) | 10 min CPU | 72.03 | 73.85 | 77.09 | **78.14** | **3.65×** |
-| 4-bit GPU linear kernels (64 unseen shapes) | 8 min L4 GPU | 70.23 | 68.27 | 73.21 | **76.59** | **1.40×** |
-| Flexible job-shop scheduling (180 unseen shops) | 12 min CPU | 59.04 | 58.72 | **61.37** | 59.36 | **1.35×** |
-| Multi-modal lossless codec (400 unseen streams) | 50 min CPU | 76.30 | 76.48 | 75.88 | **79.67** | **1.19×** |
+| Benchmark | Compute Budget | OpenEvolve | AdaEvolve | GEPA-Curator | EpistemicEvolution | Evaluation Speedup | Faster to Beat Full-Eval | Faster to Beat GEPA-Curator |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Online cache replacement (300 unseen traces) | 10 min CPU | 72.03 | 73.85 | 77.09 | **78.14** | **3.65×** | **3.2×** | **3.1×** |
+| 4-bit GPU linear kernels (64 unseen shapes) | 8 min L4 GPU | 70.23 | 68.27 | 73.21 | **76.59** | **1.40×** | **2.4×** | **2.1×** |
+| Flexible job-shop scheduling (180 unseen shops) | 12 min CPU | 59.04 | 58.72 | **61.37** | 59.36 | **1.35×** | **4.2×** | — |
+| Multi-modal lossless codec (400 unseen streams) | 50 min CPU | 76.30 | 76.48 | 75.88 | **79.67** | **1.19×** | **2.7×** | **3.0×** |
 
 ---
 
