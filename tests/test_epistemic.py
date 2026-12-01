@@ -256,11 +256,29 @@ def _make_mock_llm(
     *,
     first_build_invalid: bool = False,
     seen: dict[str, Any] | None = None,
+    cycle0_choice: str = "deductive",
 ):
     state = {"build_calls": 0, "evo_calls": 0, "synth_calls": 0, "diag_calls": 0}
 
     def mock_llm(user_prompt: str, system_prompt: str, effort: str = "medium") -> tuple[str, float, float]:
         spend.add(0.01)
+
+        if "CYCLE-0 SEARCH BACKBONE CLASSIFICATION" in user_prompt:
+            if seen is not None:
+                seen["cycle0_calls"] = seen.get("cycle0_calls", 0) + 1
+            return (
+                "```json\n"
+                + json.dumps(
+                    {
+                        "backbone": cycle0_choice,
+                        "confidence": "high",
+                        "reason": f"Mock Cycle-0 router picked {cycle0_choice}.",
+                    }
+                )
+                + "\n```",
+                0.002,
+                0.01,
+            )
 
         if "STEP 1" in user_prompt or "PROPOSE COMPETING ARCHITECTURES" in user_prompt or "TASK:\nPropose exactly" in user_prompt:
             cruc = "CRUCIBLE" in user_prompt
@@ -418,6 +436,9 @@ def test_deductive_backbone_full_pipeline_bugfix_and_resume(tmp_path: Path):
 
     assert summary["engine"] == "epistemic_evolution"
     assert summary["locked_backbone"] == "deductive"
+    assert summary["backbone_source"] == "cycle0_llm+cycle1_verified"
+    assert summary["cycle0_backbone"] == "deductive"
+    assert seen.get("cycle0_calls") == 1
     assert summary["cal_ratio"] == pytest.approx(3.0 * 1.0 / 15.0, abs=0.05)
     assert seen.get("dedicated_diag_code_calls", 0) >= 2
     assert seen.get("synth_before_build") is True
@@ -458,6 +479,8 @@ def test_evolutionary_backbone_locks_permanently_and_caps_stall_crucibles(tmp_pa
     r1 = eng.run_cycle()
     assert r1["backbone"] == "evolutionary"
     assert eng.locked_backbone == "evolutionary"
+    # Cycle-0 picked deductive, but empirical Cycle-1 timing backstop overrode it to evolutionary
+    assert eng.backbone_source == "cycle1_timing_override"
 
     # Slow later evaluations must NOT flip the locked stationary backbone back to deductive
     adapter._eval_s = 45.0
@@ -639,3 +662,75 @@ def test_paradigm_switch_resets_crossed_specialists(tmp_path: Path):
     assert res["paradigm_switched"] is True
     assert eng.crossed_specialist_cids == set()
     assert eng.gen0_crossovers_done == 0
+
+
+def test_cycle0_evolutionary_lock_skips_calibration_probes_with_zero_diag_cost(tmp_path: Path):
+    """When Cycle-0 picks evolutionary, Cycle 1 runs SpecEvolve immediately with 0 diagnostic probes."""
+    adapter = _ToyTwoRegimeAdapter(diag_s=5.0, eval_s=10.0)
+    spend = SpendGuard(cap_usd=5.0)
+    seen: dict[str, Any] = {}
+    llm = _make_mock_llm(spend, seen=seen, cycle0_choice="evolutionary")
+
+    cfg = EpistemicConfig(
+        max_cycles=2,
+        batch_size=4,
+        eval_cpu_budget_s=480.0,
+        parallel_diagnostics=False,
+        max_llm_workers=1,
+        out_dir=tmp_path / "cycle0_evo",
+    )
+    eng = EpistemicEvolution(adapter, llm, cfg, spend_guard=spend, resume=False)
+    assert eng._concise_theory_header(hide_champion=False) == ""
+    r1 = eng.run_cycle()
+    assert r1["backbone"] == "evolutionary"
+    assert r1["mode"] == "evo_batch"
+    assert r1["n_diags"] == 0
+    assert eng.backbone_source == "cycle0_llm"
+    assert eng.ed.total_diagnostic_cpu_s == 0.0
+    assert seen.get("cycle0_calls") == 1
+    assert seen.get("dedicated_diag_code_calls", 0) == 0
+
+
+def test_backbone_mode_config_overrides_and_timing_only(tmp_path: Path):
+    """Explicit backbone_mode overrides skip Cycle-0 LLM call; timing_only uses Cycle-1 ratio directly."""
+    adapter = _ToyTwoRegimeAdapter(diag_s=1.0, eval_s=15.0)
+    spend = SpendGuard(cap_usd=5.0)
+    seen: dict[str, Any] = {}
+    llm = _make_mock_llm(spend, seen=seen, cycle0_choice="evolutionary")
+
+    eng_cfg = EpistemicEvolution(
+        adapter,
+        llm,
+        EpistemicConfig(
+            max_cycles=1,
+            backbone_mode="evolutionary",
+            parallel_diagnostics=False,
+            max_llm_workers=1,
+            out_dir=tmp_path / "explicit_evo",
+        ),
+        spend_guard=spend,
+        resume=False,
+    )
+    assert eng_cfg.locked_backbone == "evolutionary"
+    assert eng_cfg.backbone_source == "config"
+    r1 = eng_cfg.run_cycle()
+    assert r1["mode"] == "evo_batch"
+    assert seen.get("cycle0_calls", 0) == 0
+
+    eng_timing = EpistemicEvolution(
+        adapter,
+        llm,
+        EpistemicConfig(
+            max_cycles=1,
+            backbone_mode="timing_only",
+            parallel_diagnostics=False,
+            max_llm_workers=1,
+            out_dir=tmp_path / "timing_only",
+        ),
+        spend_guard=spend,
+        resume=False,
+    )
+    r2 = eng_timing.run_cycle()
+    assert r2["backbone"] == "deductive"
+    assert eng_timing.backbone_source == "cycle1_timing"
+    assert seen.get("cycle0_calls", 0) == 0

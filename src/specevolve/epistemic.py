@@ -10,12 +10,14 @@ Composes three zero-dependency subsystems into a single closed-loop optimizer:
 3. ``SpecEval`` conformal evaluation cascade with paired per-shard specialist rescue
    (pruning weak Crucible/specialist builds at 6-18% cost while preserving genuine
    per-regime specialists for subsequent crossover fusion).
-4. Stationary Cycle-1 cost-backbone locking (``3 * cal_diag_s < 0.5 * cal_eval_s``):
-   - Cheap-probe domains (e.g., CPU simulations/codecs): full deductive backbone +
-     once-per-specialist archive crossover.
-   - Expensive-probe domains (e.g., GPU JIT kernels): full-speed ``SpecEvolve`` batches +
-     once-per-specialist archive crossover + budget-capped stall-only Crucibles + concise
-     passive Working Theory guidance.
+4. One-shot Cycle-0 domain classification + Cycle-1 empirical timing backstop:
+   - Before spending any compute, a single Cycle-0 LLM call inspects the domain description,
+     diagnostic sandbox, seed stats, and compute/API budgets to pick ``deductive`` vs.
+     ``evolutionary``.
+   - Picking ``evolutionary`` locks immediately at Cycle 0 (0 s wasted on calibration probes)
+     into full-speed ``SpecEvolve`` batches + archive crossover + budget-capped stall Crucibles.
+   - Picking ``deductive`` runs Cycle 1 and keeps ``3 * cal_diag_s < 0.5 * cal_eval_s`` as a
+     one-time empirical backstop in case probes on an unfamiliar simulator turn out slow.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ from .deduction import (
     LLMFn,
     ReplyCutOff,
     SpendGuard,
+    extract_json_object,
 )
 from .engine import SpecEval
 from .evolve import Candidate, EliteEntry, ProposalContext, SpecEvolve
@@ -296,6 +299,8 @@ class EpistemicConfig:
     max_llm_workers: int = 4
     effort: str = "medium"
     synthesis_effort: str = "medium"
+    backbone_mode: str = "auto"  # "auto" | "timing_only" | "deductive" | "evolutionary"
+    classifier_effort: str = "medium"
     specialist_margin_min: float = 1.5
     specialist_rescue_margin: float = 0.0
     max_gen0_specialist_crossovers: int = 2
@@ -356,6 +361,10 @@ class EpistemicEvolution:
         self.ed_round_idx: int = 0
         self.evo_cand_seq: int = 0
         self.locked_backbone: str | None = None
+        self.cycle0_backbone: str | None = None
+        self.cycle0_confidence: str | None = None
+        self.cycle0_reason: str = ""
+        self.backbone_source: str | None = None
         self.cal_diag_s: float | None = None
         self.cal_eval_s: float | None = None
         self.cal_ratio: float | None = None
@@ -372,6 +381,12 @@ class EpistemicEvolution:
         self.mode_counts: dict[str, int] = {}
         self.mode_history: list[dict[str, Any]] = []
         self.wall_t0 = time.perf_counter()
+
+        if self.config.backbone_mode not in ("auto", "timing_only", "deductive", "evolutionary"):
+            raise ValueError(
+                f"Invalid backbone_mode={self.config.backbone_mode!r}; "
+                "expected 'auto', 'timing_only', 'deductive', or 'evolutionary'."
+            )
 
         resuming = bool(
             resume
@@ -437,10 +452,13 @@ class EpistemicEvolution:
                     slice_scores=srec.regime_scores or None,
                     failure_traces=srec.failure_traces or None,
                 )
+            if self.config.backbone_mode in ("deductive", "evolutionary"):
+                self.locked_backbone = self.config.backbone_mode
+                self.backbone_source = "config"
             self._save_state()
             self._audit(
                 f"INIT EpistemicEvolution domain={adapter.domain_name} seeds={len(seed_pairs)} "
-                f"best={self.best_score():.4f}"
+                f"best={self.best_score():.4f} backbone_mode={self.config.backbone_mode}"
             )
 
     def _audit(self, msg: str) -> None:
@@ -455,6 +473,10 @@ class EpistemicEvolution:
             "ed_round_idx": self.ed_round_idx,
             "evo_cand_seq": self.evo_cand_seq,
             "locked_backbone": self.locked_backbone,
+            "cycle0_backbone": self.cycle0_backbone,
+            "cycle0_confidence": self.cycle0_confidence,
+            "cycle0_reason": self.cycle0_reason,
+            "backbone_source": self.backbone_source,
             "cal_diag_s": self.cal_diag_s,
             "cal_eval_s": self.cal_eval_s,
             "cal_ratio": self.cal_ratio,
@@ -485,6 +507,10 @@ class EpistemicEvolution:
         self.ed_round_idx = int(d.get("ed_round_idx", 0))
         self.evo_cand_seq = int(d.get("evo_cand_seq", 0))
         self.locked_backbone = d.get("locked_backbone")
+        self.cycle0_backbone = d.get("cycle0_backbone")
+        self.cycle0_confidence = d.get("cycle0_confidence")
+        self.cycle0_reason = str(d.get("cycle0_reason") or "")
+        self.backbone_source = d.get("backbone_source")
         self.cal_diag_s = d.get("cal_diag_s")
         self.cal_eval_s = d.get("cal_eval_s")
         self.cal_ratio = d.get("cal_ratio")
@@ -797,6 +823,16 @@ class EpistemicEvolution:
 
     def _concise_theory_header(self, *, hide_champion: bool) -> str:
         th = self.ed.log.current_theory()
+        rt_note = self.ed._runtime_efficiency_note()
+        if th.version <= 0:
+            return rt_note
+        has_body = bool(
+            th.domain_physics
+            or (not hide_champion and (th.summary or th.confirmed_laws))
+            or rt_note
+        )
+        if not has_body:
+            return ""
         lines = [f"## Working Theory v{th.version} (Domain Physics)"]
         if th.domain_physics:
             for p in th.domain_physics[:8]:
@@ -808,7 +844,6 @@ class EpistemicEvolution:
                 lines.append("Confirmed mechanisms:")
                 for law in th.confirmed_laws[:6]:
                     lines.append(f"- **{law.get('id', 'L?')}:** {str(law.get('claim', ''))[:160]}")
-        rt_note = self.ed._runtime_efficiency_note()
         if rt_note:
             lines.append(f"\n{rt_note}")
         return "\n".join(lines)
@@ -825,10 +860,11 @@ class EpistemicEvolution:
         elif hide_champ:
             role_note = (
                 "\nCHAMPION-HIDDEN EXPLORE: Champion source is hidden; invent a distinct, clean, "
-                "fast architecture grounded in the Domain Physics above.\n"
+                "fast architecture grounded in the domain physics and problem constraints.\n"
             )
+        prefix = f"{theory_hdr}\n\n" if theory_hdr else ""
         prompt = (
-            f"{theory_hdr}\n\n"
+            f"{prefix}"
             f"## SpecEvolve Slot (Generation {ctx.generation}, Role `{ctx.role}`)\n"
             f"{ctx.to_prompt_context()}\n"
             f"{role_note}\n"
@@ -1065,12 +1101,135 @@ class EpistemicEvolution:
             "theory_v": self.ed.log.current_theory().version,
         }
 
+    def classify_domain_backbone(self) -> dict[str, Any]:
+        """Run one upfront Cycle-0 LLM call to pick ``deductive`` vs. ``evolutionary``.
+
+        - Choosing ``evolutionary`` locks immediately at Cycle 0 (0 s calibration probe cost).
+        - Choosing ``deductive`` leaves ``locked_backbone=None`` so Cycle 1 still verifies
+          empirically that ``3 * cal_diag_s < 0.5 * cal_eval_s`` (falling back to ``evolutionary``
+          if probes on an unfamiliar simulator turn out unexpectedly slow).
+        """
+        seeds = [c for c in self.ed.log.candidates if c.round_idx == 0 and c.score is not None]
+        seed_scores = [float(c.score) for c in seeds if c.score is not None]
+        seed_lines = [len(c.code.splitlines()) for c in seeds if c.code]
+        seed_summary = (
+            f"{len(seeds)} starter candidates, score range {min(seed_scores):.2f}..{max(seed_scores):.2f}, "
+            f"median {int(statistics.median(seed_lines))} lines of code"
+            if seed_scores and seed_lines
+            else f"{len(seeds)} starter candidates"
+        )
+        budget_txt = (
+            f"{self.config.eval_cpu_budget_s:.0f}s compute budget"
+            if self.config.eval_cpu_budget_s is not None
+            else "no fixed compute timer"
+        )
+        prompt = (
+            "=== CYCLE-0 SEARCH BACKBONE CLASSIFICATION ===\n\n"
+            "Choose ONE search backbone for this optimization problem before spending evaluation compute:\n\n"
+            "1. `evolutionary` (full-speed parallel SpecEvolve batches + SpecEval conformal early exit + "
+            "archive crossover + sparse <10%-capped stall Crucibles):\n"
+            "   Choose `evolutionary` when ANY of these hold:\n"
+            "   - Diagnostic scripts pay heavy compilation, JIT, GPU kernel build, container startup, or "
+            "model-training overhead, so running 3 diagnostic probes per round costs roughly >= 50% of a "
+            "full candidate evaluation.\n"
+            "   - Candidate quality is governed by an anytime / time-boxed stochastic search or combinatorial "
+            "metaheuristic (fixed per-instance time cap) where short sub-budget probes on a tiny subset are "
+            "noisy and poorly predict full-benchmark breakthroughs, so parallel evolutionary search + archive "
+            "diversity beats serial hypothesis-testing.\n"
+            "   - The LLM API budget is tight (<= $0.50), favoring 1 call per candidate over 6-8 calls per "
+            "deductive round.\n\n"
+            "2. `deductive` (full EmpiricalDeductionEngine with 2-stage parallel diagnostic prototypes, "
+            "cumulative Two-Layer Working Theory, paired-screen skipping, Crucible paradigm switches + "
+            "SpecEval specialist-preserving early exit + archive crossover):\n"
+            "   Choose `deductive` when ALL of these hold:\n"
+            "   - Diagnostic Python scripts run fast and compilation-free (sub-second to a few seconds, "
+            "much cheaper than a full evaluation).\n"
+            "   - The domain is mechanistically inspectable: measuring intermediate quantities on dev inputs "
+            "(such as per-regime breakdowns, residuals, bitrates, hit/miss traces, or paired A/B ablations) "
+            "directly explains why candidates fail and reliably predicts full-benchmark gains.\n"
+            "   - Compute and API budgets are large enough to amortize iterative hypothesis -> diagnostic -> "
+            "theory -> design rounds.\n\n"
+            f"DOMAIN: {self.adapter.domain_name}\n"
+            f"REGIMES ({len(self.adapter.regime_names)}): {', '.join(self.adapter.regime_names)}\n"
+            f"STARTERS: {seed_summary}\n"
+            f"BUDGETS: {budget_txt}; API cap=${self.config.api_cap_usd:.2f}; "
+            f"diagnostic_timeout={self.config.diagnostic_timeout_s:.0f}s\n\n"
+            f"PROBLEM DESCRIPTION:\n{self.adapter.domain_system_prompt[:3000]}\n\n"
+            f"DIAGNOSTIC SANDBOX CAPABILITIES:\n{self.adapter.diagnostic_api_docs[:2500]}\n\n"
+            "Return ONLY one JSON block:\n"
+            "```json\n"
+            '{"backbone": "deductive" | "evolutionary", "confidence": "high" | "medium" | "low", '
+            '"reason": "One concise sentence naming the decisive domain property."}\n'
+            "```"
+        )
+        sys_prompt = (
+            "You are a concise, calibrated optimization-systems router. Classify the problem strictly from "
+            "its evaluation physics, diagnostic informativeness, and compute/API budget. Return valid JSON."
+        )
+        try:
+            txt, _usd, _dt = self.ed._call_llm(prompt, sys_prompt, effort=self.config.classifier_effort)
+            parsed = extract_json_object(txt)
+        except Exception as exc:  # noqa: BLE001
+            self.cycle0_backbone = "fallback_timing"
+            self.cycle0_confidence = "low"
+            self.cycle0_reason = f"classifier_error ({type(exc).__name__}: {exc})"
+            self._audit(f"CYCLE-0 ROUTER fallback to Cycle-1 timing ({self.cycle0_reason})")
+            return {
+                "backbone": None,
+                "confidence": self.cycle0_confidence,
+                "reason": self.cycle0_reason,
+            }
+
+        choice = str(parsed.get("backbone") or "").strip().lower()
+        conf = str(parsed.get("confidence") or "medium").strip().lower()
+        reason = str(parsed.get("reason") or "").strip()[:240]
+        if choice not in ("deductive", "evolutionary"):
+            self.cycle0_backbone = "fallback_timing"
+            self.cycle0_confidence = "low"
+            self.cycle0_reason = f"unparseable_choice({choice!r})"
+            self._audit(f"CYCLE-0 ROUTER fallback to Cycle-1 timing ({self.cycle0_reason})")
+            return {
+                "backbone": None,
+                "confidence": self.cycle0_confidence,
+                "reason": self.cycle0_reason,
+            }
+
+        self.cycle0_backbone = choice
+        self.cycle0_confidence = conf if conf in ("high", "medium", "low") else "medium"
+        self.cycle0_reason = reason
+        if choice == "evolutionary":
+            self.locked_backbone = "evolutionary"
+            self.backbone_source = "cycle0_llm"
+            self._audit(
+                f"CYCLE-0 ROUTER -> LOCKED BACKBONE=evolutionary "
+                f"(confidence={self.cycle0_confidence}; 0s calibration tax): {reason}"
+            )
+        else:
+            self._audit(
+                f"CYCLE-0 ROUTER -> deductive (confidence={self.cycle0_confidence}; "
+                f"pending Cycle-1 timing backstop): {reason}"
+            )
+        return {
+            "backbone": choice,
+            "confidence": self.cycle0_confidence,
+            "reason": reason,
+        }
+
     def _maybe_lock_backbone(self) -> None:
         if self.locked_backbone is None and self.cal_diag_s is not None and self.cal_eval_s is not None:
             self.cal_ratio = (3.0 * self.cal_diag_s) / max(0.1, self.cal_eval_s)
-            self.locked_backbone = "deductive" if self.cal_ratio < 0.50 else "evolutionary"
+            timing_pick = "deductive" if self.cal_ratio < 0.50 else "evolutionary"
+            self.locked_backbone = timing_pick
+            if self.cycle0_backbone == "deductive":
+                self.backbone_source = (
+                    "cycle0_llm+cycle1_verified"
+                    if timing_pick == "deductive"
+                    else "cycle1_timing_override"
+                )
+            else:
+                self.backbone_source = "cycle1_timing"
             self._audit(
-                f"LOCKED BACKBONE={self.locked_backbone} "
+                f"LOCKED BACKBONE={self.locked_backbone} [{self.backbone_source}] "
                 f"(cal_diag={self.cal_diag_s:.2f}s, cal_eval={self.cal_eval_s:.2f}s, 3d/e={self.cal_ratio:.2f})"
             )
 
@@ -1080,6 +1239,13 @@ class EpistemicEvolution:
         best_before = self.best_score()
         cpu_before = self.total_compute_s()
         last_mode = self.mode_history[-1].get("mode") if self.mode_history else None
+
+        if (
+            self.locked_backbone is None
+            and self.cycle0_backbone is None
+            and self.config.backbone_mode == "auto"
+        ):
+            self.classify_domain_backbone()
 
         self._maybe_lock_backbone()
 
@@ -1229,7 +1395,12 @@ class EpistemicEvolution:
             "domain": self.adapter.domain_name,
             "engine": "epistemic_evolution",
             "seed": self.config.seed,
+            "backbone_mode": self.config.backbone_mode,
             "locked_backbone": self.locked_backbone,
+            "backbone_source": self.backbone_source,
+            "cycle0_backbone": self.cycle0_backbone,
+            "cycle0_confidence": self.cycle0_confidence,
+            "cycle0_reason": self.cycle0_reason,
             "cal_diag_s": round(self.cal_diag_s, 3) if self.cal_diag_s is not None else None,
             "cal_eval_s": round(self.cal_eval_s, 3) if self.cal_eval_s is not None else None,
             "cal_ratio": round(self.cal_ratio, 3) if self.cal_ratio is not None else None,
