@@ -758,3 +758,43 @@ def test_provider_agnostic_limits_stop_cleanly(tmp_path: Path):
     res_timeout = eng_timeout.run()
     assert res_timeout["stopped_reason"] == "timeout_reached"
     assert res_timeout["cycles_completed"] == 0
+
+
+def test_cycle0_prompt_reports_total_limits_and_starter_eval_time(tmp_path: Path):
+    """Cycle-0 classifier prompt labels total-run limits explicitly and reports starter eval time."""
+    adapter = _ToyTwoRegimeAdapter(diag_s=1.0, eval_s=15.0)
+    orig_seeds = adapter.seed_candidates
+
+    def _timed_seeds() -> list[CandidateRecord]:
+        seeds = orig_seeds()
+        for s in seeds:
+            s.eval_cpu_s = 7.5
+        return seeds
+
+    adapter.seed_candidates = _timed_seeds  # type: ignore[method-assign]
+    captured: list[str] = []
+
+    def _capturing_llm(user_prompt: str, system_prompt: str, effort: str = "medium") -> str:
+        captured.append(user_prompt)
+        return '```json\n{"backbone": "evolutionary", "confidence": "high", "reason": "tight wall timeout"}\n```'
+
+    eng = EpistemicEvolution(
+        adapter,
+        _capturing_llm,
+        EpistemicConfig(
+            eval_cpu_budget_s=600.0,
+            max_llm_calls=30,
+            timeout_s=180.0,
+            out_dir=tmp_path / "cycle0_prompt_check",
+        ),
+        resume=False,
+    )
+    out = eng.classify_domain_backbone()
+    assert out["backbone"] == "evolutionary"
+    assert len(captured) == 1
+    p = captured[0]
+    assert "median starter full-eval time 7.50s" in p
+    assert "total_run_compute_budget=600s" in p
+    assert "total_run_max_llm_calls=30" in p
+    assert "total_run_wall_timeout=180s" in p
+    assert "$" not in p

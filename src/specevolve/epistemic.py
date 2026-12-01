@@ -1112,22 +1112,31 @@ class EpistemicEvolution:
         seeds = [c for c in self.ed.log.candidates if c.round_idx == 0 and c.score is not None]
         seed_scores = [float(c.score) for c in seeds if c.score is not None]
         seed_lines = [len(c.code.splitlines()) for c in seeds if c.code]
+        seed_eval_times = [float(c.eval_cpu_s) for c in seeds if float(c.eval_cpu_s or 0.0) > 0.0]
         seed_summary = (
             f"{len(seeds)} starter candidates, score range {min(seed_scores):.2f}..{max(seed_scores):.2f}, "
             f"median {int(statistics.median(seed_lines))} lines of code"
             if seed_scores and seed_lines
             else f"{len(seeds)} starter candidates"
         )
+        if seed_eval_times:
+            seed_summary += f", median starter full-eval time {statistics.median(seed_eval_times):.2f}s"
         budget_parts = []
         if self.config.eval_cpu_budget_s is not None:
-            budget_parts.append(f"eval_compute_budget={self.config.eval_cpu_budget_s:.0f}s")
+            budget_parts.append(
+                f"total_run_compute_budget={self.config.eval_cpu_budget_s:.0f}s "
+                "(total across the entire run, NOT per candidate)"
+            )
         else:
-            budget_parts.append("no fixed compute timer")
+            budget_parts.append("no fixed total compute timer")
         if self.config.max_llm_calls is not None:
-            budget_parts.append(f"max_llm_calls={self.config.max_llm_calls}")
+            budget_parts.append(f"total_run_max_llm_calls={self.config.max_llm_calls}")
         if self.config.timeout_s is not None:
-            budget_parts.append(f"wall_timeout={self.config.timeout_s:.0f}s")
-        budget_parts.append(f"diagnostic_timeout={self.config.diagnostic_timeout_s:.0f}s")
+            budget_parts.append(
+                f"total_run_wall_timeout={self.config.timeout_s:.0f}s "
+                "(entire run stops at this wall-clock limit)"
+            )
+        budget_parts.append(f"per_diagnostic_timeout={self.config.diagnostic_timeout_s:.0f}s")
         budget_txt = "; ".join(budget_parts)
         prompt = (
             "=== CYCLE-0 SEARCH BACKBONE CLASSIFICATION ===\n\n"
@@ -1135,15 +1144,16 @@ class EpistemicEvolution:
             "1. `evolutionary` (full-speed parallel SpecEvolve batches + SpecEval conformal early exit + "
             "archive crossover + sparse <10%-capped stall Crucibles):\n"
             "   Choose `evolutionary` when ANY of these hold:\n"
-            "   - Diagnostic scripts pay heavy compilation, JIT, GPU kernel build, container startup, or "
-            "model-training overhead, so running 3 diagnostic probes per round costs roughly >= 50% of a "
-            "full candidate evaluation.\n"
+            "   - Diagnostic scripts pay fixed per-variant compilation, JIT, GPU kernel build, container startup, "
+            "or model-training overhead (fixed overhead is paid on every diagnostic variant even when testing only "
+            "a few inputs, so running 3 diagnostic probes per round costs a large fraction of — or more than — a "
+            "full candidate evaluation).\n"
             "   - Candidate quality is governed by an anytime / time-boxed stochastic search or combinatorial "
             "metaheuristic (fixed per-instance time cap) where short sub-budget probes on a tiny subset are "
             "noisy and poorly predict full-benchmark breakthroughs, so parallel evolutionary search + archive "
             "diversity beats serial hypothesis-testing.\n"
-            "   - The LLM call budget is tight (`max_llm_calls <= 40`) or wall-clock time is tightly bounded, "
-            "favoring 1 call per candidate over 6-8 calls per deductive round.\n\n"
+            "   - Total run limits are tight (`total_run_max_llm_calls <= 40` or `total_run_wall_timeout <= 300s`), "
+            "favoring parallel 1-call-per-candidate batches over serial 6-8-call deductive rounds.\n\n"
             "2. `deductive` (full EmpiricalDeductionEngine with 2-stage parallel diagnostic prototypes, "
             "cumulative Two-Layer Working Theory, paired-screen skipping, Crucible paradigm switches + "
             "SpecEval specialist-preserving early exit + archive crossover):\n"
@@ -1153,8 +1163,8 @@ class EpistemicEvolution:
             "   - The domain is mechanistically inspectable: measuring intermediate quantities on dev inputs "
             "(such as per-regime breakdowns, residuals, bitrates, hit/miss traces, or paired A/B ablations) "
             "directly explains why candidates fail and reliably predicts full-benchmark gains.\n"
-            "   - Compute and call limits are large enough to amortize iterative hypothesis -> diagnostic -> "
-            "theory -> design rounds.\n\n"
+            "   - Compute, wall-clock, and call limits are large enough to amortize iterative hypothesis -> "
+            "diagnostic -> theory -> design rounds.\n\n"
             f"DOMAIN: {self.adapter.domain_name}\n"
             f"REGIMES ({len(self.adapter.regime_names)}): {', '.join(self.adapter.regime_names)}\n"
             f"STARTERS: {seed_summary}\n"
