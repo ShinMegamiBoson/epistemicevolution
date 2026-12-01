@@ -1,0 +1,1278 @@
+"""Epistemic Evolution: Scientific-Method Deduction + SpecEvolve + SpecEval.
+
+Composes three zero-dependency subsystems into a single closed-loop optimizer:
+1. Full ``EmpiricalDeductionEngine`` (2-stage parallel diagnostic prototypes, cumulative
+   Two-Layer Working Theory synthesized before candidate design, evidence-gated promotion,
+   scale-invariant Crucible paradigm switches, and post-evaluation bugfix reruns).
+2. Unmodified ``SpecEvolve`` (AST structural niches, per-slice specialist elites, Pareto
+   front, and once-per-specialist complementary crossover that resets automatically when
+   a paradigm switch crowns a new architecture).
+3. ``SpecEval`` conformal evaluation cascade with paired per-shard specialist rescue
+   (pruning weak Crucible/specialist builds at 6-18% cost while preserving genuine
+   per-regime specialists for subsequent crossover fusion).
+4. Stationary Cycle-1 cost-backbone locking (``3 * cal_diag_s < 0.5 * cal_eval_s``):
+   - Cheap-probe domains (e.g., CPU simulations/codecs): full deductive backbone +
+     once-per-specialist archive crossover.
+   - Expensive-probe domains (e.g., GPU JIT kernels): full-speed ``SpecEvolve`` batches +
+     once-per-specialist archive crossover + budget-capped stall-only Crucibles + concise
+     passive Working Theory guidance.
+"""
+
+from __future__ import annotations
+
+import json
+import statistics
+import time
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .deduction import (
+    CandidateRecord,
+    DeductionConfig,
+    DiagnosticRun,
+    DomainAdapter,
+    EmpiricalDeductionEngine,
+    LLMFn,
+    ReplyCutOff,
+    SpendGuard,
+)
+from .engine import SpecEval
+from .evolve import Candidate, EliteEntry, ProposalContext, SpecEvolve
+from .types import CascadeResult, EvaluationRecord, Probe, ProbeOutput, StepTrace
+
+
+def evaluate_via_speceval(
+    se: SpecEval,
+    code: str,
+    *,
+    candidate_id: str,
+    context: str | None = None,
+    force_full_eval: bool = False,
+    specialist_shard_elites: Mapping[str, Mapping[str, float]] | None = None,
+    specialist_rescue_margin: float = 0.0,
+    meta: dict[str, Any] | None = None,
+) -> CascadeResult:
+    """Evaluate ``code`` through ``SpecEval`` with optional specialist-preserving early-exit rescue.
+
+    Three modes:
+    1. Routine (``force_full_eval=False``, ``specialist_shard_elites=None``):
+       Standard ``se.evaluate(...)`` conformal cascade.
+    2. Specialist-gated cascade (``specialist_shard_elites`` provided):
+       Runs ``se.next_action(sess)`` normally. When ``SpecEval`` triggers an ``early_exit``,
+       checks whether the just-completed shard's paired per-regime scores
+       (``meta[f"{stage}_regimes"]``) beat the archive's paired elite on that exact shard
+       for at least one regime (``score > elite + specialist_rescue_margin``). If so, rescues
+       the session to the next probe and re-checks at the next stage; otherwise exits early.
+       If the stage lacks paired regime metadata and ``force_full_eval=True``, falls back
+       cleanly to completing remaining probes.
+    3. Unconditional full evaluation (``force_full_eval=True``, ``specialist_shard_elites=None``):
+       Executes all probes in topological order via ``start()`` / ``record_probe()`` / ``finish()``.
+    """
+    if not force_full_eval and specialist_shard_elites is None:
+        return se.evaluate(code, candidate_id=candidate_id, context=context, meta=meta)
+
+    if specialist_shard_elites is not None:
+        sess = se.start(
+            candidate_id=candidate_id,
+            context=context,
+            meta=dict(meta or {}, specialist_gated=True),
+        )
+        while True:
+            action = se.next_action(sess)
+            if action.kind != "finish":
+                assert action.probe_name is not None
+                probe = se.probes[action.probe_name]
+                if probe.fn is None:
+                    raise RuntimeError(f"Probe '{probe.name}' has fn=None; cannot execute.")
+                t0 = time.perf_counter()
+                raw = probe.fn(code, sess.state)
+                elapsed = time.perf_counter() - t0
+                out = raw if isinstance(raw, ProbeOutput) else ProbeOutput({probe.name: float(raw)})
+                cost = out.cost if out.cost is not None else max(elapsed, 1e-6)
+                se.record_probe(sess, probe.name, out, cost=cost)
+                continue
+
+            if not (sess.exited_early and not sess.invalid and not sess.hard_failed):
+                break
+
+            last_probe = sess.state.completed_probes[-1] if sess.state.completed_probes else ""
+            stage_regimes = sess.state.meta.get(f"{last_probe}_regimes")
+            elite_regimes = specialist_shard_elites.get(last_probe)
+
+            rescue = False
+            rescue_reason = ""
+            if isinstance(stage_regimes, Mapping) and stage_regimes and elite_regimes:
+                best_reg = ""
+                best_gap = -1e18
+                for r, val in stage_regimes.items():
+                    if r in elite_regimes:
+                        gap = float(val) - float(elite_regimes[r])
+                        if gap > best_gap:
+                            best_gap = gap
+                            best_reg = str(r)
+                if best_reg and best_gap > float(specialist_rescue_margin):
+                    rescue = True
+                    rescue_reason = f"{last_probe}:{best_reg}:{best_gap:+.2f}"
+            elif force_full_eval:
+                rescue = True
+                rescue_reason = f"{last_probe}:no_shard_regimes_fallback"
+
+            if not rescue:
+                break
+
+            done_set = set(sess.state.completed_probes)
+            next_probe = next(
+                (
+                    p
+                    for p in se.probes.values()
+                    if p.name not in done_set and all(dep in done_set for dep in p.depends_on)
+                ),
+                None,
+            )
+            if next_probe is None:
+                break
+            if next_probe.fn is None:
+                raise RuntimeError(f"Probe '{next_probe.name}' has fn=None; cannot execute.")
+
+            sess.exited_early = False
+            sess.exit_stage = None
+            sess.exit_reason = ""
+            sess.state.meta["specialist_rescued"] = True
+            prev_reasons = list(sess.state.meta.get("specialist_rescue_reasons") or [])
+            prev_reasons.append(rescue_reason)
+            sess.state.meta["specialist_rescue_reasons"] = prev_reasons
+            if sess.steps:
+                last_step = sess.steps[-1]
+                sess.steps[-1] = StepTrace(
+                    probe=last_step.probe,
+                    values=last_step.values,
+                    cost=last_step.cost,
+                    predicted_score=last_step.predicted_score,
+                    lcb=last_step.lcb,
+                    ucb=last_step.ucb,
+                    threshold=last_step.threshold,
+                    decision="continue",
+                    reason=f"specialist_rescue({rescue_reason})",
+                )
+            t0 = time.perf_counter()
+            raw = next_probe.fn(code, sess.state)
+            elapsed = time.perf_counter() - t0
+            out = raw if isinstance(raw, ProbeOutput) else ProbeOutput({next_probe.name: float(raw)})
+            cost = out.cost if out.cost is not None else max(elapsed, 1e-6)
+            se.record_probe(sess, next_probe.name, out, cost=cost)
+            if sess.invalid or sess.hard_failed or out.failed:
+                break
+        return se.finish(sess)
+
+    sess = se.start(
+        candidate_id=candidate_id,
+        context=context,
+        meta=dict(meta or {}, force_full_eval=True),
+    )
+    executed: set[str] = set()
+    remaining = list(se.probes.values())
+    while remaining:
+        progressed = False
+        next_rem: list[Probe] = []
+        for probe in remaining:
+            if all(dep in executed for dep in probe.depends_on):
+                if probe.fn is None:
+                    raise RuntimeError(f"Probe '{probe.name}' has fn=None; cannot execute.")
+                t0 = time.perf_counter()
+                raw = probe.fn(code, sess.state)
+                elapsed = time.perf_counter() - t0
+                out = raw if isinstance(raw, ProbeOutput) else ProbeOutput({probe.name: float(raw)})
+                cost = out.cost if out.cost is not None else max(elapsed, 1e-6)
+                se.record_probe(sess, probe.name, out, cost=cost)
+                executed.add(probe.name)
+                progressed = True
+                if sess.invalid or sess.hard_failed or out.failed:
+                    return se.finish(sess)
+            else:
+                next_rem.append(probe)
+        if not progressed:
+            raise RuntimeError(
+                f"Unresolved probe dependencies in force_full_eval: {[p.name for p in next_rem]}"
+            )
+        remaining = next_rem
+    return se.finish(sess)
+
+
+def build_fallback_speceval(
+    adapter: DomainAdapter,
+    seeds: Sequence[CandidateRecord],
+    *,
+    seed: int = 42,
+) -> tuple[SpecEval, list[tuple[CandidateRecord, CascadeResult]]]:
+    """Wrap any plain ``DomainAdapter`` (without multi-stage shards) in a 1-probe ``SpecEval``."""
+
+    def _full_probe(code: str, state: Any) -> ProbeOutput:
+        rec = adapter.evaluate_candidate(code, state.candidate_id, [], parent_cid=None)
+        if rec.invalid or rec.score is None:
+            return ProbeOutput(
+                {},
+                cost=max(0.01, float(rec.eval_cpu_s)),
+                invalid=True,
+                fail_reason=rec.error or "invalid candidate",
+                meta={"eval_cpu_s": float(rec.eval_cpu_s)},
+            )
+        return ProbeOutput(
+            {"full_eval": float(rec.score)},
+            cost=max(0.01, float(rec.eval_cpu_s)),
+            meta={
+                "eval_cpu_s": float(rec.eval_cpu_s),
+                "regime_means": dict(rec.regime_scores),
+                "item_scores": dict(rec.item_scores),
+                "failure_traces": list(rec.failure_traces),
+                "extra": dict(rec.extra),
+            },
+        )
+
+    probe = Probe("full_eval", fn=_full_probe, cost_prior=1.0, is_target=True)
+    se = SpecEval([probe], min_warmup=max(4, len(seeds)), seed=seed)
+    seed_pairs: list[tuple[CandidateRecord, CascadeResult]] = []
+    for s in seeds:
+        if s.invalid or s.score is None:
+            continue
+        ev_rec = EvaluationRecord(
+            candidate_id=s.cid,
+            context=str(s.extra.get("family") or "seed"),
+            features={"full_eval": float(s.score)},
+            probe_scalars={"full_eval": float(s.score)},
+            probe_costs={"full_eval": max(0.01, float(s.eval_cpu_s or 1.0))},
+            target_score=float(s.score),
+            probe_order=["full_eval"],
+        )
+        se.add_record(ev_rec, include_in_stats=False, update_costs=False)
+        cr = CascadeResult(
+            candidate_id=s.cid,
+            context=None,
+            score=float(s.score),
+            predicted_score=float(s.score),
+            lcb=float(s.score),
+            ucb=float(s.score),
+            threshold=float(s.score),
+            exited_early=False,
+            accepted_early=False,
+            hard_failed=False,
+            audited=False,
+            would_have_exited_at=None,
+            exit_stage=None,
+            exit_reason="seed",
+            total_cost=max(0.01, float(s.eval_cpu_s or 1.0)),
+            full_cost_estimate=max(0.01, float(s.eval_cpu_s or 1.0)),
+            cost_saved=0.0,
+            features={"full_eval": float(s.score)},
+            probe_scalars={"full_eval": float(s.score)},
+            probe_order=["full_eval"],
+            steps=[],
+            meta={
+                "eval_cpu_s": float(s.eval_cpu_s or 0.0),
+                "regime_means": dict(s.regime_scores),
+                "item_scores": dict(s.item_scores),
+                "failure_traces": list(s.failure_traces),
+                "extra": dict(s.extra),
+            },
+            invalid=False,
+        )
+        seed_pairs.append((s, cr))
+    return se, seed_pairs
+
+
+@dataclass
+class EpistemicConfig:
+    """Configuration for ``EpistemicEvolution``."""
+
+    max_cycles: int = 120
+    batch_size: int = 4
+    eval_cpu_budget_s: float | None = None
+    api_cap_usd: float = 3.00
+    ev_ratio: float = 0.25
+    diagnostic_timeout_s: float = 15.0
+    parallel_diagnostics: bool = True
+    max_llm_workers: int = 4
+    effort: str = "medium"
+    synthesis_effort: str = "medium"
+    specialist_margin_min: float = 1.5
+    specialist_rescue_margin: float = 0.0
+    max_gen0_specialist_crossovers: int = 2
+    evo_stall_crucible_evals: int = 8
+    evo_crucible_cooldown_cycles: int = 3
+    evo_max_diag_budget_share: float = 0.10
+    evo_passive_theory_every: int = 2
+    max_bugfix_retries: int = 1
+    seed: int = 42
+    out_dir: Path = field(default_factory=lambda: Path("epistemic_run"))
+
+
+class EpistemicEvolution:
+    """Opt-in hybrid optimizer composing ``EmpiricalDeductionEngine``, ``SpecEvolve``, and ``SpecEval``."""
+
+    def __init__(
+        self,
+        adapter: DomainAdapter,
+        llm_fn: LLMFn,
+        config: EpistemicConfig | None = None,
+        *,
+        speceval_factory: Callable[[], tuple[SpecEval, list[tuple[CandidateRecord, CascadeResult]]]]
+        | None = None,
+        spend_guard: SpendGuard | None = None,
+        on_cycle_end: Callable[[], None] | None = None,
+        resume: bool = True,
+    ) -> None:
+        self.adapter = adapter
+        self.llm_fn = llm_fn
+        self.config = config or EpistemicConfig()
+        self.spend_guard = spend_guard or SpendGuard(cap_usd=self.config.api_cap_usd)
+        self.on_cycle_end = on_cycle_end
+        self.out_dir = Path(self.config.out_dir)
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+
+        self._state_path = self.out_dir / "epistemic_state.json"
+        self._evo_journal_path = self.out_dir / "specevolve_journal.jsonl"
+        self._audit_path = self.out_dir / "round_audit.log"
+
+        ed_cfg = DeductionConfig(
+            rounds=max(120, self.config.max_cycles),
+            hypotheses_per_round=3,
+            candidates_per_round=1,
+            diagnostic_timeout_s=self.config.diagnostic_timeout_s,
+            eval_cpu_budget_s=self.config.eval_cpu_budget_s,
+            api_cap_usd=self.config.api_cap_usd,
+            effort=self.config.effort,
+            synthesis_effort=self.config.synthesis_effort,
+            ev_prioritization=True,
+            parallel_diagnostic_execution=self.config.parallel_diagnostics,
+            max_bugfix_retries=self.config.max_bugfix_retries,
+            out_dir=self.out_dir,
+        )
+        self.ed = EmpiricalDeductionEngine(adapter, ed_cfg, llm_fn=llm_fn)
+        self.ed.spend = self.spend_guard
+
+        self.cycle_idx: int = 0
+        self.ed_round_idx: int = 0
+        self.evo_cand_seq: int = 0
+        self.locked_backbone: str | None = None
+        self.cal_diag_s: float | None = None
+        self.cal_eval_s: float | None = None
+        self.cal_ratio: float | None = None
+        self.evals_since_global_best: int = 0
+        self.last_evo_crucible_cycle: int = -10
+        self.evo_batches_since_theory: int = 0
+        self.gen0_crossovers_done: int = 0
+        self.n_force_full_evals: int = 0
+        self.n_specialist_rescues: int = 0
+        self.n_crucible_early_exits: int = 0
+        self.n_archive_crossovers: int = 0
+        self.shard_regime_elites: dict[str, dict[str, float]] = {}
+        self.crossed_specialist_cids: set[str] = set()
+        self.mode_counts: dict[str, int] = {}
+        self.mode_history: list[dict[str, Any]] = []
+        self.wall_t0 = time.perf_counter()
+
+        resuming = bool(
+            resume
+            and self._state_path.exists()
+            and self._evo_journal_path.exists()
+            and self.ed.journal_path.exists()
+        )
+        self.ed.initialize(resume=resuming)
+        self.seed_cids: set[str] = {c.cid for c in self.ed.log.candidates if c.round_idx == 0}
+
+        if speceval_factory is not None:
+            self.se, seed_pairs = speceval_factory()
+        elif hasattr(adapter, "build_speceval"):
+            self.se, seed_pairs = adapter.build_speceval(
+                ev_ratio=self.config.ev_ratio, seed=self.config.seed
+            )  # type: ignore[attr-defined]
+        else:
+            self.se, seed_pairs = build_fallback_speceval(
+                adapter, self.ed.log.candidates, seed=self.config.seed
+            )
+
+        if resuming:
+            self.se.records.clear()
+            self.evo = SpecEvolve(
+                self.se,
+                batch_size=self.config.batch_size,
+                auto_ast_niches=True,
+                journal_path=self._evo_journal_path,
+                resume=True,
+                seed=self.config.seed,
+            )
+            self._load_state()
+            for _, cres in seed_pairs:
+                self._update_shard_regime_elites(cres.meta)
+            self._audit(
+                f"RESUMED EpistemicEvolution cycle={self.cycle_idx} backbone={self.locked_backbone} "
+                f"best={self.best_score():.4f} cpu={self.total_compute_s():.1f}s"
+            )
+        else:
+            self.evo = SpecEvolve(
+                self.se,
+                batch_size=self.config.batch_size,
+                auto_ast_niches=True,
+                journal_path=self._evo_journal_path,
+                resume=False,
+                seed=self.config.seed,
+            )
+            for srec, cres in seed_pairs:
+                self._update_shard_regime_elites(cres.meta)
+                cand = Candidate(
+                    payload=srec.code,
+                    candidate_id=srec.cid,
+                    context=None,
+                    hypothesis=srec.hypothesis,
+                    meta={"family": srec.extra.get("family"), "source": "seed"},
+                )
+                self.evo.tell(
+                    cand,
+                    cres,
+                    role="seed",
+                    generation=0,
+                    item_scores=srec.item_scores or None,
+                    slice_scores=srec.regime_scores or None,
+                    failure_traces=srec.failure_traces or None,
+                )
+            self._save_state()
+            self._audit(
+                f"INIT EpistemicEvolution domain={adapter.domain_name} seeds={len(seed_pairs)} "
+                f"best={self.best_score():.4f}"
+            )
+
+    def _audit(self, msg: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        line = f"[{ts}] {msg}"
+        with self._audit_path.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+
+    def _save_state(self) -> None:
+        state = {
+            "cycle_idx": self.cycle_idx,
+            "ed_round_idx": self.ed_round_idx,
+            "evo_cand_seq": self.evo_cand_seq,
+            "locked_backbone": self.locked_backbone,
+            "cal_diag_s": self.cal_diag_s,
+            "cal_eval_s": self.cal_eval_s,
+            "cal_ratio": self.cal_ratio,
+            "evals_since_global_best": self.evals_since_global_best,
+            "last_evo_crucible_cycle": self.last_evo_crucible_cycle,
+            "evo_batches_since_theory": self.evo_batches_since_theory,
+            "gen0_crossovers_done": self.gen0_crossovers_done,
+            "n_force_full_evals": self.n_force_full_evals,
+            "n_specialist_rescues": self.n_specialist_rescues,
+            "n_crucible_early_exits": self.n_crucible_early_exits,
+            "n_archive_crossovers": self.n_archive_crossovers,
+            "shard_regime_elites": self.shard_regime_elites,
+            "crossed_specialist_cids": sorted(self.crossed_specialist_cids),
+            "mode_counts": self.mode_counts,
+            "mode_history": self.mode_history,
+        }
+        tmp = self._state_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        tmp.replace(self._state_path)
+        (self.out_dir / "theory_latest.md").write_text(
+            self.ed.log.current_theory().to_markdown(),
+            encoding="utf-8",
+        )
+
+    def _load_state(self) -> None:
+        d = json.loads(self._state_path.read_text(encoding="utf-8"))
+        self.cycle_idx = int(d.get("cycle_idx", 0))
+        self.ed_round_idx = int(d.get("ed_round_idx", 0))
+        self.evo_cand_seq = int(d.get("evo_cand_seq", 0))
+        self.locked_backbone = d.get("locked_backbone")
+        self.cal_diag_s = d.get("cal_diag_s")
+        self.cal_eval_s = d.get("cal_eval_s")
+        self.cal_ratio = d.get("cal_ratio")
+        self.evals_since_global_best = int(d.get("evals_since_global_best", 0))
+        self.last_evo_crucible_cycle = int(d.get("last_evo_crucible_cycle", -10))
+        self.evo_batches_since_theory = int(d.get("evo_batches_since_theory", 0))
+        self.gen0_crossovers_done = int(d.get("gen0_crossovers_done", 0))
+        self.n_force_full_evals = int(d.get("n_force_full_evals", 0))
+        self.n_specialist_rescues = int(d.get("n_specialist_rescues", 0))
+        self.n_crucible_early_exits = int(d.get("n_crucible_early_exits", 0))
+        self.n_archive_crossovers = int(d.get("n_archive_crossovers", 0))
+        self.shard_regime_elites = {
+            str(stage): {str(r): float(v) for r, v in regs.items()}
+            for stage, regs in (d.get("shard_regime_elites") or {}).items()
+            if isinstance(regs, Mapping)
+        }
+        self.crossed_specialist_cids = {str(x) for x in (d.get("crossed_specialist_cids") or [])}
+        self.mode_counts = {str(k): int(v) for k, v in (d.get("mode_counts") or {}).items()}
+        self.mode_history = [dict(x) for x in (d.get("mode_history") or []) if isinstance(x, dict)]
+
+    @property
+    def archive_records(self) -> dict[str, CandidateRecord]:
+        """Dictionary view mapping candidate IDs to ``CandidateRecord`` instances."""
+        return {c.cid: c for c in self.ed.log.candidates}
+
+    def best_entry(self) -> EliteEntry | None:
+        return self.evo.best_entry
+
+    def best_score(self) -> float:
+        champ = self.ed.log.champion()
+        if champ is not None and champ.score is not None:
+            return float(champ.score)
+        if self.evo.best_entry is not None and self.evo.best_entry.score is not None:
+            return float(self.evo.best_entry.score)
+        return 0.0
+
+    def champion_regimes(self) -> dict[str, float]:
+        champ = self.ed.log.champion()
+        if champ is not None and champ.regime_scores:
+            return {str(k): float(v) for k, v in champ.regime_scores.items()}
+        b = self.evo.best_entry
+        if b is not None and b.slice_scores:
+            return {str(k): float(v) for k, v in b.slice_scores.items()}
+        return {}
+
+    def total_compute_s(self) -> float:
+        return float(self.ed.total_cpu_s)
+
+    def budget_exhausted(self) -> bool:
+        if (
+            self.config.eval_cpu_budget_s is not None
+            and self.total_compute_s() >= float(self.config.eval_cpu_budget_s)
+        ):
+            return True
+        return self.spend_guard.spent >= float(self.config.api_cap_usd) - 0.03
+
+    def _update_shard_regime_elites(self, meta: Mapping[str, Any] | None) -> None:
+        if not meta:
+            return
+        for k, val in meta.items():
+            if not (isinstance(k, str) and k.endswith("_regimes") and isinstance(val, Mapping)):
+                continue
+            stage = k[: -len("_regimes")]
+            if not stage:
+                continue
+            cur = self.shard_regime_elites.setdefault(stage, {})
+            for r, sc in val.items():
+                try:
+                    fv = float(sc)
+                except (TypeError, ValueError):
+                    continue
+                if r not in cur or fv > cur[r]:
+                    cur[str(r)] = round(fv, 4)
+
+    def _eval_and_sync(
+        self,
+        *,
+        code: str,
+        cid: str,
+        role: str,
+        hypothesis: str,
+        parent_cid: str | None,
+        round_idx: int,
+        force_full_eval: bool = False,
+        specialist_gated: bool = False,
+        niche_target: str | None = None,
+        laws_used: list[str] | None = None,
+        predicted_overall_delta: float | None = None,
+        predicted_regime_effects: dict[str, str] | None = None,
+        opt_usd: float = 0.0,
+        extra_meta: dict[str, Any] | None = None,
+    ) -> tuple[EliteEntry, CandidateRecord, bool]:
+        prev_best = self.best_score()
+        shard_elites = (
+            self.shard_regime_elites if (specialist_gated and self.shard_regime_elites) else None
+        )
+        if force_full_eval and shard_elites is None:
+            self.n_force_full_evals += 1
+
+        t0 = time.perf_counter()
+        res = evaluate_via_speceval(
+            self.se,
+            code,
+            candidate_id=cid,
+            context=None,
+            force_full_eval=force_full_eval,
+            specialist_shard_elites=shard_elites,
+            specialist_rescue_margin=self.config.specialist_rescue_margin,
+            meta=extra_meta,
+        )
+        wall_dt = time.perf_counter() - t0
+        if res.meta.get("specialist_rescued"):
+            self.n_specialist_rescues += 1
+        if specialist_gated and res.exited_early:
+            self.n_crucible_early_exits += 1
+        if not res.invalid and not res.exited_early and res.score is not None:
+            self._update_shard_regime_elites(res.meta)
+
+        cpu_s = float(res.meta.get("eval_cpu_s") or wall_dt)
+        reg_means = {str(k): float(v) for k, v in (res.meta.get("regime_means") or {}).items()}
+        item_scores = {str(k): float(v) for k, v in (res.meta.get("item_scores") or {}).items()}
+        fail_traces = list(res.meta.get("failure_traces") or [])
+        extra = dict(res.meta.get("extra") or {})
+        if extra_meta:
+            extra.update(extra_meta)
+
+        cand = Candidate(
+            payload=code,
+            candidate_id=cid,
+            context=None,
+            hypothesis=hypothesis,
+            meta={**extra, "role": role, "parent_cid": parent_cid},
+        )
+        entry = self.evo.tell(
+            cand,
+            res,
+            role=role,
+            generation=self.cycle_idx,
+            item_scores=item_scores or None,
+            slice_scores=reg_means or None,
+            failure_traces=fail_traces or None,
+            niche_target=niche_target,
+        )
+
+        rec = CandidateRecord(
+            cid=cid,
+            round_idx=round_idx,
+            code=code,
+            score=float(res.score)
+            if (res.score is not None and not res.invalid and not res.exited_early)
+            else None,
+            regime_scores=reg_means,
+            item_scores=item_scores,
+            parent_cid=parent_cid,
+            hypothesis=hypothesis,
+            laws_used=list(laws_used or []),
+            predicted_overall_delta=predicted_overall_delta,
+            predicted_regime_effects=dict(predicted_regime_effects or {}),
+            invalid=bool(res.invalid),
+            exited_early=bool(res.exited_early),
+            exit_stage=str(res.exit_stage) if res.exit_stage else None,
+            exit_reason=str(res.exit_reason or ""),
+            predicted_score=float(res.predicted_score) if res.predicted_score is not None else None,
+            error=str(res.exit_reason) if res.invalid else None,
+            eval_cpu_s=cpu_s,
+            eval_items_used=round(res.total_cost) if not res.invalid else 0,
+            opt_usd=float(opt_usd),
+            failure_traces=fail_traces,
+            extra={**extra, "niche": entry.niche, "role": role},
+        )
+
+        parent = self.ed.log.candidate_by_id(parent_cid) if parent_cid else None
+        if (
+            parent is not None
+            and not rec.invalid
+            and not rec.exited_early
+            and rec.score is not None
+            and parent.score is not None
+        ):
+            rec.actual_overall_delta = round(rec.score - parent.score, 4)
+            rec.actual_regime_deltas = {
+                r: round(rec.regime_scores[r] - parent.regime_scores[r], 4)
+                for r in self.adapter.regime_names
+                if r in rec.regime_scores and r in parent.regime_scores
+            }
+
+        self.ed.log.candidates.append(rec)
+        self.ed.total_eval_cpu_s += rec.eval_cpu_s
+        self.ed._append_journal("iteration", {"candidate": rec.to_journal_dict(include_item_scores=True)})
+
+        improved_global = bool(
+            rec.score is not None
+            and not rec.invalid
+            and not rec.exited_early
+            and rec.score > prev_best + 1e-6
+        )
+        if improved_global:
+            self.evals_since_global_best = 0
+        else:
+            self.evals_since_global_best += 1
+
+        if self.cal_eval_s is None and not rec.invalid and not rec.exited_early and rec.eval_cpu_s > 0.0:
+            self.cal_eval_s = float(rec.eval_cpu_s)
+
+        return entry, rec, improved_global
+
+    def _eval_ed_spec_with_bugfix(
+        self,
+        *,
+        round_idx: int,
+        spec: dict[str, Any],
+        force_full_eval: bool,
+        specialist_gated: bool = False,
+        role: str,
+    ) -> tuple[CandidateRecord, int]:
+        self.ed._iter_counter += 1
+        base_cid = f"ed_r{round_idx:02d}_i{self.ed._iter_counter:02d}"
+        parent_cid = spec.get("parent_cid")
+        parent = self.ed.log.candidate_by_id(parent_cid) if parent_cid else self.ed.log.champion()
+        extra_meta: dict[str, Any] = {}
+        if spec.get("crucible_rival"):
+            extra_meta["crucible_rival"] = True
+        if spec.get("paradigm_name"):
+            extra_meta["paradigm_name"] = str(spec["paradigm_name"])
+        if spec.get("exp_class"):
+            extra_meta["exp_class"] = str(spec["exp_class"])
+
+        _, best_rec, _ = self._eval_and_sync(
+            code=spec["code"],
+            cid=base_cid,
+            role=role,
+            hypothesis=str(spec.get("hypothesis") or ""),
+            parent_cid=parent.cid if parent else parent_cid,
+            round_idx=round_idx,
+            force_full_eval=force_full_eval,
+            specialist_gated=specialist_gated,
+            laws_used=list(spec.get("laws_used") or []),
+            predicted_overall_delta=spec.get("predicted_overall_delta"),
+            predicted_regime_effects=dict(spec.get("predicted_regime_effects") or {}),
+            opt_usd=float(spec.get("opt_usd") or 0.0),
+            extra_meta=extra_meta,
+        )
+        cur_code = spec["code"]
+        bf_used = 0
+
+        for fix_attempt in range(1, self.config.max_bugfix_retries + 1):
+            if best_rec.exited_early:
+                break
+            bug = self.ed._runtime_bug_summary(best_rec)
+            if bug is None or self.budget_exhausted():
+                break
+            self.ed.n_bugfix_reruns += 1
+            bf_used += 1
+            fixed_code, fix_usd = self.ed._repair_iteration_code(cur_code, bug, best_rec)
+            if not fixed_code.strip() or fixed_code.strip() == cur_code.strip():
+                break
+            cur_code = fixed_code
+            _, fixed_rec, _ = self._eval_and_sync(
+                code=fixed_code,
+                cid=f"{base_cid}_fix{fix_attempt}",
+                role=role,
+                hypothesis=f"{spec.get('hypothesis') or ''} [bugfix {fix_attempt}]",
+                parent_cid=parent.cid if parent else parent_cid,
+                round_idx=round_idx,
+                force_full_eval=force_full_eval,
+                specialist_gated=specialist_gated,
+                laws_used=list(spec.get("laws_used") or []),
+                predicted_overall_delta=spec.get("predicted_overall_delta"),
+                predicted_regime_effects=dict(spec.get("predicted_regime_effects") or {}),
+                opt_usd=float(fix_usd),
+                extra_meta={**extra_meta, "bugfix_of": best_rec.cid},
+            )
+            old_errs = len(best_rec.extra.get("errors") or [])
+            new_errs = len(fixed_rec.extra.get("errors") or [])
+            improved = (best_rec.invalid and not fixed_rec.invalid) or (
+                not fixed_rec.invalid
+                and (
+                    new_errs < old_errs
+                    or (new_errs == old_errs and (fixed_rec.score or -1e9) > (best_rec.score or -1e9))
+                )
+            )
+            if improved:
+                best_rec = fixed_rec
+            if self.ed._runtime_bug_summary(fixed_rec) is None:
+                break
+        return best_rec, bf_used
+
+    def _best_uncrossed_specialist(self, *, allow_seeds: bool) -> tuple[float, str, str] | None:
+        champ = self.ed.log.champion()
+        champ_cid = champ.cid if champ else None
+        champ_regs = self.champion_regimes()
+        best_found: tuple[float, str, str] | None = None
+        for r, el in self.evo.slice_elites.items():
+            cid = el.candidate.candidate_id
+            if cid == champ_cid or cid in self.crossed_specialist_cids:
+                continue
+            is_seed = cid in self.seed_cids
+            if is_seed and (
+                not allow_seeds or self.gen0_crossovers_done >= self.config.max_gen0_specialist_crossovers
+            ):
+                continue
+            c_sc = champ_regs.get(r)
+            if c_sc is None:
+                continue
+            el_sc = float(el.slice_scores.get(r, c_sc))
+            gap = el_sc - float(c_sc)
+            if gap >= self.config.specialist_margin_min and (best_found is None or gap > best_found[0]):
+                best_found = (gap, str(r), cid)
+        return best_found
+
+    def _concise_theory_header(self, *, hide_champion: bool) -> str:
+        th = self.ed.log.current_theory()
+        lines = [f"## Working Theory v{th.version} (Domain Physics)"]
+        if th.domain_physics:
+            for p in th.domain_physics[:8]:
+                lines.append(f"- **{p.get('id', 'P?')}:** {str(p.get('claim', ''))[:180]}")
+        if not hide_champion:
+            if th.summary:
+                lines.append(f"\nSummary: {th.summary[:450]}")
+            if th.confirmed_laws:
+                lines.append("Confirmed mechanisms:")
+                for law in th.confirmed_laws[:6]:
+                    lines.append(f"- **{law.get('id', 'L?')}:** {str(law.get('claim', ''))[:160]}")
+        rt_note = self.ed._runtime_efficiency_note()
+        if rt_note:
+            lines.append(f"\n{rt_note}")
+        return "\n".join(lines)
+
+    def _propose_evo_slot(self, ctx: ProposalContext) -> tuple[str, str, str | None, float] | None:
+        hide_champ = bool(ctx.hide_champion or ctx.role == "explore")
+        theory_hdr = self._concise_theory_header(hide_champion=hide_champ)
+        role_note = ""
+        if ctx.role == "crossover":
+            role_note = (
+                "\nCROSSOVER FOCUS: Explicitly combine the winning regime mechanisms of BOTH parents "
+                "without losing either parent's strong regimes.\n"
+            )
+        elif hide_champ:
+            role_note = (
+                "\nCHAMPION-HIDDEN EXPLORE: Champion source is hidden; invent a distinct, clean, "
+                "fast architecture grounded in the Domain Physics above.\n"
+            )
+        prompt = (
+            f"{theory_hdr}\n\n"
+            f"## SpecEvolve Slot (Generation {ctx.generation}, Role `{ctx.role}`)\n"
+            f"{ctx.to_prompt_context()}\n"
+            f"{role_note}\n"
+            "Return a one-line `HYPOTHESIS: ...` summary followed by ONE complete, self-contained ```python``` block."
+        )
+        parent_cid = ctx.parents[0].candidate.candidate_id if ctx.parents else None
+        txt, usd, _ = self.ed._call_llm(prompt, self.adapter.domain_system_prompt, effort=self.config.effort)
+        hyp = f"evo_{ctx.role}_c{self.cycle_idx}"
+        for ln in txt.splitlines()[:6]:
+            if ln.strip().upper().startswith("HYPOTHESIS:"):
+                hyp = ln.split(":", 1)[1].strip()[:260]
+                break
+        code = self.adapter.extract_candidate_code(txt)
+        for attempt in range(self.ed.config.candidate_repair_retries + 1):
+            err = self.adapter.validate_candidate_code(code) if code.strip() else "Empty code block"
+            if err is None:
+                return code, hyp, parent_cid, float(usd)
+            if attempt >= self.ed.config.candidate_repair_retries or self.budget_exhausted():
+                return None
+            fix_txt, fix_usd, _ = self.ed._call_llm(
+                f"Static validation failed: {err}\n\nBroken code:\n```python\n{code}\n```\n\n"
+                "Return ONLY one valid ```python``` block.",
+                self.adapter.domain_system_prompt,
+                effort="low",
+            )
+            usd += fix_usd
+            code = self.adapter.extract_candidate_code(fix_txt)
+        return None
+
+    def _run_full_ed_round(
+        self,
+        *,
+        force_crucible: bool = False,
+        crucible_reason_override: str = "",
+        diag_cap: int | None = None,
+    ) -> dict[str, Any]:
+        self.ed_round_idx += 1
+        r = self.ed_round_idx
+        prev_champ = self.ed.log.champion()
+        prev_best = float(prev_champ.score) if prev_champ and prev_champ.score is not None else -1e18
+        prev_champ_cid = prev_champ.cid if prev_champ else None
+
+        if force_crucible:
+            crucible_mode, crucible_reason = True, (crucible_reason_override or "sparse_evo_stall_crucible")
+        else:
+            crucible_mode, crucible_reason = self.ed._should_run_crucible(r)
+
+        orig_hpr = self.ed.config.hypotheses_per_round
+        orig_min_d = self.ed.config.min_diagnostics_per_round
+        orig_max_d = self.ed.config.max_diagnostics_per_round
+        if diag_cap is not None:
+            self.ed.config.hypotheses_per_round = diag_cap
+            self.ed.config.min_diagnostics_per_round = min(orig_min_d, diag_cap)
+            self.ed.config.max_diagnostics_per_round = diag_cap
+        try:
+            hyps = self.ed.propose_hypotheses(r, crucible_mode=crucible_mode, crucible_reason=crucible_reason)
+            diags: list[DiagnosticRun] = self.ed.run_diagnostics(hyps, crucible_mode=crucible_mode)
+        finally:
+            self.ed.config.hypotheses_per_round = orig_hpr
+            self.ed.config.min_diagnostics_per_round = orig_min_d
+            self.ed.config.max_diagnostics_per_round = orig_max_d
+
+        if self.cal_diag_s is None:
+            dt_vals = [float(d.elapsed_s) for d in diags if float(d.elapsed_s) > 0.0]
+            if dt_vals:
+                self.cal_diag_s = float(statistics.mean(dt_vals))
+
+        theory = self.ed.synthesize_theory(r, diags, crucible_mode=crucible_mode)
+        promote_eval, gate_reason, best_diag = self.ed._should_promote_to_full_eval(
+            r, hyps, diags, crucible_mode=crucible_mode
+        )
+        eval_skipped = False
+        paradigm_switched = False
+        bf_used = 0
+        eval_recs: list[CandidateRecord] = []
+
+        if not promote_eval or self.budget_exhausted():
+            eval_skipped = True
+            self.ed.n_evals_skipped += 1
+            self.ed._consecutive_eval_skips += 1
+        else:
+            self.ed._consecutive_eval_skips = 0
+            design_crucible = bool(
+                crucible_mode or (best_diag is not None and best_diag.exp_class == "rival_paradigm")
+            )
+            design_exp_class = (
+                "rival_paradigm"
+                if design_crucible
+                else (best_diag.exp_class if best_diag and best_diag.exp_class else "incumbent_patch")
+            )
+            design_diags: list[DiagnosticRun] | None = None
+            if design_crucible:
+                design_diags = [d for d in diags if d.exp_class == "rival_paradigm"] or diags
+            elif best_diag is not None:
+                design_diags = [best_diag]
+
+            is_specialist_promo = "regime_specialist_breakthrough" in gate_reason
+            specialist_gated = bool(design_crucible or is_specialist_promo)
+            role = (
+                "crucible"
+                if design_crucible
+                else ("deduce_specialist" if is_specialist_promo else "deduce")
+            )
+            spec = self.ed.design_iteration(
+                r,
+                slot_idx=0,
+                crucible_mode=design_crucible,
+                crucible_diagnostics=design_diags,
+                exp_class=design_exp_class,
+            )
+            rec, bf_used = self._eval_ed_spec_with_bugfix(
+                round_idx=r,
+                spec=spec,
+                force_full_eval=specialist_gated,
+                specialist_gated=specialist_gated,
+                role=role,
+            )
+            eval_recs.append(rec)
+            if (
+                design_crucible
+                and not rec.invalid
+                and not rec.exited_early
+                and rec.score is not None
+                and float(rec.score) > prev_best
+            ):
+                paradigm_switched = True
+                pname = str(rec.extra.get("paradigm_name") or "rival_paradigm")
+                self.ed._pending_paradigm_switch = (
+                    f"Round {r} Crucible rival `{rec.cid}` (paradigm=`{pname}`, DEV={rec.score:.4g}) "
+                    f"dethroned incumbent `{prev_champ_cid}` (DEV={prev_best:.4g})!"
+                )
+
+        if crucible_mode:
+            self.ed._last_crucible_round = r
+            self.ed.n_crucible_rounds += 1
+        if paradigm_switched:
+            self.ed.n_paradigm_switches += 1
+            self.ed._last_paradigm_switch_round = r
+            self.crossed_specialist_cids.clear()
+            self.gen0_crossovers_done = 0
+        self.ed._round_completed = r
+        self.ed._append_journal(
+            "round_done",
+            {
+                "round": r,
+                "total_api_usd": round(self.ed.total_api_usd, 6),
+                "n_bugfix_reruns": self.ed.n_bugfix_reruns,
+                "crucible": crucible_mode,
+                "paradigm_switch": paradigm_switched,
+                "eval_skipped": eval_skipped,
+                "pending_paradigm_switch": self.ed._pending_paradigm_switch,
+            },
+        )
+        return {
+            "mode": "ed_crucible" if crucible_mode else "ed_deduce",
+            "reason": crucible_reason if crucible_mode else gate_reason,
+            "diags_ok": sum(1 for d in diags if d.ok),
+            "n_diags": len(diags),
+            "evals": eval_recs,
+            "skipped": eval_skipped,
+            "bf_used": bf_used,
+            "paradigm_switched": paradigm_switched,
+            "theory_v": theory.version,
+        }
+
+    def _run_evo_batch(self, *, crossover_only: bool = False) -> dict[str, Any]:
+        if crossover_only:
+            raw_ctx = self.evo.ask(batch_size=max(4, self.config.batch_size), generation=self.cycle_idx)
+            xctx = [c for c in raw_ctx if c.role == "crossover"]
+            contexts = (xctx or raw_ctx)[:1]
+            self.n_archive_crossovers += 1
+        else:
+            contexts = self.evo.ask(batch_size=self.config.batch_size, generation=self.cycle_idx)
+
+        proposed: list[tuple[ProposalContext, str, str, str | None, float]] = []
+        if self.config.max_llm_workers > 1 and len(contexts) > 1:
+            with ThreadPoolExecutor(max_workers=min(self.config.max_llm_workers, len(contexts))) as ex:
+                futs = {ex.submit(self._propose_evo_slot, c): c for c in contexts}
+                for fut in as_completed(futs):
+                    ctx = futs[fut]
+                    out = fut.result()
+                    if out is not None:
+                        proposed.append((ctx, *out))
+            proposed.sort(key=lambda t: t[0].slot)
+        else:
+            for ctx in contexts:
+                if self.budget_exhausted():
+                    break
+                out = self._propose_evo_slot(ctx)
+                if out is not None:
+                    proposed.append((ctx, *out))
+
+        eval_recs: list[CandidateRecord] = []
+        for ctx, code, hyp, parent_cid, usd in proposed:
+            if self.budget_exhausted():
+                break
+            self.evo_cand_seq += 1
+            cid = f"ev_c{self.cycle_idx:02d}_{ctx.role[:4]}_{self.evo_cand_seq:03d}"
+            _, rec, _ = self._eval_and_sync(
+                code=code,
+                cid=cid,
+                role=ctx.role,
+                hypothesis=hyp,
+                parent_cid=parent_cid,
+                round_idx=max(1, self.ed_round_idx),
+                force_full_eval=False,
+                niche_target=ctx.niche_target,
+                opt_usd=usd,
+            )
+            eval_recs.append(rec)
+
+        if not crossover_only and eval_recs:
+            self.evo_batches_since_theory += 1
+            if (
+                self.evo_batches_since_theory >= self.config.evo_passive_theory_every
+                and not self.budget_exhausted()
+            ):
+                self.evo_batches_since_theory = 0
+                try:
+                    self.ed_round_idx += 1
+                    self.ed.synthesize_theory(self.ed_round_idx, [], crucible_mode=False)
+                except Exception as exc:  # noqa: BLE001
+                    self._audit(f"cycle {self.cycle_idx}: passive theory update skipped ({exc})")
+
+        return {
+            "mode": "evo_crossover" if crossover_only else "evo_batch",
+            "reason": "surgical_specialist_crossover" if crossover_only else "specevolve_batch",
+            "diags_ok": 0,
+            "n_diags": 0,
+            "evals": eval_recs,
+            "skipped": False,
+            "bf_used": 0,
+            "paradigm_switched": False,
+            "theory_v": self.ed.log.current_theory().version,
+        }
+
+    def _maybe_lock_backbone(self) -> None:
+        if self.locked_backbone is None and self.cal_diag_s is not None and self.cal_eval_s is not None:
+            self.cal_ratio = (3.0 * self.cal_diag_s) / max(0.1, self.cal_eval_s)
+            self.locked_backbone = "deductive" if self.cal_ratio < 0.50 else "evolutionary"
+            self._audit(
+                f"LOCKED BACKBONE={self.locked_backbone} "
+                f"(cal_diag={self.cal_diag_s:.2f}s, cal_eval={self.cal_eval_s:.2f}s, 3d/e={self.cal_ratio:.2f})"
+            )
+
+    def run_cycle(self) -> dict[str, Any]:
+        """Run one cycle of Epistemic Evolution and persist crash-safe state."""
+        self.cycle_idx += 1
+        best_before = self.best_score()
+        cpu_before = self.total_compute_s()
+        last_mode = self.mode_history[-1].get("mode") if self.mode_history else None
+
+        self._maybe_lock_backbone()
+
+        if self.locked_backbone is None:
+            if self.cal_diag_s is None:
+                res = self._run_full_ed_round()
+            else:
+                spec = self._best_uncrossed_specialist(allow_seeds=True)
+                if spec is not None:
+                    _, _, cid = spec
+                    self.crossed_specialist_cids.add(cid)
+                    if cid in self.seed_cids:
+                        self.gen0_crossovers_done += 1
+                    res = self._run_evo_batch(crossover_only=True)
+                else:
+                    res = self._run_evo_batch(crossover_only=False)
+            self._maybe_lock_backbone()
+        elif self.locked_backbone == "deductive":
+            spec = self._best_uncrossed_specialist(allow_seeds=True)
+            if spec is not None and last_mode != "evo_crossover":
+                gap, reg, cid = spec
+                self.crossed_specialist_cids.add(cid)
+                if cid in self.seed_cids:
+                    self.gen0_crossovers_done += 1
+                res = self._run_evo_batch(crossover_only=True)
+                res["reason"] = f"archive_specialist_fusion({cid} +{gap:.2f} on {reg})"
+            else:
+                res = self._run_full_ed_round()
+        else:
+            spec = self._best_uncrossed_specialist(allow_seeds=False)
+            budget_s = float(self.config.eval_cpu_budget_s or 480.0)
+            diag_cap_ok = self.ed.total_diagnostic_cpu_s < self.config.evo_max_diag_budget_share * budget_s
+            can_stall_crucible = (
+                self.evals_since_global_best >= self.config.evo_stall_crucible_evals
+                and (self.cycle_idx - self.last_evo_crucible_cycle) >= self.config.evo_crucible_cooldown_cycles
+                and diag_cap_ok
+            )
+            if spec is not None and last_mode != "evo_crossover":
+                gap, reg, cid = spec
+                self.crossed_specialist_cids.add(cid)
+                res = self._run_evo_batch(crossover_only=True)
+                res["reason"] = f"evo_specialist_fusion({cid} +{gap:.2f} on {reg})"
+            elif can_stall_crucible:
+                self.last_evo_crucible_cycle = self.cycle_idx
+                res = self._run_full_ed_round(
+                    force_crucible=True,
+                    crucible_reason_override=(
+                        f"evo_backbone_stall({self.evals_since_global_best} evals, "
+                        f"diag_s={self.ed.total_diagnostic_cpu_s:.1f}s)"
+                    ),
+                    diag_cap=2,
+                )
+            else:
+                res = self._run_evo_batch(crossover_only=False)
+
+        mode = str(res["mode"])
+        self.mode_counts[mode] = self.mode_counts.get(mode, 0) + 1
+        best_after = self.best_score()
+        cycle_cpu_s = max(0.0, self.total_compute_s() - cpu_before)
+        eval_recs: list[CandidateRecord] = list(res["evals"])
+
+        self.mode_history.append(
+            {
+                "cycle": self.cycle_idx,
+                "backbone": self.locked_backbone,
+                "mode": mode,
+                "n_diags": res["n_diags"],
+                "diags_ok": res["diags_ok"],
+                "n_evals": len(eval_recs),
+                "skipped": bool(res["skipped"]),
+                "bf_used": int(res["bf_used"]),
+                "paradigm_switched": bool(res["paradigm_switched"]),
+                "best_before": round(best_before, 4),
+                "best_after": round(best_after, 4),
+                "global_gain": round(max(0.0, best_after - best_before), 4),
+                "cpu_s": round(cycle_cpu_s, 3),
+                "reason": str(res["reason"])[:180],
+            }
+        )
+        self._save_state()
+
+        ev_bits = ", ".join(
+            f"{r.extra.get('role', 'ev')}:{r.score:.2f}"
+            if (r.score is not None and not r.invalid and not r.exited_early)
+            else (f"{r.extra.get('role', 'ev')}:EXIT" if r.exited_early else f"{r.extra.get('role', 'ev')}:INV")
+            for r in eval_recs
+        )
+        sw_tag = " +SWITCH" if res["paradigm_switched"] else ""
+        bf_tag = f" bf={res['bf_used']}" if res["bf_used"] else ""
+        self._audit(
+            f"CYCLE {self.cycle_idx:02d} [{self.locked_backbone or 'cal'}] mode={mode}{sw_tag} "
+            f"({str(res['reason'])[:100]}) | diags={res['diags_ok']}/{res['n_diags']} "
+            f"evals=[{ev_bits}]{bf_tag} best={best_after:.3f} "
+            f"| cpu={self.total_compute_s():.1f}s (diag={self.ed.total_diagnostic_cpu_s:.1f}s "
+            f"eval={self.ed.total_eval_cpu_s:.1f}s) api=${self.spend_guard.spent:.3f}"
+        )
+        if self.on_cycle_end is not None:
+            self.on_cycle_end()
+        return {
+            "cycle_idx": self.cycle_idx,
+            "backbone": self.locked_backbone,
+            "mode": mode,
+            "n_diags": res["n_diags"],
+            "n_evals": len(eval_recs),
+            "best_score": best_after,
+            "total_cpu_s": self.total_compute_s(),
+        }
+
+    def run(self) -> dict[str, Any]:
+        """Run Epistemic Evolution until ``max_cycles`` or compute/API budget exhaustion."""
+        stopped_reason = "completed_cycles"
+        while self.cycle_idx < self.config.max_cycles:
+            if self.budget_exhausted():
+                stopped_reason = (
+                    "api_cap_reached"
+                    if self.spend_guard.spent >= self.config.api_cap_usd - 0.03
+                    else "cpu_budget_reached"
+                )
+                break
+            try:
+                self.run_cycle()
+            except ReplyCutOff as exc:
+                self._audit(f"cycle {self.cycle_idx}: ReplyCutOff ({exc}); continuing")
+            except RuntimeError as exc:
+                low = str(exc).lower()
+                if "spend cap" in low or "usage limit" in low:
+                    stopped_reason = "api_cap_reached"
+                    self._audit(f"STOPPED: {exc}")
+                    break
+                raise
+
+        summary = self.build_summary(stopped_reason=stopped_reason)
+        (self.out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        (self.out_dir / "theory_final.md").write_text(
+            self.ed.log.current_theory().to_markdown(),
+            encoding="utf-8",
+        )
+        return summary
+
+    def build_summary(self, *, stopped_reason: str = "in_progress") -> dict[str, Any]:
+        evo_res = self.evo.summary(stopped_reason=stopped_reason)
+        champ = self.ed.log.champion()
+        evolved = [c for c in self.ed.log.candidates if c.round_idx > 0]
+        th = self.ed.log.current_theory()
+        tot_cpu = self.total_compute_s()
+        return {
+            "domain": self.adapter.domain_name,
+            "engine": "epistemic_evolution",
+            "seed": self.config.seed,
+            "locked_backbone": self.locked_backbone,
+            "cal_diag_s": round(self.cal_diag_s, 3) if self.cal_diag_s is not None else None,
+            "cal_eval_s": round(self.cal_eval_s, 3) if self.cal_eval_s is not None else None,
+            "cal_ratio": round(self.cal_ratio, 3) if self.cal_ratio is not None else None,
+            "stopped_reason": stopped_reason,
+            "cycles_completed": self.cycle_idx,
+            "ed_rounds_completed": self.ed_round_idx,
+            "mode_counts": dict(self.mode_counts),
+            "mode_history": list(self.mode_history),
+            "n_diagnostics": len(self.ed.log.diagnostics),
+            "n_diagnostics_ok": sum(1 for d in self.ed.log.diagnostics if d.ok),
+            "n_deductive_skips": self.ed.n_evals_skipped,
+            "n_crucibles": self.ed.n_crucible_rounds,
+            "n_paradigm_switches": self.ed.n_paradigm_switches,
+            "n_bugfix_reruns": self.ed.n_bugfix_reruns,
+            "n_archive_crossovers": self.n_archive_crossovers,
+            "n_force_full_evals": self.n_force_full_evals,
+            "n_specialist_rescues": self.n_specialist_rescues,
+            "n_crucible_early_exits": self.n_crucible_early_exits,
+            "n_evaluated": len(evolved),
+            "n_early_exits": sum(1 for c in evolved if c.exited_early),
+            "n_invalid": sum(1 for c in evolved if c.invalid),
+            "n_niches": len(evo_res.elites),
+            "n_pareto_front": len(evo_res.pareto_front),
+            "slice_elite_scores": {
+                r: round(float(el.slice_scores.get(r, 0.0)), 4) for r, el in evo_res.slice_elites.items()
+            },
+            "theory_versions": th.version,
+            "n_domain_physics": len(th.domain_physics),
+            "n_confirmed_laws": len(th.confirmed_laws),
+            "n_falsified_hypotheses": len(th.falsified_hypotheses),
+            "best_cid": champ.cid if champ else None,
+            "best_dev": round(float(champ.score), 4)
+            if champ and champ.score is not None
+            else round(self.best_score(), 4),
+            "best_dev_regimes": {k: round(v, 4) for k, v in self.champion_regimes().items()},
+            "total_diagnostic_cpu_s": round(self.ed.total_diagnostic_cpu_s, 3),
+            "total_eval_cpu_s": round(self.ed.total_eval_cpu_s, 3),
+            "total_cpu_s": round(tot_cpu, 3),
+            "diag_cpu_share": round(self.ed.total_diagnostic_cpu_s / max(1e-6, tot_cpu), 4),
+            "speceval_stats": dict(evo_res.eval_stats),
+            "role_counts": dict(evo_res.role_counts),
+            "role_improvements": dict(evo_res.role_improvements),
+            "total_api_usd": round(self.spend_guard.spent, 4),
+            "api_calls": self.spend_guard.calls,
+            "wall_s": round(time.perf_counter() - self.wall_t0, 2),
+        }

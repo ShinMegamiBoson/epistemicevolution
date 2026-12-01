@@ -98,10 +98,11 @@ pytest
 
 ---
 
-## Two Ways to Use It
+## Three Ways to Use It
 
-1. **Primary mode — `SpecEvolve` (full evolutionary optimizer + speculative cascade):** Use `SpecEvolve` when you want an end-to-end, LLM-agnostic evolutionary loop that maximizes diversity and evaluation speedup together.
-2. **Alternative mode — `SpecEval` (standalone speculative evaluator):** Use `SpecEval` when you already have an outer optimizer (GEPA, AlphaEvolve, OpenEvolve, Optuna, DSPy, or a custom sweep) and want calibrated early exits, zero-overhead benchmark sharding, and partial diagnostic feedback underneath it.
+1. **Primary default mode — `SpecEvolve` (evolutionary optimizer + speculative cascade):** Best default for general code, prompt, hyperparameter, and GPU-kernel optimization. Works with any candidate type via `probes` + `propose_fn`, stays 2×–4× faster in wall-clock and 3×–6× cheaper in LLM API spend, and requires no diagnostic sandbox.
+2. **Opt-in deep algorithmic mode — `EpistemicEvolution` (scientific-method deduction + `SpecEvolve` + `SpecEval`):** Best when full evaluations are slow (tens of seconds or more), sub-second diagnostic experiments can be run against dev data via a `DomainAdapter`, and the domain has deep algorithmic headroom. Composes `EmpiricalDeductionEngine` (2-stage parallel diagnostic prototypes, cumulative Two-Layer Working Theory, scale-invariant Crucible paradigm switches) with unmodified `SpecEvolve` (once-per-specialist complementary crossover, reset on paradigm switches) and paired specialist-preserving `SpecEval` early exits, locking its backbone (`deductive` vs. `evolutionary`) once after Cycle-1 cost calibration.
+3. **Standalone evaluator — `SpecEval`:** Drop-in calibrated speculative evaluation cascade underneath any external optimizer (GEPA, AlphaEvolve, OpenEvolve, Optuna, DSPy, or a custom sweep).
 
 ### Way 1: Evolutionary Optimization with `SpecEvolve`
 
@@ -140,7 +141,43 @@ Run `python examples/builtin_evolution.py` to watch `SpecEvolve` escape a decept
 
 ---
 
-### Way 2: Standalone Speculative Evaluation with `SpecEval`
+### Way 2: Deep Algorithmic Optimization with `EpistemicEvolution` (Opt-In)
+
+When you can expose a fast diagnostic sandbox (`DomainAdapter.run_diagnostic`) alongside your full benchmark, `EpistemicEvolution` pairs `EmpiricalDeductionEngine` with unmodified `SpecEvolve` and `SpecEval`:
+
+- **Stationary Cycle-1 cost-backbone lock (`3 × cal_diag_s < 0.5 × cal_eval_s`):** Automatically locks into full scientific deduction on cheap-probe CPU domains (preventing compute-splitting dilution) and locks permanently into full-speed `SpecEvolve` batches + `<10%`-capped stall Crucibles on expensive-probe GPU domains (preventing mid-run wobble back into slow probes).
+- **Paired specialist-preserving early exit (`evaluate_via_speceval`):** Crucible paradigm leaps and regime-specialist promotions run through `SpecEval` first and override an early exit only when their paired per-shard regime score beats the archive elite on that exact shard—pruning weak Crucibles at `6%–18%` cost while preserving breakthrough specialists (which `SpecEvolve`'s archive crossover then fuses into the global champion).
+- **Runtime efficiency visibility & paradigm-switch crossover reset:** Reports per-candidate evaluation runtime on the frontier/track record, warns only when a candidate balloons `>= 1.8×` slower than the fastest valid solver or exceeds `7.5%` of total compute budget, and resets the crossed-specialist ledger whenever a Crucible paradigm switch crowns a new architecture.
+
+Matched-budget comparison across all four showdowns (same proposer model, identical Gen-0 starters, identical compute budgets; `EpistemicEvolution` Cache and Job-Shop averaged over 3 seeds):
+
+| Benchmark (Compute Budget) | Default `SpecEvolve` (Unseen Holdout, 0–100) | `EpistemicEvolution` (Unseen Holdout, 0–100) | Locked Backbone | Typical API Spend (`SpecEvolve` vs. `Epistemic`) |
+|---|---:|---:|---|---:|
+| **Multi-Modal Codec** (3,000 s CPU) | 76.65 | **79.67** *(+3.02, 5.75× ratio)* | `deductive` | `$0.78` vs. `$2.45` |
+| **Online Cache Replacement** (600 s CPU) | **79.11** *(1 seed)* | **78.14 ± 2.31** *(3 seeds; peak **80.79**)* | `deductive` | `$0.40` vs. `$1.15` |
+| **GPU Triton `W4A16` Kernels** (480 s L4 GPU) | **76.59** | 72.94 *(6.83× vs `torch.compile`)* | `evolutionary` | `$0.10` vs. `$0.13` |
+| **Flexible Job-Shop Scheduling** (720 s CPU) | **60.03** | 59.03 ± 0.74 *(3 seeds)* | `deductive` | `$0.25` vs. `$1.74` |
+
+**When to choose which:** Keep default `SpecEvolve` for general tasks, GPU kernels, fast evaluations, or tight API/wall-clock budgets. Opt into `EpistemicEvolution` on slow-evaluation algorithmic domains (such as multi-modal codecs or complex simulators) where sub-second diagnostic experiments let the engine falsify hypotheses before paying full evaluation cost.
+
+```python
+from specevolve import EpistemicConfig, EpistemicEvolution, make_anthropic_llm_fn, SpendGuard
+
+spend = SpendGuard(cap_usd=3.00)
+llm_fn = make_anthropic_llm_fn(spend)
+engine = EpistemicEvolution(
+    my_domain_adapter,  # implements DomainAdapter (seed_candidates, run_diagnostic, evaluate_candidate, ...)
+    llm_fn,
+    EpistemicConfig(eval_cpu_budget_s=600.0, api_cap_usd=3.00, out_dir="runs/epistemic"),
+    spend_guard=spend,
+)
+summary = engine.run()
+print(summary["best_dev"], summary["locked_backbone"], summary["n_paradigm_switches"])
+```
+
+---
+
+### Way 3: Standalone Speculative Evaluation with `SpecEval`
 
 If you already have an optimizer, evaluation script, or hyperparameter sweep, import `SpecEval` directly and wrap your probes. `SpecEval` brings the draft-then-verify idea of speculative decoding to candidate evaluation: it runs cheap probes first, computes an empirically calibrated upper confidence bound on the final score, and exits early only when that optimistic upper bound still falls below the frontier threshold. When a candidate exits early, `format_asi` summarizes the cheap probe signals as actionable side information (ASI) so reflective optimizers still learn why it failed.
 

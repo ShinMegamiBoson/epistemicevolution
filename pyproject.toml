@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "specevolve"
-version = "0.10.0"
+version = "0.11.0"
 description = "Zero-dependency evolutionary optimization powered by speculative conformal evaluation cascades (SpecEvolve + standalone SpecEval)."
 readme = "README.md"
 license = "MIT"

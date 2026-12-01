@@ -595,7 +595,7 @@ def test_specevolve_primary_and_speceval_compat_alias() -> None:
 
     assert specevolve.SpecEvolve is speceval.SpecEvolve
     assert specevolve.SpecEval is speceval.SpecEval
-    assert specevolve.__version__ == speceval.__version__ == "0.10.0"
+    assert specevolve.__version__ == speceval.__version__ == "0.11.0"
     assert specevolve_evolve is speceval_evolve
     assert specevolve_evolve._shingle_jaccard is speceval_evolve._shingle_jaccard
     for name in specevolve.__all__:
