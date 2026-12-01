@@ -9,9 +9,10 @@ from typing import Any
 
 import pytest
 
+import epistemicevolution
 import speceval
 import specevolve
-from specevolve import (
+from epistemicevolution import (
     AdaptiveVOIPolicy,
     CandidateRecord,
     CascadeResult,
@@ -27,7 +28,7 @@ from specevolve import (
     build_fallback_speceval,
     evaluate_via_speceval,
 )
-from specevolve.deduction import extract_python_block
+from epistemicevolution.deduction import extract_python_block
 
 
 class _ToyTwoRegimeAdapter:
@@ -390,12 +391,17 @@ def _make_mock_llm(
 
 
 def test_public_exports_and_alias():
-    assert specevolve.EpistemicEvolution is speceval.EpistemicEvolution
-    assert specevolve.EpistemicConfig is speceval.EpistemicConfig
-    assert specevolve.EmpiricalDeductionEngine is speceval.EmpiricalDeductionEngine
-    assert specevolve.evaluate_via_speceval is speceval.evaluate_via_speceval
-    assert specevolve.__version__ == "0.11.0"
+    assert epistemicevolution.EpistemicEvolution is specevolve.EpistemicEvolution is speceval.EpistemicEvolution
+    assert epistemicevolution.EpistemicConfig is specevolve.EpistemicConfig is speceval.EpistemicConfig
+    assert (
+        epistemicevolution.EmpiricalDeductionEngine
+        is specevolve.EmpiricalDeductionEngine
+        is speceval.EmpiricalDeductionEngine
+    )
+    assert epistemicevolution.evaluate_via_speceval is specevolve.evaluate_via_speceval is speceval.evaluate_via_speceval
+    assert epistemicevolution.__version__ == specevolve.__version__ == speceval.__version__ == "0.12.0"
     for forbidden in ("SpendGuard", "make_anthropic_llm_fn", "DEFAULT_PRICING", "DEFAULT_MODEL"):
+        assert not hasattr(epistemicevolution, forbidden)
         assert not hasattr(specevolve, forbidden)
         assert not hasattr(speceval, forbidden)
     for cfg_cls in (EpistemicConfig, DeductionConfig):

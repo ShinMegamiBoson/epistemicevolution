@@ -1,11 +1,11 @@
-"""Backward-compatible alias package for ``specevolve`` (standalone ``SpecEval`` API)."""
+"""Backward-compatible alias package for ``epistemicevolution`` (standalone ``SpecEval`` API)."""
 
 from __future__ import annotations
 
 import importlib
 import sys
 
-from specevolve import (
+from epistemicevolution import (
     AST_FEATURE_NAMES,
     AdaptiveShardSplitter,
     AdaptiveVOIPolicy,
@@ -70,7 +70,7 @@ for _sub in (
     "sharding",
     "types",
 ):
-    _mod = importlib.import_module(f"specevolve.{_sub}")
+    _mod = importlib.import_module(f"epistemicevolution.{_sub}")
     sys.modules.setdefault(f"speceval.{_sub}", _mod)
     globals()[_sub] = _mod
 

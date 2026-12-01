@@ -586,20 +586,24 @@ def test_prompt_context_preserves_full_algorithm_and_default_clustering_keeps_ni
 
 
 def test_specevolve_primary_and_speceval_compat_alias() -> None:
-    """``specevolve`` is the primary package and ``speceval`` remains an exact compatibility alias."""
+    """``epistemicevolution`` is primary and ``specevolve``/``speceval`` remain exact compatibility aliases."""
     import speceval.evolve as speceval_evolve
-
-    import speceval
-    import specevolve
     import specevolve.evolve as specevolve_evolve
 
-    assert specevolve.SpecEvolve is speceval.SpecEvolve
-    assert specevolve.SpecEval is speceval.SpecEval
-    assert specevolve.__version__ == speceval.__version__ == "0.11.0"
-    assert specevolve_evolve is speceval_evolve
-    assert specevolve_evolve._shingle_jaccard is speceval_evolve._shingle_jaccard
-    for name in specevolve.__all__:
-        assert getattr(speceval, name) is getattr(specevolve, name)
+    import epistemicevolution
+    import epistemicevolution.evolve as ee_evolve
+    import speceval
+    import specevolve
+
+    assert epistemicevolution.SpecEvolve is specevolve.SpecEvolve is speceval.SpecEvolve
+    assert epistemicevolution.SpecEval is specevolve.SpecEval is speceval.SpecEval
+    assert epistemicevolution.EpistemicEvolution is specevolve.EpistemicEvolution is speceval.EpistemicEvolution
+    assert epistemicevolution.__version__ == specevolve.__version__ == speceval.__version__ == "0.12.0"
+    assert ee_evolve is specevolve_evolve is speceval_evolve
+    assert ee_evolve._shingle_jaccard is specevolve_evolve._shingle_jaccard is speceval_evolve._shingle_jaccard
+    for name in epistemicevolution.__all__:
+        assert getattr(specevolve, name) is getattr(epistemicevolution, name)
+        assert getattr(speceval, name) is getattr(epistemicevolution, name)
 
 
 def test_substantive_surgical_edit_on_large_parent_is_not_rejected_as_near_dup() -> None:

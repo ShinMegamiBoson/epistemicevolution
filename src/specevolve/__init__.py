@@ -1,37 +1,80 @@
-"""SpecEvolve: Evolutionary optimization powered by speculative conformal evaluation cascades (SpecEval)."""
+"""Backward-compatible alias package for ``epistemicevolution`` (``SpecEvolve`` API)."""
 
-from .asi import format_asi, format_batch_asi
-from .conformal import ConformalSurrogate, PredictionInterval
-from .deduction import (
+from __future__ import annotations
+
+import importlib
+import sys
+
+from epistemicevolution import (
+    AST_FEATURE_NAMES,
+    AdaptiveShardSplitter,
+    AdaptiveVOIPolicy,
+    AlwaysFullPolicy,
+    AstClusterArchive,
+    Candidate,
     CandidateRecord,
+    CascadePolicy,
+    CascadeResult,
+    ConformalSurrogate,
     DeductionConfig,
     DiagnosticRun,
     DomainAdapter,
+    EliteEntry,
     EmpiricalDeductionEngine,
-    ExperimentLog,
-    Hypothesis,
-    ReplyCutOff,
-    WorkingTheory,
-)
-from .engine import EvalSession, SpecEval
-from .epistemic import (
     EpistemicConfig,
     EpistemicEvolution,
-    build_fallback_speceval,
-    evaluate_via_speceval,
-)
-from .evolve import Candidate, EliteEntry, EvolutionResult, ProposalContext, SpecEvolve
-from .features import (
-    AST_FEATURE_NAMES,
-    AstClusterArchive,
+    EvalSession,
+    EvaluationRecord,
+    EvolutionResult,
+    ExperimentLog,
+    FixedCascadePolicy,
+    Hypothesis,
+    ItemStat,
+    PredictionInterval,
+    Probe,
+    ProbeOutput,
+    ProbeState,
+    ProposalContext,
+    ReplayItem,
+    ReplayReport,
+    ReplyCutOff,
+    SpecEval,
+    SpecEvolve,
+    StepAction,
+    StepTrace,
+    ThresholdSpec,
+    WorkingTheory,
+    __version__,
     ast_structural_features,
+    build_fallback_speceval,
+    compare_policies,
     error_signature,
+    evaluate_via_speceval,
+    format_asi,
+    format_batch_asi,
     format_trajectory_digest,
+    replay_archive,
 )
-from .policy import AdaptiveVOIPolicy, AlwaysFullPolicy, CascadePolicy, FixedCascadePolicy, ThresholdSpec
-from .replay import ReplayItem, ReplayReport, compare_policies, replay_archive
-from .sharding import AdaptiveShardSplitter, ItemStat
-from .types import CascadeResult, EvaluationRecord, Probe, ProbeOutput, ProbeState, StepAction, StepTrace
+
+for _sub in (
+    "asi",
+    "conformal",
+    "deduction",
+    "engine",
+    "epistemic",
+    "evolve",
+    "features",
+    "linalg",
+    "policy",
+    "replay",
+    "sharding",
+    "types",
+):
+    _mod = importlib.import_module(f"epistemicevolution.{_sub}")
+    sys.modules.setdefault(f"specevolve.{_sub}", _mod)
+    globals()[_sub] = _mod
+
+del importlib, sys, _sub, _mod
 
 __all__ = [
     "AST_FEATURE_NAMES",
@@ -72,6 +115,7 @@ __all__ = [
     "StepTrace",
     "ThresholdSpec",
     "WorkingTheory",
+    "__version__",
     "ast_structural_features",
     "build_fallback_speceval",
     "compare_policies",
@@ -82,5 +126,3 @@ __all__ = [
     "format_trajectory_digest",
     "replay_archive",
 ]
-
-__version__ = "0.11.0"

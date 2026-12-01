@@ -3,15 +3,17 @@ requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "specevolve"
-version = "0.11.0"
-description = "Zero-dependency evolutionary optimization powered by speculative conformal evaluation cascades (SpecEvolve + standalone SpecEval)."
+name = "epistemicevolution"
+version = "0.12.0"
+description = "Zero-dependency adaptive scientific and evolutionary optimization powered by speculative conformal evaluation cascades (EpistemicEvolution, SpecEvolve, and SpecEval)."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "ShinMegamiBoson" }]
 requires-python = ">=3.10"
 keywords = [
+    "epistemic-evolution",
+    "empirical-deduction",
     "evolutionary-optimization",
     "speculative-evaluation",
     "conformal-prediction",
@@ -35,9 +37,9 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/ShinMegamiBoson/specevolve"
-Repository = "https://github.com/ShinMegamiBoson/specevolve"
-Issues = "https://github.com/ShinMegamiBoson/specevolve/issues"
+Homepage = "https://github.com/ShinMegamiBoson/epistemicevolution"
+Repository = "https://github.com/ShinMegamiBoson/epistemicevolution"
+Issues = "https://github.com/ShinMegamiBoson/epistemicevolution/issues"
 
 [project.optional-dependencies]
 dev = [

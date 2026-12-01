@@ -1,7 +1,7 @@
 """Zero-dependency structural code features, adaptive AST niching, error normalization,
 and trajectory digest formatting for ``SpecEvolve``.
 
-All utilities run in pure Python standard library math so ``specevolve`` keeps zero
+All utilities run in pure Python standard library math so ``epistemicevolution`` keeps zero
 third-party runtime dependencies.
 """
 
