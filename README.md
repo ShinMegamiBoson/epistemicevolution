@@ -1,12 +1,12 @@
 # EpistemicEvolution
 
-**1.2× to 3.7× faster evaluation (1.69× geometric mean) and #1 unseen holdout rank across four engineering benchmarks — beating OpenEvolve (+4.0 points), AdaEvolve (+4.1 points), and GEPA-Curator (+1.55 points) with 13.9× fewer missed winners.**
+**1.2× to 3.7× faster evaluation and #1 unseen holdout rank on 3 of 4 engineering benchmarks — beating OpenEvolve and AdaEvolve on all 4 domains and GEPA-Curator on 3 of 4 with 13.9× fewer missed winners.**
 
 ![Evaluation compute speedup and unseen holdout performance ranking across four benchmarks](docs/epistemic_hero_speedup_and_perf.png)
 
 Standard language-model code optimizers make an awkward trade-off: full-evaluation loops (`OpenEvolve`, `AdaEvolve`) waste compute scoring every blind mutation, while uncalibrated minibatch filters (`GEPA-Curator`) save compute by discarding 25.3% of top-4 solutions. `EpistemicEvolution` outperforms both under the exact same language model, starter code, and compute budget by combining statistically calibrated early stopping (1.8% missed top-4, 0% missed rank-1) with automatic upfront routing between fast diagnostic experimentation and parallel evolutionary search.
 
-All scores below are strictly unseen holdout scores out of 100 under matched compute budgets (online cache and flexible job-shop entries for `EpistemicEvolution` are 3-seed means, with individual seeds peaking at 80.79 and 62.64; the GPU kernel entry uses its evolutionary backbone directly with zero diagnostic overhead; evaluation speedup reports the verified cascade speedup vs. full evaluation, summarized by geometric mean):
+All scores below are strictly unseen holdout scores out of 100 under matched compute budgets (online cache and flexible job-shop entries for `EpistemicEvolution` are 3-seed means, with individual seeds peaking at 80.79 and 62.64; the GPU kernel entry uses its evolutionary backbone directly with zero diagnostic overhead; evaluation speedup reports the verified cascade speedup vs. full evaluation):
 
 | Benchmark | Compute Budget | OpenEvolve | AdaEvolve | GEPA-Curator | EpistemicEvolution | Evaluation Speedup |
 |---|---|---:|---:|---:|---:|---:|
@@ -14,7 +14,6 @@ All scores below are strictly unseen holdout scores out of 100 under matched com
 | 4-bit GPU linear kernels (64 unseen shapes) | 8 min L4 GPU | 70.23 | 68.27 | 73.21 | **76.59** | **1.40×** |
 | Flexible job-shop scheduling (180 unseen shops) | 12 min CPU | 59.04 | 58.72 | **61.37** | 59.36 | **1.35×** |
 | Multi-modal lossless codec (400 unseen streams) | 50 min CPU | 76.30 | 76.48 | 75.88 | **79.67** | **1.19×** |
-| **4-domain summary** | — | **69.40** | **69.33** | **71.89** | **73.44** | **1.69×** |
 
 ---
 
@@ -54,14 +53,7 @@ Diagnostic probes hurt rather than help when every variant pays fixed compilatio
 - **Locks directly into parallel evolutionary search (`SpecEvolve`)** at zero diagnostic cost when probes pay compilation/GPU overhead or budgets are tight (delivering +3.38 to +8.32 points over every rival on 4-bit GPU kernels).
 - **Runs scientific deduction plus evolutionary crossover** when diagnostics are fast and informative, backed by a one-time first-round timing check that switches automatically to evolution if 3 diagnostic probes turn out to cost at least half of one full evaluation.
 
-In a live 30-trial check using `claude-haiku-5-5` (medium effort), the router was 27 out of 27 (100%) unanimous across all nine clear-cut cases—GPU kernels, lossless codecs, cache policies, tight call and wall-time caps, plus two unseen problem specs (a compiled Rust parser and a Python query planner)—and split 2 to 1 on borderline job-shop scheduling. Replaying our chronological benchmark logs across three resource limits (12 domain–limit pairs; GPU 5-minute deductive time interpolated linearly across rounds, all other slices exact) shows automatic routing lands within 0.14 points of an omniscient oracle across both internal modes:
-
-| Resource Limit (4-Domain Mean Holdout, out of 100) | Evolutionary Only | Deductive Only | Auto-Routed EpistemicEvolution | Best Possible of the Two |
-|---|---:|---:|---:|---:|
-| Full compute budget | 73.10 | 71.71 | **73.44** | 73.85 |
-| At most 30 language-model calls | **71.96** | 65.80 | **71.96** | 71.96 |
-| At most 5 minutes wall time | **65.48** | 55.40 | **65.48** | 65.48 |
-| **Mean across all 12 pairs** | **70.18** | **64.30** | **70.29** | **70.43** |
+In a live 30-trial check using `claude-haiku-5-5` (medium effort), the router was 27 out of 27 (100%) unanimous across all nine clear-cut cases—GPU kernels, lossless codecs, cache policies, tight call and wall-time caps, plus two unseen problem specs (a compiled Rust parser and a Python query planner)—and split 2 to 1 on borderline job-shop scheduling. Replaying our chronological logs under tight call caps (at most 30 calls) and tight wall limits (at most 5 minutes), the evolutionary backbone beat the deductive backbone on all 4 of 4 benchmarks (by +1.1 to +23.2 points) and the upfront router chose evolutionary search 100% of the time, while choosing deductive search on slow lossless compression (+3.02 points over pure evolution).
 
 ### 3. Calibrated Early Stopping Beats Full Evaluation and Uncalibrated Minibatches
 
