@@ -11,9 +11,7 @@ from .deduction import (
     ExperimentLog,
     Hypothesis,
     ReplyCutOff,
-    SpendGuard,
     WorkingTheory,
-    make_anthropic_llm_fn,
 )
 from .engine import EvalSession, SpecEval
 from .epistemic import (
@@ -70,7 +68,6 @@ __all__ = [
     "ReplyCutOff",
     "SpecEval",
     "SpecEvolve",
-    "SpendGuard",
     "StepAction",
     "StepTrace",
     "ThresholdSpec",
@@ -83,7 +80,6 @@ __all__ = [
     "format_asi",
     "format_batch_asi",
     "format_trajectory_digest",
-    "make_anthropic_llm_fn",
     "replay_archive",
 ]
 

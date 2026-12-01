@@ -39,7 +39,6 @@ from .deduction import (
     EmpiricalDeductionEngine,
     LLMFn,
     ReplyCutOff,
-    SpendGuard,
     extract_json_object,
 )
 from .engine import SpecEval
@@ -292,7 +291,8 @@ class EpistemicConfig:
     max_cycles: int = 120
     batch_size: int = 4
     eval_cpu_budget_s: float | None = None
-    api_cap_usd: float = 3.00
+    max_llm_calls: int | None = None
+    timeout_s: float | None = None
     ev_ratio: float = 0.25
     diagnostic_timeout_s: float = 15.0
     parallel_diagnostics: bool = True
@@ -324,14 +324,12 @@ class EpistemicEvolution:
         *,
         speceval_factory: Callable[[], tuple[SpecEval, list[tuple[CandidateRecord, CascadeResult]]]]
         | None = None,
-        spend_guard: SpendGuard | None = None,
         on_cycle_end: Callable[[], None] | None = None,
         resume: bool = True,
     ) -> None:
         self.adapter = adapter
         self.llm_fn = llm_fn
         self.config = config or EpistemicConfig()
-        self.spend_guard = spend_guard or SpendGuard(cap_usd=self.config.api_cap_usd)
         self.on_cycle_end = on_cycle_end
         self.out_dir = Path(self.config.out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -346,7 +344,8 @@ class EpistemicEvolution:
             candidates_per_round=1,
             diagnostic_timeout_s=self.config.diagnostic_timeout_s,
             eval_cpu_budget_s=self.config.eval_cpu_budget_s,
-            api_cap_usd=self.config.api_cap_usd,
+            max_llm_calls=self.config.max_llm_calls,
+            timeout_s=self.config.timeout_s,
             effort=self.config.effort,
             synthesis_effort=self.config.synthesis_effort,
             ev_prioritization=True,
@@ -355,7 +354,6 @@ class EpistemicEvolution:
             out_dir=self.out_dir,
         )
         self.ed = EmpiricalDeductionEngine(adapter, ed_cfg, llm_fn=llm_fn)
-        self.ed.spend = self.spend_guard
 
         self.cycle_idx: int = 0
         self.ed_round_idx: int = 0
@@ -565,7 +563,15 @@ class EpistemicEvolution:
             and self.total_compute_s() >= float(self.config.eval_cpu_budget_s)
         ):
             return True
-        return self.spend_guard.spent >= float(self.config.api_cap_usd) - 0.03
+        if (
+            self.config.max_llm_calls is not None
+            and self.ed.llm_calls >= int(self.config.max_llm_calls)
+        ):
+            return True
+        return (
+            self.config.timeout_s is not None
+            and (time.perf_counter() - self.wall_t0) >= float(self.config.timeout_s)
+        )
 
     def _update_shard_regime_elites(self, meta: Mapping[str, Any] | None) -> None:
         if not meta:
@@ -600,7 +606,6 @@ class EpistemicEvolution:
         laws_used: list[str] | None = None,
         predicted_overall_delta: float | None = None,
         predicted_regime_effects: dict[str, str] | None = None,
-        opt_usd: float = 0.0,
         extra_meta: dict[str, Any] | None = None,
     ) -> tuple[EliteEntry, CandidateRecord, bool]:
         prev_best = self.best_score()
@@ -677,7 +682,6 @@ class EpistemicEvolution:
             error=str(res.exit_reason) if res.invalid else None,
             eval_cpu_s=cpu_s,
             eval_items_used=round(res.total_cost) if not res.invalid else 0,
-            opt_usd=float(opt_usd),
             failure_traces=fail_traces,
             extra={**extra, "niche": entry.niche, "role": role},
         )
@@ -750,7 +754,6 @@ class EpistemicEvolution:
             laws_used=list(spec.get("laws_used") or []),
             predicted_overall_delta=spec.get("predicted_overall_delta"),
             predicted_regime_effects=dict(spec.get("predicted_regime_effects") or {}),
-            opt_usd=float(spec.get("opt_usd") or 0.0),
             extra_meta=extra_meta,
         )
         cur_code = spec["code"]
@@ -764,7 +767,7 @@ class EpistemicEvolution:
                 break
             self.ed.n_bugfix_reruns += 1
             bf_used += 1
-            fixed_code, fix_usd = self.ed._repair_iteration_code(cur_code, bug, best_rec)
+            fixed_code = self.ed._repair_iteration_code(cur_code, bug, best_rec)
             if not fixed_code.strip() or fixed_code.strip() == cur_code.strip():
                 break
             cur_code = fixed_code
@@ -780,7 +783,6 @@ class EpistemicEvolution:
                 laws_used=list(spec.get("laws_used") or []),
                 predicted_overall_delta=spec.get("predicted_overall_delta"),
                 predicted_regime_effects=dict(spec.get("predicted_regime_effects") or {}),
-                opt_usd=float(fix_usd),
                 extra_meta={**extra_meta, "bugfix_of": best_rec.cid},
             )
             old_errs = len(best_rec.extra.get("errors") or [])
@@ -848,7 +850,7 @@ class EpistemicEvolution:
             lines.append(f"\n{rt_note}")
         return "\n".join(lines)
 
-    def _propose_evo_slot(self, ctx: ProposalContext) -> tuple[str, str, str | None, float] | None:
+    def _propose_evo_slot(self, ctx: ProposalContext) -> tuple[str, str, str | None] | None:
         hide_champ = bool(ctx.hide_champion or ctx.role == "explore")
         theory_hdr = self._concise_theory_header(hide_champion=hide_champ)
         role_note = ""
@@ -871,7 +873,7 @@ class EpistemicEvolution:
             "Return a one-line `HYPOTHESIS: ...` summary followed by ONE complete, self-contained ```python``` block."
         )
         parent_cid = ctx.parents[0].candidate.candidate_id if ctx.parents else None
-        txt, usd, _ = self.ed._call_llm(prompt, self.adapter.domain_system_prompt, effort=self.config.effort)
+        txt = self.ed._call_llm(prompt, self.adapter.domain_system_prompt, effort=self.config.effort)
         hyp = f"evo_{ctx.role}_c{self.cycle_idx}"
         for ln in txt.splitlines()[:6]:
             if ln.strip().upper().startswith("HYPOTHESIS:"):
@@ -881,16 +883,15 @@ class EpistemicEvolution:
         for attempt in range(self.ed.config.candidate_repair_retries + 1):
             err = self.adapter.validate_candidate_code(code) if code.strip() else "Empty code block"
             if err is None:
-                return code, hyp, parent_cid, float(usd)
+                return code, hyp, parent_cid
             if attempt >= self.ed.config.candidate_repair_retries or self.budget_exhausted():
                 return None
-            fix_txt, fix_usd, _ = self.ed._call_llm(
+            fix_txt = self.ed._call_llm(
                 f"Static validation failed: {err}\n\nBroken code:\n```python\n{code}\n```\n\n"
                 "Return ONLY one valid ```python``` block.",
                 self.adapter.domain_system_prompt,
                 effort="low",
             )
-            usd += fix_usd
             code = self.adapter.extract_candidate_code(fix_txt)
         return None
 
@@ -1010,7 +1011,7 @@ class EpistemicEvolution:
             "round_done",
             {
                 "round": r,
-                "total_api_usd": round(self.ed.total_api_usd, 6),
+                "llm_calls": self.ed.llm_calls,
                 "n_bugfix_reruns": self.ed.n_bugfix_reruns,
                 "crucible": crucible_mode,
                 "paradigm_switch": paradigm_switched,
@@ -1039,7 +1040,7 @@ class EpistemicEvolution:
         else:
             contexts = self.evo.ask(batch_size=self.config.batch_size, generation=self.cycle_idx)
 
-        proposed: list[tuple[ProposalContext, str, str, str | None, float]] = []
+        proposed: list[tuple[ProposalContext, str, str, str | None]] = []
         if self.config.max_llm_workers > 1 and len(contexts) > 1:
             with ThreadPoolExecutor(max_workers=min(self.config.max_llm_workers, len(contexts))) as ex:
                 futs = {ex.submit(self._propose_evo_slot, c): c for c in contexts}
@@ -1058,7 +1059,7 @@ class EpistemicEvolution:
                     proposed.append((ctx, *out))
 
         eval_recs: list[CandidateRecord] = []
-        for ctx, code, hyp, parent_cid, usd in proposed:
+        for ctx, code, hyp, parent_cid in proposed:
             if self.budget_exhausted():
                 break
             self.evo_cand_seq += 1
@@ -1072,7 +1073,6 @@ class EpistemicEvolution:
                 round_idx=max(1, self.ed_round_idx),
                 force_full_eval=False,
                 niche_target=ctx.niche_target,
-                opt_usd=usd,
             )
             eval_recs.append(rec)
 
@@ -1118,14 +1118,20 @@ class EpistemicEvolution:
             if seed_scores and seed_lines
             else f"{len(seeds)} starter candidates"
         )
-        budget_txt = (
-            f"{self.config.eval_cpu_budget_s:.0f}s compute budget"
-            if self.config.eval_cpu_budget_s is not None
-            else "no fixed compute timer"
-        )
+        budget_parts = []
+        if self.config.eval_cpu_budget_s is not None:
+            budget_parts.append(f"eval_compute_budget={self.config.eval_cpu_budget_s:.0f}s")
+        else:
+            budget_parts.append("no fixed compute timer")
+        if self.config.max_llm_calls is not None:
+            budget_parts.append(f"max_llm_calls={self.config.max_llm_calls}")
+        if self.config.timeout_s is not None:
+            budget_parts.append(f"wall_timeout={self.config.timeout_s:.0f}s")
+        budget_parts.append(f"diagnostic_timeout={self.config.diagnostic_timeout_s:.0f}s")
+        budget_txt = "; ".join(budget_parts)
         prompt = (
             "=== CYCLE-0 SEARCH BACKBONE CLASSIFICATION ===\n\n"
-            "Choose ONE search backbone for this optimization problem before spending evaluation compute:\n\n"
+            "Choose ONE search backbone for this optimization problem before running evaluations:\n\n"
             "1. `evolutionary` (full-speed parallel SpecEvolve batches + SpecEval conformal early exit + "
             "archive crossover + sparse <10%-capped stall Crucibles):\n"
             "   Choose `evolutionary` when ANY of these hold:\n"
@@ -1136,8 +1142,8 @@ class EpistemicEvolution:
             "metaheuristic (fixed per-instance time cap) where short sub-budget probes on a tiny subset are "
             "noisy and poorly predict full-benchmark breakthroughs, so parallel evolutionary search + archive "
             "diversity beats serial hypothesis-testing.\n"
-            "   - The LLM API budget is tight (<= $0.50), favoring 1 call per candidate over 6-8 calls per "
-            "deductive round.\n\n"
+            "   - The LLM call budget is tight (`max_llm_calls <= 40`) or wall-clock time is tightly bounded, "
+            "favoring 1 call per candidate over 6-8 calls per deductive round.\n\n"
             "2. `deductive` (full EmpiricalDeductionEngine with 2-stage parallel diagnostic prototypes, "
             "cumulative Two-Layer Working Theory, paired-screen skipping, Crucible paradigm switches + "
             "SpecEval specialist-preserving early exit + archive crossover):\n"
@@ -1147,13 +1153,12 @@ class EpistemicEvolution:
             "   - The domain is mechanistically inspectable: measuring intermediate quantities on dev inputs "
             "(such as per-regime breakdowns, residuals, bitrates, hit/miss traces, or paired A/B ablations) "
             "directly explains why candidates fail and reliably predicts full-benchmark gains.\n"
-            "   - Compute and API budgets are large enough to amortize iterative hypothesis -> diagnostic -> "
+            "   - Compute and call limits are large enough to amortize iterative hypothesis -> diagnostic -> "
             "theory -> design rounds.\n\n"
             f"DOMAIN: {self.adapter.domain_name}\n"
             f"REGIMES ({len(self.adapter.regime_names)}): {', '.join(self.adapter.regime_names)}\n"
             f"STARTERS: {seed_summary}\n"
-            f"BUDGETS: {budget_txt}; API cap=${self.config.api_cap_usd:.2f}; "
-            f"diagnostic_timeout={self.config.diagnostic_timeout_s:.0f}s\n\n"
+            f"LIMITS: {budget_txt}\n\n"
             f"PROBLEM DESCRIPTION:\n{self.adapter.domain_system_prompt[:3000]}\n\n"
             f"DIAGNOSTIC SANDBOX CAPABILITIES:\n{self.adapter.diagnostic_api_docs[:2500]}\n\n"
             "Return ONLY one JSON block:\n"
@@ -1164,10 +1169,10 @@ class EpistemicEvolution:
         )
         sys_prompt = (
             "You are a concise, calibrated optimization-systems router. Classify the problem strictly from "
-            "its evaluation physics, diagnostic informativeness, and compute/API budget. Return valid JSON."
+            "its evaluation physics, diagnostic informativeness, and resource limits. Return valid JSON."
         )
         try:
-            txt, _usd, _dt = self.ed._call_llm(prompt, sys_prompt, effort=self.config.classifier_effort)
+            txt = self.ed._call_llm(prompt, sys_prompt, effort=self.config.classifier_effort)
             parsed = extract_json_object(txt)
         except Exception as exc:  # noqa: BLE001
             self.cycle0_backbone = "fallback_timing"
@@ -1340,7 +1345,7 @@ class EpistemicEvolution:
             f"({str(res['reason'])[:100]}) | diags={res['diags_ok']}/{res['n_diags']} "
             f"evals=[{ev_bits}]{bf_tag} best={best_after:.3f} "
             f"| cpu={self.total_compute_s():.1f}s (diag={self.ed.total_diagnostic_cpu_s:.1f}s "
-            f"eval={self.ed.total_eval_cpu_s:.1f}s) api=${self.spend_guard.spent:.3f}"
+            f"eval={self.ed.total_eval_cpu_s:.1f}s) llm_calls={self.ed.llm_calls}"
         )
         if self.on_cycle_end is not None:
             self.on_cycle_end()
@@ -1355,15 +1360,22 @@ class EpistemicEvolution:
         }
 
     def run(self) -> dict[str, Any]:
-        """Run Epistemic Evolution until ``max_cycles`` or compute/API budget exhaustion."""
+        """Run Epistemic Evolution until ``max_cycles`` or compute/call/time limits."""
         stopped_reason = "completed_cycles"
         while self.cycle_idx < self.config.max_cycles:
             if self.budget_exhausted():
-                stopped_reason = (
-                    "api_cap_reached"
-                    if self.spend_guard.spent >= self.config.api_cap_usd - 0.03
-                    else "cpu_budget_reached"
-                )
+                if (
+                    self.config.max_llm_calls is not None
+                    and self.ed.llm_calls >= int(self.config.max_llm_calls)
+                ):
+                    stopped_reason = "llm_call_limit_reached"
+                elif (
+                    self.config.timeout_s is not None
+                    and (time.perf_counter() - self.wall_t0) >= float(self.config.timeout_s)
+                ):
+                    stopped_reason = "timeout_reached"
+                else:
+                    stopped_reason = "cpu_budget_reached"
                 break
             try:
                 self.run_cycle()
@@ -1371,8 +1383,8 @@ class EpistemicEvolution:
                 self._audit(f"cycle {self.cycle_idx}: ReplyCutOff ({exc}); continuing")
             except RuntimeError as exc:
                 low = str(exc).lower()
-                if "spend cap" in low or "usage limit" in low:
-                    stopped_reason = "api_cap_reached"
+                if "llm call limit" in low:
+                    stopped_reason = "llm_call_limit_reached"
                     self._audit(f"STOPPED: {exc}")
                     break
                 raise
@@ -1443,7 +1455,6 @@ class EpistemicEvolution:
             "speceval_stats": dict(evo_res.eval_stats),
             "role_counts": dict(evo_res.role_counts),
             "role_improvements": dict(evo_res.role_improvements),
-            "total_api_usd": round(self.spend_guard.spent, 4),
-            "api_calls": self.spend_guard.calls,
+            "llm_calls": self.ed.llm_calls,
             "wall_s": round(time.perf_counter() - self.wall_t0, 2),
         }

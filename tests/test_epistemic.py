@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from specevolve import (
     AdaptiveVOIPolicy,
     CandidateRecord,
     CascadeResult,
+    DeductionConfig,
     EpistemicConfig,
     EpistemicEvolution,
     EvaluationRecord,
@@ -21,7 +23,6 @@ from specevolve import (
     Probe,
     ProbeOutput,
     SpecEval,
-    SpendGuard,
     ThresholdSpec,
     build_fallback_speceval,
     evaluate_via_speceval,
@@ -252,7 +253,6 @@ class _ToyTwoRegimeAdapter:
 
 
 def _make_mock_llm(
-    spend: SpendGuard,
     *,
     first_build_invalid: bool = False,
     seen: dict[str, Any] | None = None,
@@ -260,9 +260,7 @@ def _make_mock_llm(
 ):
     state = {"build_calls": 0, "evo_calls": 0, "synth_calls": 0, "diag_calls": 0}
 
-    def mock_llm(user_prompt: str, system_prompt: str, effort: str = "medium") -> tuple[str, float, float]:
-        spend.add(0.01)
-
+    def mock_llm(user_prompt: str, system_prompt: str, effort: str = "medium") -> str:
         if "CYCLE-0 SEARCH BACKBONE CLASSIFICATION" in user_prompt:
             if seen is not None:
                 seen["cycle0_calls"] = seen.get("cycle0_calls", 0) + 1
@@ -275,9 +273,7 @@ def _make_mock_llm(
                         "reason": f"Mock Cycle-0 router picked {cycle0_choice}.",
                     }
                 )
-                + "\n```",
-                0.002,
-                0.01,
+                + "\n```"
             )
 
         if "STEP 1" in user_prompt or "PROPOSE COMPETING ARCHITECTURES" in user_prompt or "TASK:\nPropose exactly" in user_prompt:
@@ -296,7 +292,7 @@ def _make_mock_llm(
                 }
                 for i in range(1, 4)
             ]
-            return "```json\n" + json.dumps({"hypotheses": hyps}) + "\n```", 0.01, 0.01
+            return "```json\n" + json.dumps({"hypotheses": hyps}) + "\n```"
 
         if (
             "DESIGN DIAGNOSTIC TEST" in user_prompt
@@ -307,18 +303,14 @@ def _make_mock_llm(
             if seen is not None:
                 seen["dedicated_diag_code_calls"] = state["diag_calls"]
             return (
-                (
-                    "```python\n"
-                    "RESULT = {\n"
-                    "    'paired_champ_mean': 70.0,\n"
-                    "    'paired_variant_mean': 86.0,\n"
-                    "    'paired_delta': 16.0,\n"
-                    "    'paired_regime_deltas': {'reg_a': 2.0, 'reg_b': 30.0},\n"
-                    "}\n"
-                    "```\n"
-                ),
-                0.01,
-                0.01,
+                "```python\n"
+                "RESULT = {\n"
+                "    'paired_champ_mean': 70.0,\n"
+                "    'paired_variant_mean': 86.0,\n"
+                "    'paired_delta': 16.0,\n"
+                "    'paired_regime_deltas': {'reg_a': 2.0, 'reg_b': 30.0},\n"
+                "}\n"
+                "```\n"
             )
 
         if "SYNTHESIZE" in user_prompt[:260]:
@@ -352,19 +344,13 @@ def _make_mock_llm(
                         },
                     }
                 )
-                + "\n```",
-                0.01,
-                0.01,
+                + "\n```"
             )
 
         if "POST-EVALUATION BUG FIX" in user_prompt or "Static validation failed" in user_prompt:
             if seen is not None:
                 seen["bugfix_called"] = True
-            return (
-                "```python\ndef solve(regime, idx):\n    return 92.0 if regime == 'reg_a' else 90.0\n```\n",
-                0.01,
-                0.01,
-            )
+            return "```python\ndef solve(regime, idx):\n    return 92.0 if regime == 'reg_a' else 90.0\n```\n"
 
         if "DESIGN CLEAN-SLATE RIVAL" in user_prompt or "DESIGN" in user_prompt and "predicted_overall_delta" in user_prompt:
             state["build_calls"] += 1
@@ -387,9 +373,7 @@ def _make_mock_llm(
                 )
                 + "\n```\n```python\n"
                 + body
-                + "```\n",
-                0.01,
-                0.01,
+                + "```\n"
             )
 
         state["evo_calls"] += 1
@@ -398,12 +382,8 @@ def _make_mock_llm(
             assert "routing reg_b separately" not in user_prompt
             seen["explore_clean"] = True
         return (
-            (
-                f"HYPOTHESIS: Evo candidate {k}\n```python\n"
-                f"def solve(regime, idx):\n    return {91.0 + 0.5 * k} if regime == 'reg_a' else {89.0 + 0.5 * k}\n```\n"
-            ),
-            0.01,
-            0.01,
+            f"HYPOTHESIS: Evo candidate {k}\n```python\n"
+            f"def solve(regime, idx):\n    return {91.0 + 0.5 * k} if regime == 'reg_a' else {89.0 + 0.5 * k}\n```\n"
         )
 
     return mock_llm
@@ -415,13 +395,20 @@ def test_public_exports_and_alias():
     assert specevolve.EmpiricalDeductionEngine is speceval.EmpiricalDeductionEngine
     assert specevolve.evaluate_via_speceval is speceval.evaluate_via_speceval
     assert specevolve.__version__ == "0.11.0"
+    for forbidden in ("SpendGuard", "make_anthropic_llm_fn", "DEFAULT_PRICING", "DEFAULT_MODEL"):
+        assert not hasattr(specevolve, forbidden)
+        assert not hasattr(speceval, forbidden)
+    for cfg_cls in (EpistemicConfig, DeductionConfig):
+        field_names = {f.name for f in fields(cfg_cls)}
+        assert "api_cap_usd" not in field_names
+        assert "max_llm_calls" in field_names
+        assert "timeout_s" in field_names
 
 
 def test_deductive_backbone_full_pipeline_bugfix_and_resume(tmp_path: Path):
     adapter = _ToyTwoRegimeAdapter(diag_s=1.0, eval_s=15.0)
-    spend = SpendGuard(cap_usd=5.0)
     seen: dict[str, Any] = {}
-    llm = _make_mock_llm(spend, first_build_invalid=True, seen=seen)
+    llm = _make_mock_llm(first_build_invalid=True, seen=seen)
 
     cfg = EpistemicConfig(
         max_cycles=3,
@@ -431,7 +418,7 @@ def test_deductive_backbone_full_pipeline_bugfix_and_resume(tmp_path: Path):
         max_llm_workers=1,
         out_dir=tmp_path / "epistemic_deductive",
     )
-    eng = EpistemicEvolution(adapter, llm, cfg, spend_guard=spend, resume=False)
+    eng = EpistemicEvolution(adapter, llm, cfg, resume=False)
     summary = eng.run()
 
     assert summary["engine"] == "epistemic_evolution"
@@ -445,6 +432,8 @@ def test_deductive_backbone_full_pipeline_bugfix_and_resume(tmp_path: Path):
     assert seen.get("bugfix_called") is True
     assert summary["n_bugfix_reruns"] == 1
     assert summary["best_dev"] >= 90.0
+    assert summary["llm_calls"] > 0
+    assert "total_api_usd" not in summary
 
     cfg2 = EpistemicConfig(
         max_cycles=4,
@@ -454,7 +443,7 @@ def test_deductive_backbone_full_pipeline_bugfix_and_resume(tmp_path: Path):
         max_llm_workers=1,
         out_dir=cfg.out_dir,
     )
-    eng2 = EpistemicEvolution(adapter, llm, cfg2, spend_guard=spend, resume=True)
+    eng2 = EpistemicEvolution(adapter, llm, cfg2, resume=True)
     assert eng2.cycle_idx == 3
     assert eng2.locked_backbone == "deductive"
     summary2 = eng2.run()
@@ -463,9 +452,8 @@ def test_deductive_backbone_full_pipeline_bugfix_and_resume(tmp_path: Path):
 
 def test_evolutionary_backbone_locks_permanently_and_caps_stall_crucibles(tmp_path: Path):
     adapter = _ToyTwoRegimeAdapter(diag_s=3.5, eval_s=12.0)
-    spend = SpendGuard(cap_usd=5.0)
     seen: dict[str, Any] = {}
-    llm = _make_mock_llm(spend, first_build_invalid=False, seen=seen)
+    llm = _make_mock_llm(first_build_invalid=False, seen=seen)
 
     cfg = EpistemicConfig(
         max_cycles=3,
@@ -475,7 +463,7 @@ def test_evolutionary_backbone_locks_permanently_and_caps_stall_crucibles(tmp_pa
         max_llm_workers=1,
         out_dir=tmp_path / "epistemic_evolutionary",
     )
-    eng = EpistemicEvolution(adapter, llm, cfg, spend_guard=spend, resume=False)
+    eng = EpistemicEvolution(adapter, llm, cfg, resume=False)
     r1 = eng.run_cycle()
     assert r1["backbone"] == "evolutionary"
     assert eng.locked_backbone == "evolutionary"
@@ -642,8 +630,7 @@ def test_runtime_efficiency_note_and_fallback_builder():
 
 def test_paradigm_switch_resets_crossed_specialists(tmp_path: Path):
     adapter = _ToyTwoRegimeAdapter(diag_s=1.0, eval_s=15.0)
-    spend = SpendGuard(cap_usd=5.0)
-    llm = _make_mock_llm(spend, first_build_invalid=False)
+    llm = _make_mock_llm(first_build_invalid=False)
     cfg = EpistemicConfig(
         max_cycles=4,
         batch_size=4,
@@ -652,7 +639,7 @@ def test_paradigm_switch_resets_crossed_specialists(tmp_path: Path):
         max_llm_workers=1,
         out_dir=tmp_path / "epistemic_switch_reset",
     )
-    eng = EpistemicEvolution(adapter, llm, cfg, spend_guard=spend, resume=False)
+    eng = EpistemicEvolution(adapter, llm, cfg, resume=False)
 
     eng.crossed_specialist_cids.update(eng.seed_cids)
     eng.gen0_crossovers_done = cfg.max_gen0_specialist_crossovers
@@ -667,9 +654,8 @@ def test_paradigm_switch_resets_crossed_specialists(tmp_path: Path):
 def test_cycle0_evolutionary_lock_skips_calibration_probes_with_zero_diag_cost(tmp_path: Path):
     """When Cycle-0 picks evolutionary, Cycle 1 runs SpecEvolve immediately with 0 diagnostic probes."""
     adapter = _ToyTwoRegimeAdapter(diag_s=5.0, eval_s=10.0)
-    spend = SpendGuard(cap_usd=5.0)
     seen: dict[str, Any] = {}
-    llm = _make_mock_llm(spend, seen=seen, cycle0_choice="evolutionary")
+    llm = _make_mock_llm(seen=seen, cycle0_choice="evolutionary")
 
     cfg = EpistemicConfig(
         max_cycles=2,
@@ -679,7 +665,7 @@ def test_cycle0_evolutionary_lock_skips_calibration_probes_with_zero_diag_cost(t
         max_llm_workers=1,
         out_dir=tmp_path / "cycle0_evo",
     )
-    eng = EpistemicEvolution(adapter, llm, cfg, spend_guard=spend, resume=False)
+    eng = EpistemicEvolution(adapter, llm, cfg, resume=False)
     assert eng._concise_theory_header(hide_champion=False) == ""
     r1 = eng.run_cycle()
     assert r1["backbone"] == "evolutionary"
@@ -694,9 +680,8 @@ def test_cycle0_evolutionary_lock_skips_calibration_probes_with_zero_diag_cost(t
 def test_backbone_mode_config_overrides_and_timing_only(tmp_path: Path):
     """Explicit backbone_mode overrides skip Cycle-0 LLM call; timing_only uses Cycle-1 ratio directly."""
     adapter = _ToyTwoRegimeAdapter(diag_s=1.0, eval_s=15.0)
-    spend = SpendGuard(cap_usd=5.0)
     seen: dict[str, Any] = {}
-    llm = _make_mock_llm(spend, seen=seen, cycle0_choice="evolutionary")
+    llm = _make_mock_llm(seen=seen, cycle0_choice="evolutionary")
 
     eng_cfg = EpistemicEvolution(
         adapter,
@@ -708,7 +693,6 @@ def test_backbone_mode_config_overrides_and_timing_only(tmp_path: Path):
             max_llm_workers=1,
             out_dir=tmp_path / "explicit_evo",
         ),
-        spend_guard=spend,
         resume=False,
     )
     assert eng_cfg.locked_backbone == "evolutionary"
@@ -727,10 +711,50 @@ def test_backbone_mode_config_overrides_and_timing_only(tmp_path: Path):
             max_llm_workers=1,
             out_dir=tmp_path / "timing_only",
         ),
-        spend_guard=spend,
         resume=False,
     )
     r2 = eng_timing.run_cycle()
     assert r2["backbone"] == "deductive"
     assert eng_timing.backbone_source == "cycle1_timing"
     assert seen.get("cycle0_calls", 0) == 0
+
+
+def test_provider_agnostic_limits_stop_cleanly(tmp_path: Path):
+    """max_llm_calls (even under concurrent workers) and timeout_s stop runs cleanly."""
+    adapter = _ToyTwoRegimeAdapter(diag_s=1.0, eval_s=15.0)
+    llm = _make_mock_llm(cycle0_choice="evolutionary")
+
+    eng_calls = EpistemicEvolution(
+        adapter,
+        llm,
+        EpistemicConfig(
+            max_cycles=10,
+            batch_size=4,
+            max_llm_calls=3,
+            max_llm_workers=4,
+            backbone_mode="evolutionary",
+            parallel_diagnostics=False,
+            out_dir=tmp_path / "call_limit",
+        ),
+        resume=False,
+    )
+    res_calls = eng_calls.run()
+    assert res_calls["stopped_reason"] == "llm_call_limit_reached"
+    assert res_calls["llm_calls"] == 3
+
+    eng_timeout = EpistemicEvolution(
+        adapter,
+        llm,
+        EpistemicConfig(
+            max_cycles=10,
+            timeout_s=0.0,
+            backbone_mode="evolutionary",
+            parallel_diagnostics=False,
+            max_llm_workers=1,
+            out_dir=tmp_path / "timeout_limit",
+        ),
+        resume=False,
+    )
+    res_timeout = eng_timeout.run()
+    assert res_timeout["stopped_reason"] == "timeout_reached"
+    assert res_timeout["cycles_completed"] == 0

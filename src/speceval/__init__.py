@@ -40,7 +40,6 @@ from specevolve import (
     ReplyCutOff,
     SpecEval,
     SpecEvolve,
-    SpendGuard,
     StepAction,
     StepTrace,
     ThresholdSpec,
@@ -54,7 +53,6 @@ from specevolve import (
     format_asi,
     format_batch_asi,
     format_trajectory_digest,
-    make_anthropic_llm_fn,
     replay_archive,
 )
 
@@ -113,7 +111,6 @@ __all__ = [
     "ReplyCutOff",
     "SpecEval",
     "SpecEvolve",
-    "SpendGuard",
     "StepAction",
     "StepTrace",
     "ThresholdSpec",
@@ -127,6 +124,5 @@ __all__ = [
     "format_asi",
     "format_batch_asi",
     "format_trajectory_digest",
-    "make_anthropic_llm_fn",
     "replay_archive",
 ]

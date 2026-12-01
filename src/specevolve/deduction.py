@@ -21,164 +21,22 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import math
-import os
 import re
 import statistics
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-DEFAULT_MODEL = "claude-haiku-5-5"
-DEFAULT_PRICING = {"in": 0.10, "cache_read": 0.01, "cache_write": 0.125, "out": 0.50}
-DEFAULT_MAX_OUTPUT_TOKENS = 96000
-
-
-class SpendGuard:
-    def __init__(self, cap_usd: float) -> None:
-        self.cap_usd = float(cap_usd)
-        self.spent = 0.0
-        self.calls = 0
-        self._lock = threading.Lock()
-
-    def check(self) -> None:
-        with self._lock:
-            if self.spent >= self.cap_usd:
-                raise RuntimeError(f"API spend cap reached (${self.spent:.2f} >= ${self.cap_usd:.2f})")
-
-    def add(self, usd: float) -> None:
-        with self._lock:
-            self.spent += float(usd)
-            self.calls += 1
-
 
 class ReplyCutOff(RuntimeError):
-    """The reply hit max_tokens before finishing."""
+    """Raised by a caller's LLM callback when a reply is cut off before finishing."""
 
 
-LLMFn = Callable[[str, str, str], tuple[str, float, float]]
-"""(user_prompt, system_prompt, effort) -> (response_text, usd_cost, wall_s)."""
-
-
-def make_anthropic_llm_fn(
-    spend: SpendGuard,
-    *,
-    model: str = DEFAULT_MODEL,
-    pricing: dict[str, float] | None = None,
-    max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
-) -> LLMFn:
-    rates = pricing or DEFAULT_PRICING
-
-    def _call(user_prompt: str, system_prompt: str, effort: str = "medium") -> tuple[str, float, float]:
-        spend.check()
-        key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-        if not key:
-            raise RuntimeError("ANTHROPIC_API_KEY is not set in environment")
-        t0 = time.perf_counter()
-        # Dynamically bound max_tokens so input + max_tokens never exceeds the 200K context window
-        est_in_tok = (len(system_prompt) + len(user_prompt)) // 3 + 4096
-        cur_max_tokens = min(max_tokens, max(16384, 192000 - est_in_tok))
-
-        def _build_payload(mtok: int) -> bytes:
-            return json.dumps(
-                {
-                    "model": model,
-                    "max_tokens": mtok,
-                    "stream": True,
-                    "thinking": {"type": "adaptive"},
-                    "output_config": {"effort": effort},
-                    "system": [
-                        {
-                            "type": "text",
-                            "text": system_prompt,
-                            "cache_control": {"type": "ephemeral"},
-                        }
-                    ],
-                    "messages": [{"role": "user", "content": user_prompt}],
-                }
-            ).encode("utf-8")
-
-        payload = _build_payload(cur_max_tokens)
-
-        last_err: Exception | None = None
-        last_body = ""
-        for attempt in range(4):
-            req = urllib.request.Request(
-                "https://api.anthropic.com/v1/messages",
-                data=payload,
-                headers={
-                    "Content-Type": "application/json",
-                    "x-api-key": key,
-                    "anthropic-version": "2023-06-01",
-                },
-            )
-            try:
-                parts: list[str] = []
-                in_tok = cr_tok = cw_tok = out_tok = 0
-                stop_reason: str | None = None
-                with urllib.request.urlopen(req, timeout=300) as resp:
-                    for raw in resp:
-                        line = raw.decode("utf-8", errors="ignore").strip()
-                        if not line.startswith("data:"):
-                            continue
-                        s = line[5:].strip()
-                        if not s or s == "[DONE]":
-                            continue
-                        try:
-                            ev = json.loads(s)
-                        except json.JSONDecodeError:
-                            continue
-                        t = ev.get("type")
-                        if t == "message_start":
-                            u = (ev.get("message") or {}).get("usage") or {}
-                            in_tok = int(u.get("input_tokens") or 0)
-                            cr_tok = int(u.get("cache_read_input_tokens") or 0)
-                            cw_tok = int(u.get("cache_creation_input_tokens") or 0)
-                        elif t == "content_block_delta":
-                            d = ev.get("delta") or {}
-                            if d.get("type") == "text_delta":
-                                parts.append(str(d.get("text") or ""))
-                        elif t == "message_delta":
-                            sr = (ev.get("delta") or {}).get("stop_reason")
-                            if sr is not None:
-                                stop_reason = str(sr)
-                            u = ev.get("usage") or {}
-                            if u.get("output_tokens") is not None:
-                                out_tok = int(u["output_tokens"])
-                usd = (
-                    in_tok * rates["in"]
-                    + cr_tok * rates["cache_read"]
-                    + cw_tok * rates["cache_write"]
-                    + out_tok * rates["out"]
-                ) / 1_000_000.0
-                spend.add(usd)
-                if stop_reason == "max_tokens":
-                    raise ReplyCutOff(f"Reply cut off at max_tokens={cur_max_tokens} (out_tok={out_tok})")
-                return "".join(parts), usd, round(time.perf_counter() - t0, 2)
-            except ReplyCutOff:
-                raise
-            except urllib.error.HTTPError as exc:
-                last_err = exc
-                try:
-                    last_body = exc.read().decode("utf-8", errors="ignore")[:500]
-                except Exception:  # noqa: BLE001
-                    last_body = ""
-                if exc.code == 400 and cur_max_tokens > 8192 and (
-                    "max_tokens" in last_body.lower() or "context" in last_body.lower() or "token" in last_body.lower()
-                ):
-                    cur_max_tokens = max(8192, cur_max_tokens // 2)
-                    payload = _build_payload(cur_max_tokens)
-                time.sleep(min(15.0, 2.5 * (attempt + 1)))
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
-                last_err = exc
-                time.sleep(min(15.0, 2.5 * (attempt + 1)))
-        raise RuntimeError(f"LLM API failed after 4 attempts: {last_err} | body={last_body}")
-
-    return _call
+LLMFn = Callable[[str, str, str], str]
+"""Provider-agnostic LLM callback: ``(user_prompt, system_prompt, effort) -> response_text``."""
 
 
 # ---------------------------------------------------------------------------
@@ -210,7 +68,6 @@ class CandidateRecord:
     eval_cpu_s: float = 0.0
     eval_items_used: int = 0
     failure_traces: list[str] = field(default_factory=list)
-    opt_usd: float = 0.0
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_journal_dict(self, *, include_item_scores: bool = False) -> dict[str, Any]:
@@ -248,7 +105,6 @@ class CandidateRecord:
             eval_cpu_s=float(d.get("eval_cpu_s", 0.0)),
             eval_items_used=int(d.get("eval_items_used", 0)),
             failure_traces=[str(x) for x in (d.get("failure_traces") or [])],
-            opt_usd=float(d.get("opt_usd", 0.0)),
             extra=dict(d.get("extra") or {}),
         )
 
@@ -575,7 +431,8 @@ class DeductionConfig:
     max_consecutive_eval_skips: int = 2
     score_upper_bound: float | None = None
     eval_cpu_budget_s: float | None = None
-    api_cap_usd: float = 1.50
+    max_llm_calls: int | None = None
+    timeout_s: float | None = None
     max_workers: int = 3
     effort: str = "medium"
     synthesis_effort: str = "medium"
@@ -866,21 +723,18 @@ class EmpiricalDeductionEngine:
         adapter: DomainAdapter,
         config: DeductionConfig,
         *,
-        llm_fn: LLMFn | None = None,
-        model: str = DEFAULT_MODEL,
-        pricing: dict[str, float] | None = None,
+        llm_fn: LLMFn,
     ) -> None:
         self.adapter = adapter
         self.config = config
         self.config.out_dir.mkdir(parents=True, exist_ok=True)
-        self.spend = SpendGuard(config.api_cap_usd)
-        self.llm_fn: LLMFn = llm_fn or make_anthropic_llm_fn(self.spend, model=model, pricing=pricing)
+        self.llm_fn: LLMFn = llm_fn
         self.log = ExperimentLog(adapter.regime_names)
         self.journal_path = self.config.out_dir / "deduction_journal.jsonl"
         self.total_diagnostic_cpu_s: float = 0.0
         self.total_eval_cpu_s: float = 0.0
-        self.total_api_usd: float = 0.0
-        self.api_calls: int = 0
+        self.llm_calls: int = 0
+        self._llm_lock = threading.Lock()
         self._iter_counter: int = 0
         self._round_completed: int = 0
         self._audited_iter_cids: set[str] = set()
@@ -921,11 +775,15 @@ class EmpiricalDeductionEngine:
             total_budget_s=self.config.eval_cpu_budget_s,
         )
 
-    def _call_llm(self, user_prompt: str, system_prompt: str, effort: str | None = None) -> tuple[str, float, float]:
-        txt, usd, dt = self.llm_fn(user_prompt, system_prompt, effort or self.config.effort)
-        self.total_api_usd += float(usd)
-        self.api_calls += 1
-        return txt, float(usd), float(dt)
+    def _call_llm(self, user_prompt: str, system_prompt: str, effort: str | None = None) -> str:
+        with self._llm_lock:
+            if self.config.max_llm_calls is not None and self.llm_calls >= self.config.max_llm_calls:
+                raise RuntimeError(
+                    f"LLM call limit reached ({self.llm_calls} >= {self.config.max_llm_calls})"
+                )
+            self.llm_calls += 1
+        raw = self.llm_fn(user_prompt, system_prompt, effort or self.config.effort)
+        return str(raw[0] if isinstance(raw, tuple) else raw)
 
     def _append_journal(self, kind: str, payload: dict[str, Any]) -> None:
         if self._restoring:
@@ -1010,8 +868,7 @@ class EmpiricalDeductionEngine:
                             self._audited_iter_cids.add(c.cid)
                 elif kind == "round_done":
                     self._round_completed = max(self._round_completed, int(row.get("round", 0)))
-                    self.total_api_usd = max(self.total_api_usd, float(row.get("total_api_usd", 0.0)))
-                    self.spend.spent = self.total_api_usd
+                    self.llm_calls = max(self.llm_calls, int(row.get("llm_calls", 0)))
                     self.n_bugfix_reruns = max(self.n_bugfix_reruns, int(row.get("n_bugfix_reruns", 0)))
                     if row.get("crucible"):
                         self._last_crucible_round = max(self._last_crucible_round, int(row.get("round", 0)))
@@ -1849,7 +1706,7 @@ class EmpiricalDeductionEngine:
                 "```"
             )
 
-        txt, _usd, _dt = self._call_llm(user_prompt, sys_prompt, effort=self.config.effort)
+        txt = self._call_llm(user_prompt, sys_prompt, effort=self.config.effort)
         try:
             data = extract_json_object(txt)
         except ValueError as exc:
@@ -1858,7 +1715,7 @@ class EmpiricalDeductionEngine:
                 f"Previous complete response (preserve ALL {propose_n} hypotheses!):\n{txt[-12000:]}\n\n"
                 f'Repair the JSON syntax without dropping any hypotheses and return ONLY ONE strictly valid ```json ... ``` object with key `"hypotheses"` containing {propose_n} items.'
             )
-            txt2, _, _ = self._call_llm(fix_prompt, sys_prompt, effort="low")
+            txt2 = self._call_llm(fix_prompt, sys_prompt, effort="low")
             data = extract_json_object(txt2)
         raw_hyps = [x for x in (data.get("hypotheses") or []) if isinstance(x, dict) and str(x.get("claim", "")).strip()]
         if ev_mode and len(raw_hyps) < target_k:
@@ -1867,7 +1724,7 @@ class EmpiricalDeductionEngine:
                 f"(need at least {target_k} concrete interventions/rivals to execute).\n\n"
                 + user_prompt
             )
-            txt3, _, _ = self._call_llm(regen_prompt, sys_prompt, effort=self.config.effort)
+            txt3 = self._call_llm(regen_prompt, sys_prompt, effort=self.config.effort)
             try:
                 data3 = extract_json_object(txt3)
                 cand3 = [x for x in (data3.get("hypotheses") or []) if isinstance(x, dict) and str(x.get("claim", "")).strip()]
@@ -2009,7 +1866,7 @@ class EmpiricalDeductionEngine:
             "```"
         )
 
-        txt, _, _ = self._call_llm(base_prompt, sys_prompt, effort=self.config.effort)
+        txt = self._call_llm(base_prompt, sys_prompt, effort=self.config.effort)
         m_meth = re.search(r"Method:\s*(.+)", txt)
         method = m_meth.group(1).strip()[:240] if m_meth else hyp.proposed_test_idea[:240]
         code = extract_python_block(txt, required_symbol="def run_experiment")
@@ -2044,7 +1901,7 @@ class EmpiricalDeductionEngine:
                 f"Fix the bug and make sure it finishes in <= {max(4.0, self.config.diagnostic_timeout_s - 2.0):.0f}s. "
                 "Return ONLY the repaired ```python ... ``` block defining `run_experiment(ctx)`."
             )
-            txt2, _, _ = self._call_llm(repair_prompt, sys_prompt, effort="low")
+            txt2 = self._call_llm(repair_prompt, sys_prompt, effort="low")
             new_code = extract_python_block(txt2, required_symbol="def run_experiment")
             if new_code.strip():
                 code = new_code
@@ -2221,7 +2078,7 @@ class EmpiricalDeductionEngine:
             "```"
         )
 
-        txt, _, _ = self._call_llm(user_prompt, sys_prompt, effort=self.config.synthesis_effort)
+        txt = self._call_llm(user_prompt, sys_prompt, effort=self.config.synthesis_effort)
         try:
             data = extract_json_object(txt)
         except ValueError as exc:
@@ -2230,7 +2087,7 @@ class EmpiricalDeductionEngine:
                 f"Previous complete response:\n{txt[-12000:]}\n\n"
                 "Repair the JSON syntax without dropping fields and return ONLY ONE strictly valid ```json ... ``` object following the exact schema requested."
             )
-            txt2, _, _ = self._call_llm(fix_prompt, sys_prompt, effort="low")
+            txt2 = self._call_llm(fix_prompt, sys_prompt, effort="low")
             data = extract_json_object(txt2)
 
         # Apply verdicts back onto ExperimentLog hypotheses & diagnostic takeaways
@@ -2465,7 +2322,8 @@ class EmpiricalDeductionEngine:
                 "2. ONE complete self-contained ```python ... ``` module implementing the solver."
             )
 
-        txt, usd, dt = self._call_llm(user_prompt, sys_prompt, effort=self.config.effort)
+        t0 = time.perf_counter()
+        txt = self._call_llm(user_prompt, sys_prompt, effort=self.config.effort)
         meta: dict[str, Any] = {}
         try:
             meta = extract_json_object(txt)
@@ -2483,9 +2341,7 @@ class EmpiricalDeductionEngine:
                 f"Previous code:\n```python\n{code}\n```\n\n"
                 "Fix the validation error and return ONLY the complete repaired ```python ... ``` module."
             )
-            txt2, usd2, dt2 = self._call_llm(repair_prompt, sys_prompt, effort="low")
-            usd += usd2
-            dt += dt2
+            txt2 = self._call_llm(repair_prompt, sys_prompt, effort="low")
             repaired_code = self.adapter.extract_candidate_code(txt2)
             if repaired_code.strip():
                 code = repaired_code
@@ -2508,8 +2364,7 @@ class EmpiricalDeductionEngine:
                 str(k): str(v) for k, v in (meta.get("predicted_regime_effects") or {}).items()
             },
             "code": code,
-            "opt_usd": usd,
-            "wall_s": dt,
+            "wall_s": round(time.perf_counter() - t0, 2),
         }
 
     # ------------------------------------------------------------------
@@ -2527,7 +2382,7 @@ class EmpiricalDeductionEngine:
             return f"{len(errs)} runtime/verification/timeout error(s): " + "; ".join(errs[:6])
         return None
 
-    def _repair_iteration_code(self, code: str, bug_summary: str, rec: CandidateRecord) -> tuple[str, float]:
+    def _repair_iteration_code(self, code: str, bug_summary: str, rec: CandidateRecord) -> str:
         sys_prompt = self.adapter.domain_system_prompt
         reg_txt = json.dumps(rec.regime_scores, sort_keys=True) if rec.regime_scores else "{}"
         prompt = (
@@ -2541,22 +2396,21 @@ class EmpiricalDeductionEngine:
             "while preserving the core algorithmic design. Do NOT strip out the mechanism unless the mechanism itself violates the contract.\n"
             "Return ONLY ONE complete, self-contained repaired ```python ... ``` module."
         )
-        txt, usd, _ = self._call_llm(prompt, sys_prompt, effort=self.config.effort)
+        txt = self._call_llm(prompt, sys_prompt, effort=self.config.effort)
         fixed = self.adapter.extract_candidate_code(txt)
         for _ in range(self.config.candidate_repair_retries):
             err = self.adapter.validate_candidate_code(fixed) if fixed.strip() else "Empty code block"
             if err is None:
                 break
-            txt2, usd2, _ = self._call_llm(
+            txt2 = self._call_llm(
                 f"Static validation failed on your bug-fix: {err}\n\nPrevious code:\n```python\n{fixed}\n```\n\nReturn ONLY the fixed ```python ... ``` module.",
                 sys_prompt,
                 effort="low",
             )
-            usd += usd2
             cand2 = self.adapter.extract_candidate_code(txt2)
             if cand2.strip():
                 fixed = cand2
-        return fixed, usd
+        return fixed
 
     def evaluate_iteration(
         self,
@@ -2570,7 +2424,7 @@ class EmpiricalDeductionEngine:
         parent_cid = spec["parent_cid"]
         parent = self.log.candidate_by_id(parent_cid) or self.log.champion()
 
-        def _eval_once(code_str: str, cid: str, extra_usd: float = 0.0) -> CandidateRecord:
+        def _eval_once(code_str: str, cid: str) -> CandidateRecord:
             rec = self.adapter.evaluate_candidate(
                 code_str,
                 cid,
@@ -2583,7 +2437,6 @@ class EmpiricalDeductionEngine:
             rec.laws_used = spec["laws_used"]
             rec.predicted_overall_delta = spec["predicted_overall_delta"]
             rec.predicted_regime_effects = spec["predicted_regime_effects"]
-            rec.opt_usd = float(spec.get("opt_usd", 0.0)) + extra_usd
             if spec.get("crucible_rival"):
                 rec.extra["crucible_rival"] = True
             if spec.get("paradigm_name"):
@@ -2612,18 +2465,18 @@ class EmpiricalDeductionEngine:
                 break
             if self.config.eval_cpu_budget_s is not None and self.total_cpu_s >= self.config.eval_cpu_budget_s:
                 break
-            if self.spend.spent >= self.config.api_cap_usd - 0.03:
+            if self.config.max_llm_calls is not None and self.llm_calls >= self.config.max_llm_calls:
                 break
             self.n_bugfix_reruns += 1
             if log_fn:
                 log_fn(f"  ! Bug detected in {best_rec.cid}: {bug[:180]} -> running bugfix rerun {fix_attempt}/{self.config.max_bugfix_retries}...")
-            fixed_code, fix_usd = self._repair_iteration_code(cur_code, bug, best_rec)
+            fixed_code = self._repair_iteration_code(cur_code, bug, best_rec)
             if not fixed_code.strip() or fixed_code.strip() == cur_code.strip():
                 if log_fn:
                     log_fn(f"  ! Bugfix {fix_attempt} produced identical/empty code; stopping bugfix retries.")
                 break
             cur_code = fixed_code
-            fixed_rec = _eval_once(fixed_code, f"{base_cid}_fix{fix_attempt}", extra_usd=fix_usd)
+            fixed_rec = _eval_once(fixed_code, f"{base_cid}_fix{fix_attempt}")
             # Keep whichever attempt is cleaner / higher scoring
             old_errs = len(best_rec.extra.get("errors") or [])
             new_errs = len(fixed_rec.extra.get("errors") or [])
@@ -2675,8 +2528,11 @@ class EmpiricalDeductionEngine:
             if self.config.eval_cpu_budget_s is not None and self.total_cpu_s >= self.config.eval_cpu_budget_s:
                 stopped_reason = "cpu_budget_reached"
                 break
-            if self.spend.spent >= self.config.api_cap_usd - 0.03:
-                stopped_reason = "api_cap_reached"
+            if self.config.max_llm_calls is not None and self.llm_calls >= self.config.max_llm_calls:
+                stopped_reason = "llm_call_limit_reached"
+                break
+            if self.config.timeout_s is not None and (time.perf_counter() - t0) >= self.config.timeout_s:
+                stopped_reason = "timeout_reached"
                 break
 
             crucible_mode, crucible_reason = self._should_run_crucible(r)
@@ -2746,7 +2602,7 @@ class EmpiricalDeductionEngine:
                 self._consecutive_eval_skips += 1
                 log_msg(
                     f"[Round {r}/{self.config.rounds}]{mode_tag} [EV-Gate] SKIPPED Step 4-5 full eval ({gate_reason}) | "
-                    f"saved full eval compute! cpu={self.total_cpu_s:.1f}s | api=${self.total_api_usd:.4f}"
+                    f"saved full eval compute! cpu={self.total_cpu_s:.1f}s | llm_calls={self.llm_calls}"
                 )
             else:
                 self._consecutive_eval_skips = 0
@@ -2811,7 +2667,7 @@ class EmpiricalDeductionEngine:
                     log_msg(
                         f"  > {rec.cid}: {outcome} | best_dev={champ_sc:.2f} | "
                         f"cpu={self.total_cpu_s:.1f}s (diag={self.total_diagnostic_cpu_s:.1f}s, eval={self.total_eval_cpu_s:.1f}s) | "
-                        f"api=${self.total_api_usd:.4f}"
+                        f"llm_calls={self.llm_calls}"
                     )
 
             if crucible_mode:
@@ -2830,7 +2686,7 @@ class EmpiricalDeductionEngine:
                 f"ROUND {r:02d}{c_tag} | diag={n_d_ok}/{len(diags)} | "
                 f"theory=v{theory.version}(P={len(theory.domain_physics)},L={len(theory.confirmed_laws)},F={len(theory.falsified_hypotheses)}) | "
                 f"iters={[c.cid for c in round_recs]} | unresolved_bugs={n_bugs} | bugfix_reruns={self.n_bugfix_reruns} | "
-                f"best={champ.cid if champ else None}({champ.score:.2f}) | cpu={self.total_cpu_s:.1f}s | api=${self.total_api_usd:.4f}"
+                f"best={champ.cid if champ else None}({champ.score:.2f}) | cpu={self.total_cpu_s:.1f}s | llm_calls={self.llm_calls}"
                 if champ and champ.score is not None
                 else f"ROUND {r:02d}{c_tag} | diag={n_d_ok}/{len(diags)} | unresolved_bugs={n_bugs}"
             )
@@ -2842,7 +2698,7 @@ class EmpiricalDeductionEngine:
                 "round_done",
                 {
                     "round": r,
-                    "total_api_usd": round(self.total_api_usd, 6),
+                    "llm_calls": self.llm_calls,
                     "n_bugfix_reruns": self.n_bugfix_reruns,
                     "crucible": crucible_mode,
                     "paradigm_switch": paradigm_switched,
@@ -2854,7 +2710,9 @@ class EmpiricalDeductionEngine:
                 vol_commit_fn()
 
         # Final wrap-up synthesis so theory_final.md audits the final iteration's fitness result too!
-        if run_final_wrapup and self._round_completed >= start_round and self.spend.spent < self.config.api_cap_usd - 0.01:
+        within_calls = self.config.max_llm_calls is None or self.llm_calls < self.config.max_llm_calls
+        within_time = self.config.timeout_s is None or (time.perf_counter() - t0) < self.config.timeout_s
+        if run_final_wrapup and self._round_completed >= start_round and within_calls and within_time:
             try:
                 log_msg(f"\n[Wrap-up] Running final Working Theory synthesis incorporating Round {self._round_completed} fitness results...")
                 final_theory = self.synthesize_theory(self._round_completed, [], is_final_wrapup=True)
@@ -2887,8 +2745,7 @@ class EmpiricalDeductionEngine:
             "total_diagnostic_cpu_s": round(self.total_diagnostic_cpu_s, 3),
             "total_eval_cpu_s": round(self.total_eval_cpu_s, 3),
             "total_cpu_s": round(self.total_cpu_s, 3),
-            "total_api_usd": round(self.total_api_usd, 4),
-            "api_calls": self.api_calls,
+            "llm_calls": self.llm_calls,
             "wall_s": round(time.perf_counter() - t0, 2),
         }
         (self.config.out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
