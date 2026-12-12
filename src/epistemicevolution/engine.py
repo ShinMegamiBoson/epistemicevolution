@@ -1051,7 +1051,10 @@ class SpecEval:
         p.parent.mkdir(parents=True, exist_ok=True)
         header = {"__speceval_meta__": True, "cost_estimates": self.cost_estimates}
         lines = [json.dumps(header)] + [json.dumps(r.to_dict()) for r in self.records]
-        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        # A preemption during the rewrite must leave the last complete ledger readable.
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp.replace(p)
 
     @classmethod
     def load(

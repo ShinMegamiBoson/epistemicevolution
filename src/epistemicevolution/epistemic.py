@@ -15,7 +15,7 @@ Composes three zero-dependency subsystems into a single closed-loop optimizer:
      diagnostic sandbox, seed stats, and compute/API budgets to pick ``deductive`` vs.
      ``evolutionary``.
    - Picking ``evolutionary`` locks immediately at Cycle 0 (0 s wasted on calibration probes)
-     into full-speed ``SpecEvolve`` batches + archive crossover + budget-capped stall Crucibles.
+     into continuous portfolio search with archive crossover and optional stall Crucibles.
    - Picking ``deductive`` runs Cycle 1 and keeps ``3 * cal_diag_s < 0.5 * cal_eval_s`` as a
      one-time empirical backstop in case probes on an unfamiliar simulator turn out slow.
 """
@@ -23,11 +23,14 @@ Composes three zero-dependency subsystems into a single closed-loop optimizer:
 from __future__ import annotations
 
 import json
+import math
 import statistics
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
+from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +46,8 @@ from .deduction import (
 )
 from .engine import SpecEval
 from .evolve import Candidate, EliteEntry, ProposalContext, SpecEvolve
-from .types import CascadeResult, EvaluationRecord, Probe, ProbeOutput, StepTrace
+from .portfolio import PortfolioEvolutionScheduler, PortfolioProposal
+from .types import CascadeResult, EvaluationRecord, Probe, ProbeOutput, normalize_probe_output
 
 
 def evaluate_via_speceval(
@@ -56,8 +60,12 @@ def evaluate_via_speceval(
     specialist_shard_elites: Mapping[str, Mapping[str, float]] | None = None,
     specialist_rescue_margin: float = 0.0,
     meta: dict[str, Any] | None = None,
+    se_lock: threading.Lock | None = None,
 ) -> CascadeResult:
     """Evaluate ``code`` through ``SpecEval`` with optional specialist-preserving early-exit rescue.
+
+    With a shared ``se_lock``, only engine transitions take the lock. Each probe
+    runs independently on its own session, including during specialist rescue.
 
     Three modes:
     1. Routine (``force_full_eval=False``, ``specialist_shard_elites=None``):
@@ -73,31 +81,59 @@ def evaluate_via_speceval(
     3. Unconditional full evaluation (``force_full_eval=True``, ``specialist_shard_elites=None``):
        Executes all probes in topological order via ``start()`` / ``record_probe()`` / ``finish()``.
     """
-    if not force_full_eval and specialist_shard_elites is None:
+    if se_lock is None and not force_full_eval and specialist_shard_elites is None:
         return se.evaluate(code, candidate_id=candidate_id, context=context, meta=meta)
 
+    guard = se_lock if se_lock is not None else nullcontext()
     if specialist_shard_elites is not None:
-        sess = se.start(
-            candidate_id=candidate_id,
-            context=context,
-            meta=dict(meta or {}, specialist_gated=True),
-        )
+        meta = dict(meta or {}, specialist_gated=True)
+    elif force_full_eval:
+        meta = dict(meta or {}, force_full_eval=True)
+    with guard:
+        sess = se.start(candidate_id=candidate_id, context=context, meta=meta)
+
+    def run_probe(probe: Probe) -> bool:
+        if probe.fn is None:
+            raise RuntimeError(f"Probe '{probe.name}' has fn=None; cannot execute.")
+        t0 = time.perf_counter()
+        raw = probe.fn(code, sess.state)
+        elapsed = time.perf_counter() - t0
+        out = normalize_probe_output(probe.name, raw)
+        cost = out.cost if out.cost is not None else max(elapsed, 1e-6)
+        with guard:
+            se.record_probe(sess, probe.name, out, cost=cost)
+        return not (sess.invalid or sess.hard_failed or out.failed)
+
+    if force_full_eval and specialist_shard_elites is None:
+        executed: set[str] = set()
+        remaining = list(se.probes.values())
+        while remaining:
+            deferred = []
+            for probe in remaining:
+                if not all(dep in executed for dep in probe.depends_on):
+                    deferred.append(probe)
+                    continue
+                if not run_probe(probe):
+                    with guard:
+                        return se.finish(sess)
+                executed.add(probe.name)
+            if len(deferred) == len(remaining):
+                raise RuntimeError(
+                    f"Unresolved probe dependencies in force_full_eval: {[p.name for p in deferred]}"
+                )
+            remaining = deferred
+    else:
         while True:
-            action = se.next_action(sess)
+            with guard:
+                action = se.next_action(sess)
             if action.kind != "finish":
                 assert action.probe_name is not None
-                probe = se.probes[action.probe_name]
-                if probe.fn is None:
-                    raise RuntimeError(f"Probe '{probe.name}' has fn=None; cannot execute.")
-                t0 = time.perf_counter()
-                raw = probe.fn(code, sess.state)
-                elapsed = time.perf_counter() - t0
-                out = raw if isinstance(raw, ProbeOutput) else ProbeOutput({probe.name: float(raw)})
-                cost = out.cost if out.cost is not None else max(elapsed, 1e-6)
-                se.record_probe(sess, probe.name, out, cost=cost)
+                run_probe(se.probes[action.probe_name])
                 continue
 
-            if not (sess.exited_early and not sess.invalid and not sess.hard_failed):
+            if specialist_shard_elites is None or not (
+                sess.exited_early and not sess.invalid and not sess.hard_failed
+            ):
                 break
 
             last_probe = sess.state.completed_probes[-1] if sess.state.completed_probes else ""
@@ -136,9 +172,6 @@ def evaluate_via_speceval(
             )
             if next_probe is None:
                 break
-            if next_probe.fn is None:
-                raise RuntimeError(f"Probe '{next_probe.name}' has fn=None; cannot execute.")
-
             sess.exited_early = False
             sess.exit_stage = None
             sess.exit_reason = ""
@@ -147,60 +180,13 @@ def evaluate_via_speceval(
             prev_reasons.append(rescue_reason)
             sess.state.meta["specialist_rescue_reasons"] = prev_reasons
             if sess.steps:
-                last_step = sess.steps[-1]
-                sess.steps[-1] = StepTrace(
-                    probe=last_step.probe,
-                    values=last_step.values,
-                    cost=last_step.cost,
-                    predicted_score=last_step.predicted_score,
-                    lcb=last_step.lcb,
-                    ucb=last_step.ucb,
-                    threshold=last_step.threshold,
-                    decision="continue",
-                    reason=f"specialist_rescue({rescue_reason})",
+                sess.steps[-1] = replace(
+                    sess.steps[-1], decision="continue", reason=f"specialist_rescue({rescue_reason})"
                 )
-            t0 = time.perf_counter()
-            raw = next_probe.fn(code, sess.state)
-            elapsed = time.perf_counter() - t0
-            out = raw if isinstance(raw, ProbeOutput) else ProbeOutput({next_probe.name: float(raw)})
-            cost = out.cost if out.cost is not None else max(elapsed, 1e-6)
-            se.record_probe(sess, next_probe.name, out, cost=cost)
-            if sess.invalid or sess.hard_failed or out.failed:
+            if not run_probe(next_probe):
                 break
+    with guard:
         return se.finish(sess)
-
-    sess = se.start(
-        candidate_id=candidate_id,
-        context=context,
-        meta=dict(meta or {}, force_full_eval=True),
-    )
-    executed: set[str] = set()
-    remaining = list(se.probes.values())
-    while remaining:
-        progressed = False
-        next_rem: list[Probe] = []
-        for probe in remaining:
-            if all(dep in executed for dep in probe.depends_on):
-                if probe.fn is None:
-                    raise RuntimeError(f"Probe '{probe.name}' has fn=None; cannot execute.")
-                t0 = time.perf_counter()
-                raw = probe.fn(code, sess.state)
-                elapsed = time.perf_counter() - t0
-                out = raw if isinstance(raw, ProbeOutput) else ProbeOutput({probe.name: float(raw)})
-                cost = out.cost if out.cost is not None else max(elapsed, 1e-6)
-                se.record_probe(sess, probe.name, out, cost=cost)
-                executed.add(probe.name)
-                progressed = True
-                if sess.invalid or sess.hard_failed or out.failed:
-                    return se.finish(sess)
-            else:
-                next_rem.append(probe)
-        if not progressed:
-            raise RuntimeError(
-                f"Unresolved probe dependencies in force_full_eval: {[p.name for p in next_rem]}"
-            )
-        remaining = next_rem
-    return se.finish(sess)
 
 
 def build_fallback_speceval(
@@ -304,13 +290,22 @@ class EpistemicConfig:
     specialist_margin_min: float = 1.5
     specialist_rescue_margin: float = 0.0
     max_gen0_specialist_crossovers: int = 2
-    evo_stall_crucible_evals: int = 8
+    evo_stall_crucible_evals: int = 0
     evo_crucible_cooldown_cycles: int = 3
     evo_max_diag_budget_share: float = 0.10
-    evo_passive_theory_every: int = 2
+    evo_passive_theory_every: int = 0
     max_bugfix_retries: int = 1
     seed: int = 42
     out_dir: Path = field(default_factory=lambda: Path("epistemic_run"))
+    max_eval_workers: int = 1
+
+
+@dataclass(frozen=True)
+class _Trial:
+    code: str = ""
+    result: CascadeResult | None = None
+    wall_s: float = 0.0
+    error: str | None = None
 
 
 class EpistemicEvolution:
@@ -326,11 +321,23 @@ class EpistemicEvolution:
         | None = None,
         on_cycle_end: Callable[[], None] | None = None,
         resume: bool = True,
+        progress_fn: Callable[[], float] | None = None,
+        budget_exhausted_fn: Callable[[], bool] | None = None,
     ) -> None:
         self.adapter = adapter
         self.llm_fn = llm_fn
         self.config = config or EpistemicConfig()
         self.on_cycle_end = on_cycle_end
+        self.progress_fn = progress_fn
+        self.budget_exhausted_fn = budget_exhausted_fn
+        self._se_lock = threading.Lock()
+        self._state_lock = threading.RLock()
+        self._eval_sem = threading.Semaphore(max(1, self.config.max_eval_workers))
+        self.portfolio = PortfolioEvolutionScheduler(
+            width=max(1, self.config.max_llm_workers),
+            batch_size=max(4, self.config.batch_size, self.config.max_llm_workers),
+            default_effort=self.config.effort,
+        )
         self.out_dir = Path(self.config.out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -392,6 +399,16 @@ class EpistemicEvolution:
             and self._evo_journal_path.exists()
             and self.ed.journal_path.exists()
         )
+        checkpoint = {}
+        if resuming:
+            checkpoint = json.loads(self._state_path.read_text(encoding="utf-8"))
+            # The atomically replaced checkpoint commits the same prefix of both
+            # append-only journals. Discard incomplete transactions before parsing.
+            sizes = checkpoint.get("journal_bytes", {})
+            for path in (self.ed.journal_path, self._evo_journal_path):
+                if path.name in sizes and path.stat().st_size > sizes[path.name]:
+                    with path.open("r+b") as fh:
+                        fh.truncate(sizes[path.name])
         self.ed.initialize(resume=resuming)
         self.seed_cids: set[str] = {c.cid for c in self.ed.log.candidates if c.round_idx == 0}
 
@@ -406,34 +423,52 @@ class EpistemicEvolution:
                 adapter, self.ed.log.candidates, seed=self.config.seed
             )
 
+        self._initial_records = int(checkpoint.get("initial_records", len(self.se.records)))
+        self._uncounted_records = int(
+            checkpoint.get("uncounted_records", len(self.se.records) - len(self.se.results))
+        )
         if resuming:
             self.se.records.clear()
-            self.evo = SpecEvolve(
-                self.se,
-                batch_size=self.config.batch_size,
-                auto_ast_niches=True,
-                journal_path=self._evo_journal_path,
-                resume=True,
-                seed=self.config.seed,
-            )
-            self._load_state()
-            for _, cres in seed_pairs:
+            self.se.results.clear()
+        self.evo = SpecEvolve(
+            self.se,
+            batch_size=self.config.batch_size,
+            auto_ast_niches=True,
+            journal_path=self._evo_journal_path,
+            resume=resuming,
+            seed=self.config.seed,
+        )
+        if resuming:
+            self._load_state(checkpoint)
+            self._restore_ledger(checkpoint)
+        # A worker may claim code before the checkpoint but finish after it.
+        # Rebuild claims from committed candidates, including legacy archives.
+        codes = {rec.code for rec in self.ed.log.candidates}
+        codes.update(rec.code for rec, _ in seed_pairs)
+        codes.update(entry.candidate.payload for entry in self.evo.history)
+        self.portfolio.seen = {self.portfolio.fingerprint(code) for code in codes}
+        for srec, cres in seed_pairs:
+            if cres.is_full_eval:
                 self._update_shard_regime_elites(cres.meta)
+                if not resuming:
+                    self.portfolio.observe_regimes(
+                        self.portfolio.numeric(srec.regime_scores)
+                        or self.portfolio.numeric(cres.meta.get("regime_means"))
+                    )
+        if resuming and not self.portfolio.regime_count:
+            for entry in self.evo.history:
+                if entry.result.is_full_eval:
+                    self.portfolio.observe_regimes(
+                        self.portfolio.numeric(entry.slice_scores)
+                        or self.portfolio.numeric(entry.result.meta.get("regime_means"))
+                    )
+        if resuming:
             self._audit(
                 f"RESUMED EpistemicEvolution cycle={self.cycle_idx} backbone={self.locked_backbone} "
                 f"best={self.best_score():.4f} cpu={self.total_compute_s():.1f}s"
             )
         else:
-            self.evo = SpecEvolve(
-                self.se,
-                batch_size=self.config.batch_size,
-                auto_ast_niches=True,
-                journal_path=self._evo_journal_path,
-                resume=False,
-                seed=self.config.seed,
-            )
             for srec, cres in seed_pairs:
-                self._update_shard_regime_elites(cres.meta)
                 cand = Candidate(
                     payload=srec.code,
                     candidate_id=srec.cid,
@@ -465,8 +500,38 @@ class EpistemicEvolution:
         with self._audit_path.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
 
+    def _restore_ledger(self, checkpoint: dict[str, Any]) -> None:
+        # SpecEval.finish() may have run ahead of the coordinator. Keep the
+        # factory's warmup rows and exactly the evaluations in the archive.
+        if "initial_records" not in checkpoint:
+            return
+        committed = {entry.result.candidate_id for entry in self.evo.history}
+        rows = self.se.records.copy()
+        self.se.records.clear()
+        self.se.results.clear()
+        self.se._first_probe_counts.clear()
+        for i, row in enumerate(rows):
+            if i < self._initial_records or row.candidate_id in committed:
+                self.se.add_record(row, include_in_stats=i >= self._uncounted_records)
+        self.se.cost_estimates.update(checkpoint.get("cost_estimates", {}))
+
+    @staticmethod
+    def _write_json(path: Path, data: dict[str, Any]) -> None:
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
     def _save_state(self) -> None:
+        with self._se_lock:
+            costs = dict(self.se.cost_estimates)
         state = {
+            "journal_bytes": {
+                path.name: path.stat().st_size
+                for path in (self.ed.journal_path, self._evo_journal_path) if path.exists()
+            },
+            "initial_records": self._initial_records,
+            "uncounted_records": self._uncounted_records,
+            "cost_estimates": costs,
             "cycle_idx": self.cycle_idx,
             "ed_round_idx": self.ed_round_idx,
             "evo_cand_seq": self.evo_cand_seq,
@@ -490,17 +555,19 @@ class EpistemicEvolution:
             "crossed_specialist_cids": sorted(self.crossed_specialist_cids),
             "mode_counts": self.mode_counts,
             "mode_history": self.mode_history,
+            "portfolio": self.portfolio.to_state_dict(),
+            "llm_calls": int(self.ed.llm_calls),
+            "total_eval_cpu_s": float(self.ed.total_eval_cpu_s),
+            "total_diagnostic_cpu_s": float(self.ed.total_diagnostic_cpu_s),
         }
-        tmp = self._state_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-        tmp.replace(self._state_path)
+        self._write_json(self._state_path, state)
         (self.out_dir / "theory_latest.md").write_text(
             self.ed.log.current_theory().to_markdown(),
             encoding="utf-8",
         )
 
-    def _load_state(self) -> None:
-        d = json.loads(self._state_path.read_text(encoding="utf-8"))
+    def _load_state(self, d: dict[str, Any]) -> None:
+        self.portfolio.load_state_dict(d.get("portfolio") or {})
         self.cycle_idx = int(d.get("cycle_idx", 0))
         self.ed_round_idx = int(d.get("ed_round_idx", 0))
         self.evo_cand_seq = int(d.get("evo_cand_seq", 0))
@@ -528,6 +595,13 @@ class EpistemicEvolution:
         self.crossed_specialist_cids = {str(x) for x in (d.get("crossed_specialist_cids") or [])}
         self.mode_counts = {str(k): int(v) for k, v in (d.get("mode_counts") or {}).items()}
         self.mode_history = [dict(x) for x in (d.get("mode_history") or []) if isinstance(x, dict)]
+        self.ed.llm_calls = max(self.ed.llm_calls, int(d.get("llm_calls", 0)))
+        self.ed.total_eval_cpu_s = max(
+            self.ed.total_eval_cpu_s, float(d.get("total_eval_cpu_s", 0.0))
+        )
+        self.ed.total_diagnostic_cpu_s = max(
+            self.ed.total_diagnostic_cpu_s, float(d.get("total_diagnostic_cpu_s", 0.0))
+        )
 
     @property
     def archive_records(self) -> dict[str, CandidateRecord]:
@@ -538,12 +612,13 @@ class EpistemicEvolution:
         return self.evo.best_entry
 
     def best_score(self) -> float:
+        scores: list[float] = []
         champ = self.ed.log.champion()
         if champ is not None and champ.score is not None:
-            return float(champ.score)
+            scores.append(float(champ.score))
         if self.evo.best_entry is not None and self.evo.best_entry.score is not None:
-            return float(self.evo.best_entry.score)
-        return 0.0
+            scores.append(float(self.evo.best_entry.score))
+        return max(scores) if scores else 0.0
 
     def champion_regimes(self) -> dict[str, float]:
         champ = self.ed.log.champion()
@@ -557,21 +632,34 @@ class EpistemicEvolution:
     def total_compute_s(self) -> float:
         return float(self.ed.total_cpu_s)
 
-    def budget_exhausted(self) -> bool:
-        if (
-            self.config.eval_cpu_budget_s is not None
-            and self.total_compute_s() >= float(self.config.eval_cpu_budget_s)
-        ):
-            return True
-        if (
-            self.config.max_llm_calls is not None
-            and self.ed.llm_calls >= int(self.config.max_llm_calls)
-        ):
-            return True
-        return (
-            self.config.timeout_s is not None
-            and (time.perf_counter() - self.wall_t0) >= float(self.config.timeout_s)
+    def _progress(self) -> float:
+        limits = (
+            (time.perf_counter() - self.wall_t0, self.config.timeout_s),
+            (self.total_compute_s(), self.config.eval_cpu_budget_s),
+            (self.ed.llm_calls, self.config.max_llm_calls),
+            (self.cycle_idx, self.config.max_cycles),
         )
+        fracs = [0.0]
+        for used, limit in limits:
+            if limit is not None and math.isfinite(limit):
+                fracs.append(used / limit if limit > 0 else 1.0)
+        if self.progress_fn is not None:
+            fracs.append(float(self.progress_fn()))
+        return min(1.0, max(fracs))
+
+    def _budget_stop_reason(self) -> str | None:
+        if self.config.max_llm_calls is not None and self.ed.llm_calls >= self.config.max_llm_calls:
+            return "llm_call_limit_reached"
+        if self.config.timeout_s is not None and time.perf_counter() - self.wall_t0 >= self.config.timeout_s:
+            return "timeout_reached"
+        if self.config.eval_cpu_budget_s is not None and self.total_compute_s() >= self.config.eval_cpu_budget_s:
+            return "cpu_budget_reached"
+        if self.budget_exhausted_fn is not None and self.budget_exhausted_fn():
+            return "external_budget_exhausted"
+        return None
+
+    def budget_exhausted(self) -> bool:
+        return self._budget_stop_reason() is not None
 
     def _update_shard_regime_elites(self, meta: Mapping[str, Any] | None) -> None:
         if not meta:
@@ -588,8 +676,8 @@ class EpistemicEvolution:
                     fv = float(sc)
                 except (TypeError, ValueError):
                     continue
-                if r not in cur or fv > cur[r]:
-                    cur[str(r)] = round(fv, 4)
+                if math.isfinite(fv) and fv > cur.get(str(r), -math.inf):
+                    cur[str(r)] = fv
 
     def _eval_and_sync(
         self,
@@ -608,7 +696,6 @@ class EpistemicEvolution:
         predicted_regime_effects: dict[str, str] | None = None,
         extra_meta: dict[str, Any] | None = None,
     ) -> tuple[EliteEntry, CandidateRecord, bool]:
-        prev_best = self.best_score()
         shard_elites = (
             self.shard_regime_elites if (specialist_gated and self.shard_regime_elites) else None
         )
@@ -627,11 +714,53 @@ class EpistemicEvolution:
             meta=extra_meta,
         )
         wall_dt = time.perf_counter() - t0
+        # A calibration or Crucible candidate can become a portfolio parent.
+        self.portfolio.claim(code)
+        if res.is_full_eval:
+            self.portfolio.observe_regimes(self.portfolio.numeric(res.meta.get("regime_means")))
+        return self._record_evaluation(
+            res,
+            wall_dt,
+            code=code,
+            role=role,
+            hypothesis=hypothesis,
+            parent_cid=parent_cid,
+            round_idx=round_idx,
+            generation=self.cycle_idx,
+            specialist_gated=specialist_gated,
+            niche_target=niche_target,
+            laws_used=laws_used,
+            predicted_overall_delta=predicted_overall_delta,
+            predicted_regime_effects=predicted_regime_effects,
+            extra_meta=extra_meta,
+        )
+
+    def _record_evaluation(
+        self,
+        res: CascadeResult,
+        wall_dt: float,
+        *,
+        code: str,
+        role: str,
+        hypothesis: str,
+        parent_cid: str | None,
+        round_idx: int,
+        generation: int,
+        specialist_gated: bool = False,
+        niche_target: str | None = None,
+        laws_used: list[str] | None = None,
+        predicted_overall_delta: float | None = None,
+        predicted_regime_effects: dict[str, str] | None = None,
+        extra_meta: dict[str, Any] | None = None,
+    ) -> tuple[EliteEntry, CandidateRecord, bool]:
+        """Commit a completed cascade to both archives and charge its compute once."""
+        cid = res.candidate_id
+        prev_best = self.best_score()
         if res.meta.get("specialist_rescued"):
             self.n_specialist_rescues += 1
         if specialist_gated and res.exited_early:
             self.n_crucible_early_exits += 1
-        if not res.invalid and not res.exited_early and res.score is not None:
+        if res.is_full_eval:
             self._update_shard_regime_elites(res.meta)
 
         cpu_s = float(res.meta.get("eval_cpu_s") or wall_dt)
@@ -649,16 +778,18 @@ class EpistemicEvolution:
             hypothesis=hypothesis,
             meta={**extra, "role": role, "parent_cid": parent_cid},
         )
-        entry = self.evo.tell(
-            cand,
-            res,
-            role=role,
-            generation=self.cycle_idx,
-            item_scores=item_scores or None,
-            slice_scores=reg_means or None,
-            failure_traces=fail_traces or None,
-            niche_target=niche_target,
-        )
+        # tell() also snapshots the shared SpecEval ledger.
+        with self._se_lock:
+            entry = self.evo.tell(
+                cand,
+                res,
+                role=role,
+                generation=generation,
+                item_scores=item_scores or None,
+                slice_scores=reg_means or None,
+                failure_traces=fail_traces or None,
+                niche_target=niche_target,
+            )
 
         rec = CandidateRecord(
             cid=cid,
@@ -1076,10 +1207,15 @@ class EpistemicEvolution:
             )
             eval_recs.append(rec)
 
+        return self._evo_batch_result(eval_recs, crossover_only=crossover_only)
+
+    def _evo_batch_result(
+        self, eval_recs: list[CandidateRecord], *, crossover_only: bool
+    ) -> dict[str, Any]:
         if not crossover_only and eval_recs:
             self.evo_batches_since_theory += 1
             if (
-                self.evo_batches_since_theory >= self.config.evo_passive_theory_every
+                0 < self.config.evo_passive_theory_every <= self.evo_batches_since_theory
                 and not self.budget_exhausted()
             ):
                 self.evo_batches_since_theory = 0
@@ -1100,6 +1236,145 @@ class EpistemicEvolution:
             "paradigm_switched": False,
             "theory_v": self.ed.log.current_theory().version,
         }
+
+    def _portfolio_trial(
+        self,
+        proposal: PortfolioProposal,
+        theory: str,
+        rescue: dict[str, dict[str, float]] | None,
+    ) -> _Trial:
+        """Worker path. Only code claims, model accounting and SpecEval are shared."""
+        prompt = f"{theory}\n\n{proposal.prompt}" if theory else proposal.prompt
+        try:
+            text = self.ed._call_llm(prompt, self.adapter.domain_system_prompt, effort=proposal.effort)
+        except ReplyCutOff:
+            return _Trial(error="Response truncated; provide shorter complete code.")
+
+        code = self.adapter.extract_candidate_code(text)
+        if not code or not code.strip():
+            return _Trial(error="Missing a complete fenced Python candidate.")
+        error = self.adapter.validate_candidate_code(code)
+        if error:
+            return _Trial(error=str(error)[:300])
+        if not self.portfolio.claim(code):
+            return _Trial()
+
+        with self._eval_sem:
+            start = time.perf_counter()
+            result = evaluate_via_speceval(
+                self.se,
+                code,
+                candidate_id=f"steady_trial_{proposal.serial}",
+                specialist_shard_elites=rescue,
+                specialist_rescue_margin=self.config.specialist_rescue_margin,
+                se_lock=self._se_lock,
+            )
+            return _Trial(code, result, time.perf_counter() - start)
+
+    def _ingest_trial(self, proposal: PortfolioProposal, trial: _Trial) -> CandidateRecord | None:
+        """Only the coordinator updates the archive, journals, and arm statistics."""
+        with self._state_lock:
+            rec = None
+            if trial.result is not None:
+                ctx = proposal.context
+                self.evo_cand_seq += 1
+                if ctx.role == "crossover":
+                    self.n_archive_crossovers += 1
+                _, rec, _ = self._record_evaluation(
+                    trial.result,
+                    trial.wall_s,
+                    code=trial.code,
+                    role=ctx.role,
+                    hypothesis=f"evo_{ctx.role}_c{ctx.generation}",
+                    parent_cid=ctx.parents[0].candidate.candidate_id if ctx.parents else None,
+                    round_idx=max(1, self.ed_round_idx),
+                    generation=ctx.generation,
+                    niche_target=ctx.niche_target,
+                )
+            self.portfolio.ingest(proposal.serial, trial.result, error=trial.error)
+            return rec
+
+    def _run_steady_state_evolution(self, cycles: int) -> tuple[dict[str, Any], str | None]:
+        """Refill each free slot immediately. Cycle boundaries only commit completed work."""
+        scheduler = self.portfolio
+        batch = self.config.batch_size
+        target = scheduler.completed + cycles * batch
+        pending: dict[Future[_Trial], PortfolioProposal] = {}
+        records: list[CandidateRecord] = []
+        best_before, cpu_before = self.best_score(), self.total_compute_s()
+        last = self._cycle_result("evo_batch", 0, 0)
+        stopped: str | None = None
+        misses = 0
+        # An evaluation-only budget cannot stop a stream of invalid or duplicate
+        # responses. Allow at least the entire opening wave before draining it.
+        unbounded_calls = self.budget_exhausted_fn is None and all(
+            limit is None or not math.isfinite(limit)
+            for limit in (self.config.max_llm_calls, self.config.timeout_s)
+        )
+        miss_limit = max(len(scheduler.arm_trials), scheduler.batch) if unbounded_calls else math.inf
+
+        with ThreadPoolExecutor(max_workers=scheduler.width) as pool:
+            while True:
+                while (
+                    stopped is None
+                    and misses < miss_limit
+                    and len(pending) < scheduler.width
+                    and scheduler.completed + len(pending) < target
+                ):
+                    stopped = self._budget_stop_reason()
+                    if stopped is not None:
+                        break
+                    # ask() reads live SpecEval diversity statistics.
+                    with self._se_lock:
+                        contexts = self.evo.ask(
+                            batch_size=scheduler.batch, generation=1 + scheduler.sequence // scheduler.batch
+                        )
+                    proposal = scheduler.ask(contexts, self._progress())
+                    theory = self._concise_theory_header(hide_champion=proposal.context.hide_champion)
+                    elites = self.shard_regime_elites.get("shard_1")
+                    rescue = {"shard_1": dict(elites)} if proposal.rescue and elites else None
+                    pending[pool.submit(self._portfolio_trial, proposal, theory, rescue)] = proposal
+
+                if not pending:
+                    if misses >= miss_limit:
+                        stopped = "no_evaluable_candidates"
+                    break
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    proposal = pending.pop(future)
+                    try:
+                        trial = future.result()
+                    except RuntimeError as exc:
+                        if "llm call limit" not in str(exc).lower():
+                            raise
+                        scheduler.release(proposal.serial)
+                        stopped = "llm_call_limit_reached"
+                        continue
+
+                    rec = self._ingest_trial(proposal, trial)
+                    if rec is None:
+                        misses += 1
+                        continue
+                    misses = 0
+                    records.append(rec)
+                    if len(records) == batch:
+                        last = self._commit_evo_cycle(records, best_before, cpu_before)
+                        records = []
+                        best_before, cpu_before = self.best_score(), self.total_compute_s()
+
+        if records:
+            last = self._commit_evo_cycle(records, best_before, cpu_before)
+        elif stopped is not None:
+            # Failures and duplicates consume calls even if no evaluation completed.
+            self._save_state()
+        return last, stopped
+
+    def _commit_evo_cycle(
+        self, records: list[CandidateRecord], best_before: float, cpu_before: float
+    ) -> dict[str, Any]:
+        self.cycle_idx += 1
+        result = self._evo_batch_result(records, crossover_only=False)
+        return self._finish_cycle(result, best_before, cpu_before)
 
     def classify_domain_backbone(self) -> dict[str, Any]:
         """Run one upfront Cycle-0 LLM call to pick ``deductive`` vs. ``evolutionary``.
@@ -1141,8 +1416,8 @@ class EpistemicEvolution:
         prompt = (
             "=== CYCLE-0 SEARCH BACKBONE CLASSIFICATION ===\n\n"
             "Choose ONE search backbone for this optimization problem before running evaluations:\n\n"
-            "1. `evolutionary` (full-speed parallel SpecEvolve batches + SpecEval conformal early exit + "
-            "archive crossover + sparse <10%-capped stall Crucibles):\n"
+            "1. `evolutionary` (asynchronous steady-state portfolio search with SpecEvolve archive "
+            "crossover, specialist exploration, and SpecEval conformal early exit):\n"
             "   Choose `evolutionary` when ANY of these hold:\n"
             "   - Diagnostic scripts pay fixed per-variant compilation, JIT, GPU kernel build, container startup, "
             "or model-training overhead (fixed overhead is paid on every diagnostic variant even when testing only "
@@ -1153,7 +1428,7 @@ class EpistemicEvolution:
             "noisy and poorly predict full-benchmark breakthroughs, so parallel evolutionary search + archive "
             "diversity beats serial hypothesis-testing.\n"
             "   - Total run limits are tight (`total_run_max_llm_calls <= 40` or `total_run_wall_timeout <= 300s`), "
-            "favoring parallel 1-call-per-candidate batches over serial 6-8-call deductive rounds.\n\n"
+            "favoring parallel single-call proposals over serial 6-8-call deductive rounds.\n\n"
             "2. `deductive` (full EmpiricalDeductionEngine with 2-stage parallel diagnostic prototypes, "
             "cumulative Two-Layer Working Theory, paired-screen skipping, Crucible paradigm switches + "
             "SpecEval specialist-preserving early exit + archive crossover):\n"
@@ -1250,11 +1525,10 @@ class EpistemicEvolution:
 
     def run_cycle(self) -> dict[str, Any]:
         """Run one cycle of Epistemic Evolution and persist crash-safe state."""
-        self.cycle_idx += 1
-        best_before = self.best_score()
-        cpu_before = self.total_compute_s()
-        last_mode = self.mode_history[-1].get("mode") if self.mode_history else None
+        result, _ = self._advance(continuous=False)
+        return result
 
+    def _advance(self, *, continuous: bool) -> tuple[dict[str, Any], str | None]:
         if (
             self.locked_backbone is None
             and self.cycle0_backbone is None
@@ -1263,6 +1537,27 @@ class EpistemicEvolution:
             self.classify_domain_backbone()
 
         self._maybe_lock_backbone()
+
+        if self.locked_backbone == "evolutionary":
+            stall_limit = self.config.evo_stall_crucible_evals
+            budget_s = float(self.config.eval_cpu_budget_s or 480.0)
+            diag_cap_ok = self.ed.total_diagnostic_cpu_s < self.config.evo_max_diag_budget_share * budget_s
+            can_stall_crucible = (
+                stall_limit > 0
+                and self.evals_since_global_best >= stall_limit
+                and self.cycle_idx + 1 - self.last_evo_crucible_cycle >= self.config.evo_crucible_cooldown_cycles
+                and diag_cap_ok
+            )
+            if not can_stall_crucible:
+                cycles = max(0, self.config.max_cycles - self.cycle_idx)
+                if not continuous or stall_limit > 0:
+                    cycles = min(1, cycles)
+                return self._run_steady_state_evolution(cycles)
+
+        self.cycle_idx += 1
+        best_before = self.best_score()
+        cpu_before = self.total_compute_s()
+        last_mode = self.mode_history[-1].get("mode") if self.mode_history else None
 
         if self.locked_backbone is None:
             if self.cal_diag_s is None:
@@ -1290,32 +1585,18 @@ class EpistemicEvolution:
             else:
                 res = self._run_full_ed_round()
         else:
-            spec = self._best_uncrossed_specialist(allow_seeds=False)
-            budget_s = float(self.config.eval_cpu_budget_s or 480.0)
-            diag_cap_ok = self.ed.total_diagnostic_cpu_s < self.config.evo_max_diag_budget_share * budget_s
-            can_stall_crucible = (
-                self.evals_since_global_best >= self.config.evo_stall_crucible_evals
-                and (self.cycle_idx - self.last_evo_crucible_cycle) >= self.config.evo_crucible_cooldown_cycles
-                and diag_cap_ok
+            self.last_evo_crucible_cycle = self.cycle_idx
+            res = self._run_full_ed_round(
+                force_crucible=True,
+                crucible_reason_override=(
+                    f"evo_backbone_stall({self.evals_since_global_best} evals, "
+                    f"diag_s={self.ed.total_diagnostic_cpu_s:.1f}s)"
+                ),
+                diag_cap=2,
             )
-            if spec is not None and last_mode != "evo_crossover":
-                gap, reg, cid = spec
-                self.crossed_specialist_cids.add(cid)
-                res = self._run_evo_batch(crossover_only=True)
-                res["reason"] = f"evo_specialist_fusion({cid} +{gap:.2f} on {reg})"
-            elif can_stall_crucible:
-                self.last_evo_crucible_cycle = self.cycle_idx
-                res = self._run_full_ed_round(
-                    force_crucible=True,
-                    crucible_reason_override=(
-                        f"evo_backbone_stall({self.evals_since_global_best} evals, "
-                        f"diag_s={self.ed.total_diagnostic_cpu_s:.1f}s)"
-                    ),
-                    diag_cap=2,
-                )
-            else:
-                res = self._run_evo_batch(crossover_only=False)
+        return self._finish_cycle(res, best_before, cpu_before), None
 
+    def _finish_cycle(self, res: dict[str, Any], best_before: float, cpu_before: float) -> dict[str, Any]:
         mode = str(res["mode"])
         self.mode_counts[mode] = self.mode_counts.get(mode, 0) + 1
         best_after = self.best_score()
@@ -1340,6 +1621,16 @@ class EpistemicEvolution:
                 "reason": str(res["reason"])[:180],
             }
         )
+        if mode in ("evo_batch", "evo_crossover"):
+            # The deduction journal rolls back everything past its last round_done.
+            self.ed._append_journal(
+                "round_done",
+                {
+                    "round": self.ed_round_idx,
+                    "llm_calls": self.ed.llm_calls,
+                    "pending_paradigm_switch": self.ed._pending_paradigm_switch,
+                },
+            )
         self._save_state()
 
         ev_bits = ", ".join(
@@ -1359,13 +1650,16 @@ class EpistemicEvolution:
         )
         if self.on_cycle_end is not None:
             self.on_cycle_end()
+        return self._cycle_result(mode, res["n_diags"], len(eval_recs))
+
+    def _cycle_result(self, mode: str, n_diags: int, n_evals: int) -> dict[str, Any]:
         return {
             "cycle_idx": self.cycle_idx,
             "backbone": self.locked_backbone,
             "mode": mode,
-            "n_diags": res["n_diags"],
-            "n_evals": len(eval_recs),
-            "best_score": best_after,
+            "n_diags": n_diags,
+            "n_evals": n_evals,
+            "best_score": self.best_score(),
             "total_cpu_s": self.total_compute_s(),
         }
 
@@ -1373,22 +1667,15 @@ class EpistemicEvolution:
         """Run Epistemic Evolution until ``max_cycles`` or compute/call/time limits."""
         stopped_reason = "completed_cycles"
         while self.cycle_idx < self.config.max_cycles:
-            if self.budget_exhausted():
-                if (
-                    self.config.max_llm_calls is not None
-                    and self.ed.llm_calls >= int(self.config.max_llm_calls)
-                ):
-                    stopped_reason = "llm_call_limit_reached"
-                elif (
-                    self.config.timeout_s is not None
-                    and (time.perf_counter() - self.wall_t0) >= float(self.config.timeout_s)
-                ):
-                    stopped_reason = "timeout_reached"
-                else:
-                    stopped_reason = "cpu_budget_reached"
+            reason = self._budget_stop_reason()
+            if reason is not None:
+                stopped_reason = reason
                 break
             try:
-                self.run_cycle()
+                _, reason = self._advance(continuous=True)
+                if reason is not None:
+                    stopped_reason = reason
+                    break
             except ReplyCutOff as exc:
                 self._audit(f"cycle {self.cycle_idx}: ReplyCutOff ({exc}); continuing")
             except RuntimeError as exc:
@@ -1400,7 +1687,7 @@ class EpistemicEvolution:
                 raise
 
         summary = self.build_summary(stopped_reason=stopped_reason)
-        (self.out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        self._write_json(self.out_dir / "summary.json", summary)
         (self.out_dir / "theory_final.md").write_text(
             self.ed.log.current_theory().to_markdown(),
             encoding="utf-8",
@@ -1408,6 +1695,10 @@ class EpistemicEvolution:
         return summary
 
     def build_summary(self, *, stopped_reason: str = "in_progress") -> dict[str, Any]:
+        with self._state_lock, self._se_lock:
+            return self._build_summary(stopped_reason)
+
+    def _build_summary(self, stopped_reason: str) -> dict[str, Any]:
         evo_res = self.evo.summary(stopped_reason=stopped_reason)
         champ = self.ed.log.champion()
         evolved = [c for c in self.ed.log.candidates if c.round_idx > 0]

@@ -29,6 +29,7 @@ from .features import (
     format_trajectory_digest,
 )
 from .policy import AdaptiveVOIPolicy, AlwaysFullPolicy, CascadePolicy, FixedCascadePolicy, ThresholdSpec
+from .portfolio import PortfolioEvolutionScheduler
 from .replay import ReplayItem, ReplayReport, compare_policies, replay_archive
 from .sharding import AdaptiveShardSplitter, ItemStat
 from .types import CascadeResult, EvaluationRecord, Probe, ProbeOutput, ProbeState, StepAction, StepTrace
@@ -58,6 +59,7 @@ __all__ = [
     "FixedCascadePolicy",
     "Hypothesis",
     "ItemStat",
+    "PortfolioEvolutionScheduler",
     "PredictionInterval",
     "Probe",
     "ProbeOutput",
@@ -83,4 +85,4 @@ __all__ = [
     "replay_archive",
 ]
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"

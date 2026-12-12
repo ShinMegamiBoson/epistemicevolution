@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from dataclasses import fields
+import threading
+import time
+from dataclasses import fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -21,8 +23,10 @@ from epistemicevolution import (
     EpistemicEvolution,
     EvaluationRecord,
     ExperimentLog,
+    PortfolioEvolutionScheduler,
     Probe,
     ProbeOutput,
+    ReplyCutOff,
     SpecEval,
     ThresholdSpec,
     build_fallback_speceval,
@@ -399,7 +403,12 @@ def test_public_exports_and_alias():
         is speceval.EmpiricalDeductionEngine
     )
     assert epistemicevolution.evaluate_via_speceval is specevolve.evaluate_via_speceval is speceval.evaluate_via_speceval
-    assert epistemicevolution.__version__ == specevolve.__version__ == speceval.__version__ == "0.12.0"
+    assert (
+        epistemicevolution.PortfolioEvolutionScheduler
+        is specevolve.PortfolioEvolutionScheduler
+        is speceval.PortfolioEvolutionScheduler
+    )
+    assert epistemicevolution.__version__ == specevolve.__version__ == speceval.__version__ == "0.13.0"
     for forbidden in ("SpendGuard", "make_anthropic_llm_fn", "DEFAULT_PRICING", "DEFAULT_MODEL"):
         assert not hasattr(epistemicevolution, forbidden)
         assert not hasattr(specevolve, forbidden)
@@ -597,6 +606,7 @@ def test_specialist_gated_cascade_prunes_duds_and_rescues_specialists():
             }
         ),
         candidate_id="cruc_spec",
+        se_lock=threading.Lock(),
         force_full_eval=True,
         specialist_shard_elites=elites,
     )
@@ -804,3 +814,409 @@ def test_cycle0_prompt_reports_total_limits_and_starter_eval_time(tmp_path: Path
     assert "total_run_max_llm_calls=30" in p
     assert "total_run_wall_timeout=180s" in p
     assert "$" not in p
+
+
+def test_evolutionary_resume_preserves_llm_calls_and_cpu_budget(tmp_path: Path):
+    """Preemption/restart on evolutionary backbone preserves llm_calls, eval CPU, and best_score."""
+    adapter = _ToyTwoRegimeAdapter(diag_s=3.5, eval_s=12.0)
+    llm = _make_mock_llm(first_build_invalid=False)
+    out_dir = tmp_path / "evo_resume"
+
+    eng1 = EpistemicEvolution(
+        adapter,
+        llm,
+        EpistemicConfig(
+            max_cycles=2,
+            batch_size=4,
+            eval_cpu_budget_s=600.0,
+            max_llm_calls=50,
+            parallel_diagnostics=False,
+            max_llm_workers=1,
+            backbone_mode="evolutionary",
+            out_dir=out_dir,
+        ),
+        resume=False,
+    )
+    sum1 = eng1.run()
+    assert sum1["llm_calls"] > 0
+    assert sum1["total_eval_cpu_s"] > 0.0
+
+    eng2 = EpistemicEvolution(
+        adapter,
+        llm,
+        EpistemicConfig(
+            max_cycles=3,
+            batch_size=4,
+            eval_cpu_budget_s=600.0,
+            max_llm_calls=sum1["llm_calls"],
+            parallel_diagnostics=False,
+            max_llm_workers=1,
+            backbone_mode="evolutionary",
+            out_dir=out_dir,
+        ),
+        resume=True,
+    )
+    assert eng2.ed.llm_calls == sum1["llm_calls"]
+    assert eng2.ed.total_eval_cpu_s == pytest.approx(sum1["total_eval_cpu_s"], rel=1e-4)
+    assert eng2.best_score() >= sum1["best_dev"] - 1e-6
+    sum2 = eng2.run()
+    assert sum2["stopped_reason"] == "llm_call_limit_reached"
+    assert sum2["cycles_completed"] == 2
+
+
+def test_portfolio_broad_vs_specialist_ucb_credit_and_ast_dedup(tmp_path: Path):
+    adapter = _ToyTwoRegimeAdapter()
+    seed = adapter.seed_candidates()[0].code
+    proposals = iter([seed + "# equivalent", "def solve(regime, idx):\n    return 95"])
+    engine = EpistemicEvolution(
+        adapter,
+        lambda *_: f"```python\n{next(proposals)}\n```",
+        EpistemicConfig(backbone_mode="evolutionary", batch_size=1, max_cycles=1, out_dir=tmp_path),
+    )
+    scheduler = engine.portfolio
+    assert not scheduler.claim(seed.replace("    return", "  return") + "# unchanged")
+    assert len(scheduler.fingerprint(seed)) == 64
+    summary = engine.run()
+    assert summary["llm_calls"] == 2
+    assert summary["n_evaluated"] == len(engine.se.results) == 1
+    assert scheduler.arm_trials == [1, 1, 0, 0, 0]
+
+    scheduler = PortfolioEvolutionScheduler(width=1, batch_size=4)
+    scheduler.observe_regimes(dict.fromkeys("abcd", 10))
+    assert scheduler.regime_scale("a") == pytest.approx(0.2)
+    broad = dict.fromkeys("abcd", 11)
+    spike = {"a": 1000, "b": 1, "c": 1, "d": 1}
+    reward, productive = scheduler.credit(broad, "a")
+    narrow, single = scheduler.credit(spike, "a")
+    assert productive and not single
+    assert reward == 1.0
+    assert narrow == pytest.approx(0.39)
+    assert reward > narrow
+
+    contexts = engine.evo.ask()
+    template = engine.evo.best_entry.result
+    first = scheduler.ask(contexts, 0.1)
+    scheduler.stale = 5
+    scheduler.ingest(first.serial, replace(template, meta={"regime_means": broad}))
+    assert scheduler.stale == 4
+    second = scheduler.ask(contexts, 0.1)
+    scheduler.ingest(second.serial, replace(template, meta={"regime_means": spike}))
+    assert scheduler.stale == 5
+    third = scheduler.ask(contexts, 0.1)
+    scheduler.ingest(third.serial, replace(template, exited_early=True, score=None, meta={}))
+    assert scheduler.arm_reward[third.arm] == pytest.approx(0.035)
+
+
+def test_portfolio_pending_repulsion_effort_hedging_and_rescue_cutoff(tmp_path: Path):
+    engine = EpistemicEvolution(_ToyTwoRegimeAdapter(), _make_mock_llm(), EpistemicConfig(out_dir=tmp_path))
+    contexts = engine.evo.ask()
+    leader = next(ctx for ctx in contexts if ctx.role == "exploit")
+    explore = next(ctx for ctx in contexts if ctx.role == "explore")
+    scheduler = PortfolioEvolutionScheduler(width=4, batch_size=4, default_effort="high")
+    for value in (10, 12):
+        scheduler.observe_regimes(dict.fromkeys("abcd", value))
+    first = scheduler.ask([leader], 0.0)
+    assert first.effort == "low" and first.focus is None and not first.rescue
+    second = scheduler.ask([leader], 0.2)
+    assert second.effort == "high" and second.rescue
+    assert scheduler.choose_focus(second.serial, second.arm) != second.focus
+    third = scheduler.ask([leader], 0.839)
+    fourth = scheduler.ask([leader], 0.84)
+    fifth = scheduler.ask([explore], 0.839)
+    assert third.rescue and not fourth.rescue and fifth.rescue
+    assert "CHAMPION-HIDDEN EXPLORE" in fifth.prompt
+    opening = [first, second, third, fourth, fifth]
+    assert [p.arm for p in opening] == list(range(5))
+    assert len({p.focus for p in opening[1:]}) == 4
+    assert scheduler.arm_pending == [1] * 5
+    assert scheduler.parent_pending[scheduler.parent_key(leader)] == 4
+    sixth = scheduler.ask([leader], 0.3)
+    assert sixth.arm == 0 and sixth.effort == "low"
+    assert scheduler.choose_arm(7, 0.3, False) != sixth.arm
+    endgame = scheduler.ask([explore], 0.88)
+    assert endgame.effort == "low" and not endgame.rescue
+    for serial in list(scheduler.inflight):
+        scheduler.ingest(serial)
+    assert not any(scheduler.arm_pending)
+    assert not any(scheduler.parent_pending.values())
+    assert not any(scheduler.focus_pending.values())
+
+    # Opening coverage is a one-time exception. Later exploitation slots keep the leader.
+    scheduler = PortfolioEvolutionScheduler(width=1, batch_size=4)
+    assert scheduler.choose_context([leader, explore], 4, 0.5) == 1
+    assert scheduler.choose_context([leader, explore], 8, 0.5) == 0
+
+
+def test_steady_state_async_overlap_no_batch_barrier_and_eval_serialization(tmp_path: Path):
+    adapter = _ToyTwoRegimeAdapter(eval_s=2.0)
+    se, seeds = build_fallback_speceval(adapter, adapter.seed_candidates())
+    original = se.probes["full_eval"].fn
+    lock = threading.Lock()
+    opening = threading.Barrier(4, timeout=5)
+    committed = threading.Event()
+    events = []
+    calls = llms = evals = peak_llms = peak_evals = 0
+
+    def llm(prompt, system, effort):
+        nonlocal calls, llms, peak_llms
+        with lock:
+            calls += 1
+            index = calls
+            llms += 1
+            peak_llms = max(peak_llms, llms)
+        if index <= 4:
+            opening.wait()
+        if index == 1:
+            # The first cycle must be committed while this sibling is still running.
+            assert committed.wait(5), "waiting for the entire opening batch blocked the fifth proposal"
+        with lock:
+            llms -= 1
+        return f"```python\ndef solve(regime, idx):\n    return {80 + index}\n```"
+
+    def probe(code, state):
+        nonlocal evals, peak_evals
+        with lock:
+            evals += 1
+            peak_evals = max(peak_evals, evals)
+        time.sleep(0.005)
+        result = original(code, state)
+        with lock:
+            evals -= 1
+        return result
+
+    def on_cycle_end():
+        state = json.loads((tmp_path / "epistemic_state.json").read_text())
+        events.append((state["cycle_idx"], state["portfolio"]["completed"]))
+        committed.set()
+
+    se.probes["full_eval"].fn = probe
+    engine = EpistemicEvolution(
+        adapter,
+        llm,
+        EpistemicConfig(
+            backbone_mode="evolutionary", max_cycles=2, batch_size=4, max_llm_workers=4,
+            max_eval_workers=1, out_dir=tmp_path,
+        ),
+        speceval_factory=lambda: (se, seeds),
+        on_cycle_end=on_cycle_end,
+    )
+    summary = engine.run()
+    assert peak_llms >= 3 and peak_evals == 1
+    assert events == [(1, 4), (2, 8)]
+    assert summary["mode_counts"] == {"evo_batch": 2}
+    assert summary["cycles_completed"] == 2
+    assert summary["n_evaluated"] == calls == 8
+    assert summary["total_eval_cpu_s"] == 16
+    assert summary["n_diagnostics"] == 0 and summary["ed_rounds_completed"] == 0
+    assert summary["stopped_reason"] == "completed_cycles"
+    assert not engine.portfolio.inflight
+
+
+def test_portfolio_state_persists_across_resume(tmp_path: Path):
+    adapter = _ToyTwoRegimeAdapter()
+    llm = _make_mock_llm()
+    config = EpistemicConfig(backbone_mode="evolutionary", max_cycles=1, max_llm_workers=1, out_dir=tmp_path)
+    first = EpistemicEvolution(adapter, llm, config, resume=False)
+    assert first.run_cycle()["n_evals"] == 4
+    state = first.portfolio.to_state_dict()
+    assert state["sequence"] == sum(state["arm_trials"]) == 4
+    assert sum(state["arm_reward"]) > 0
+    assert len(state["seen"]) == 6
+    assert json.loads(json.dumps(state, allow_nan=False)) == state
+
+    resumed = EpistemicEvolution(adapter, llm, replace(config, max_cycles=2), resume=True)
+    assert resumed.portfolio.to_state_dict() == state
+    assert resumed.archive_records.keys() == first.archive_records.keys()
+    assert resumed.best_score() == first.best_score()
+    assert all(not resumed.portfolio.claim(rec.code + "\n# same") for rec in first.archive_records.values())
+    assert resumed.run()["n_evaluated"] == 8
+    assert resumed.portfolio.sequence == 8
+    assert resumed.portfolio.arm_trials[4] >= 1
+
+    # A pre-portfolio checkpoint can still recover the archive's code and slice evidence.
+    path = tmp_path / "epistemic_state.json"
+    legacy = json.loads(path.read_text())
+    legacy.pop("portfolio")
+    path.write_text(json.dumps(legacy))
+    restored = EpistemicEvolution(adapter, llm, config, resume=True)
+    assert restored.portfolio.seen == resumed.portfolio.seen
+    assert restored.portfolio.regime_best == resumed.portfolio.regime_best
+
+
+def test_portfolio_errors_do_not_retry_or_count_as_evaluations(tmp_path: Path):
+    prompts = []
+
+    def llm(prompt, system, effort):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            raise ReplyCutOff("too long")
+        if len(prompts) == 2:
+            return "```python\npass\n```"
+        if len(prompts) == 3:
+            return "```python\ndef solve(regime, idx):\n    return 91\n```"
+        raise RuntimeError("LLM call limit reached")
+
+    config = EpistemicConfig(backbone_mode="evolutionary", max_llm_workers=1, out_dir=tmp_path)
+    engine = EpistemicEvolution(_ToyTwoRegimeAdapter(), llm, config)
+    summary = engine.run()
+    assert summary["stopped_reason"] == "llm_call_limit_reached"
+    assert summary["llm_calls"] == 4
+    assert summary["cycles_completed"] == summary["n_evaluated"] == 1
+    assert all(f"Independent proposal {i}." in prompt for i, prompt in enumerate(prompts, 1))
+    assert "Response truncated" in prompts[1] and "missing def solve" in prompts[2]
+    assert not engine.portfolio.inflight
+    resumed = EpistemicEvolution(_ToyTwoRegimeAdapter(), llm, config, resume=True)
+    assert resumed.portfolio.errors == engine.portfolio.errors
+    assert resumed.ed.llm_calls == 4
+    assert len(resumed.archive_records) == 3
+
+
+def test_portfolio_external_limits_and_partial_commit(tmp_path: Path):
+    efforts = []
+    llm = _make_mock_llm()
+
+    def capture(prompt, system, effort):
+        efforts.append(effort)
+        return llm(prompt, system, effort)
+
+    config = EpistemicConfig(
+        backbone_mode="evolutionary", max_cycles=10, max_llm_workers=1, max_llm_calls=20,
+        eval_cpu_budget_s=100, out_dir=tmp_path,
+    )
+    engine = EpistemicEvolution(
+        _ToyTwoRegimeAdapter(eval_s=2), capture, config, progress_fn=lambda: 0.88,
+        budget_exhausted_fn=lambda: len(efforts) >= 2,
+    )
+    summary = engine.run()
+    assert efforts == ["low", "low"]
+    assert summary["stopped_reason"] == "external_budget_exhausted"
+    assert summary["cycles_completed"] == 1
+    assert summary["mode_history"][0]["n_evals"] == 2
+    assert summary["total_eval_cpu_s"] == 4
+    assert engine.budget_exhausted()
+    resumed = EpistemicEvolution(_ToyTwoRegimeAdapter(), llm, config, resume=True)
+    assert resumed._progress() == pytest.approx(0.1)
+    resumed.ed.total_diagnostic_cpu_s = 51
+    assert resumed._progress() == pytest.approx(0.55)
+    resumed.ed.llm_calls = 15
+    assert resumed._progress() == pytest.approx(0.75)
+    resumed.cycle_idx = 9
+    assert resumed._progress() == pytest.approx(0.9)
+    resumed.config.timeout_s = 0.0
+    assert resumed._progress() == 1.0
+
+
+@pytest.mark.parametrize("mode", ["routine", "force", "specialist"])
+def test_evaluation_locks_only_speceval_transitions(mode, monkeypatch):
+    lock = threading.Lock()
+    transitions = []
+
+    def probe(code, state):
+        assert not lock.locked()
+        return {"target": 7.0}
+
+    se = SpecEval([Probe("target", fn=probe, cost_prior=1.0, is_target=True)])
+    for name in ("start", "next_action", "record_probe", "finish"):
+        method = getattr(se, name)
+
+        def checked(*args, method=method, name=name, **kwargs):
+            assert lock.locked()
+            transitions.append(name)
+            return method(*args, **kwargs)
+
+        monkeypatch.setattr(se, name, checked)
+    result = evaluate_via_speceval(
+        se, "pass", candidate_id="locked", se_lock=lock, force_full_eval=mode == "force",
+        specialist_shard_elites={} if mode == "specialist" else None,
+    )
+    assert result.score == 7.0
+    assert transitions[0] == "start" and transitions[-1] == "finish"
+    assert transitions.count("record_probe") == 1
+    assert ("next_action" in transitions) == (mode != "force")
+
+
+def test_parallel_probe_opt_in_and_single_cycle_limit(tmp_path: Path):
+    adapter = _ToyTwoRegimeAdapter()
+    se, seeds = build_fallback_speceval(adapter, adapter.seed_candidates())
+    original = se.probes["full_eval"].fn
+    simultaneous = threading.Barrier(2, timeout=5)
+
+    def probe(code, state):
+        simultaneous.wait()
+        return original(code, state)
+
+    se.probes["full_eval"].fn = probe
+    config = EpistemicConfig(
+        backbone_mode="evolutionary", max_cycles=3, batch_size=2,
+        max_llm_workers=4, max_eval_workers=2, out_dir=tmp_path,
+    )
+    engine = EpistemicEvolution(adapter, _make_mock_llm(), config, speceval_factory=lambda: (se, seeds))
+    assert engine.run_cycle()["n_evals"] == 2
+    assert engine.ed.llm_calls == engine.portfolio.sequence == 2
+    assert engine.cycle_idx == 1
+    assert engine.run()["n_evaluated"] == 6
+    assert engine.cycle_idx == 3
+
+
+def test_preemption_rolls_back_both_journals_and_uncommitted_probes(tmp_path: Path):
+    adapter = _ToyTwoRegimeAdapter(eval_s=3.0)
+    config = EpistemicConfig(backbone_mode="evolutionary", max_llm_workers=1, max_cycles=2, out_dir=tmp_path)
+    calls = 0
+
+    def llm(prompt, system, effort):
+        nonlocal calls
+        calls += 1
+        if calls == 6:
+            raise RuntimeError("interrupted outside a cycle boundary")
+        return f"```python\ndef solve(regime, idx):\n    return {80 + calls}\n```"
+
+    engine = EpistemicEvolution(adapter, llm, config)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        engine.run()
+    assert len(engine.se.results) == 5
+    unfinished = engine.ed.log.candidates[-1]
+    for journal in (engine.ed.journal_path, tmp_path / "specevolve_journal.jsonl"):
+        with journal.open("a") as fh:
+            fh.write('{"kind":')
+
+    resumed = EpistemicEvolution(adapter, llm, config, resume=True)
+    assert resumed.cycle_idx == 1
+    assert len(resumed.archive_records) == len(resumed.evo.history) == 6
+    assert len(resumed.se.results) == resumed.portfolio.completed == 4
+    assert resumed.ed.total_eval_cpu_s == 12
+    assert unfinished.cid not in resumed.archive_records
+    assert resumed.portfolio.fingerprint(unfinished.code) not in resumed.portfolio.seen
+    summary = resumed.run()
+    assert summary["cycles_completed"] == 2
+    assert summary["n_evaluated"] == summary["speceval_stats"]["total_evaluated"] == 8
+    assert len({row.candidate_id for row in resumed.se.records}) == 10
+    assert summary["total_eval_cpu_s"] == 24
+
+
+def test_evolutionary_diagnostic_and_theory_pauses_are_opt_in(tmp_path: Path):
+    adapter = _ToyTwoRegimeAdapter(diag_s=1.0, eval_s=12.0)
+    config = EpistemicConfig(
+        backbone_mode="evolutionary", max_cycles=3, max_llm_workers=1, eval_cpu_budget_s=600,
+        evo_stall_crucible_evals=2, evo_passive_theory_every=1, parallel_diagnostics=False, out_dir=tmp_path,
+    )
+    engine = EpistemicEvolution(adapter, _make_mock_llm(), config)
+    assert engine.run_cycle()["mode"] == "evo_batch"
+    assert engine.ed_round_idx == 1
+    engine.evals_since_global_best = 2
+    assert engine.run_cycle()["mode"] == "ed_crucible"
+    engine.ed.total_diagnostic_cpu_s = 60
+    engine.evals_since_global_best = 2
+    engine.last_evo_crucible_cycle = -10
+    assert engine.run_cycle()["mode"] == "evo_batch"
+
+
+def test_duplicate_only_proposals_do_not_spin_without_a_call_limit(tmp_path: Path):
+    adapter = _ToyTwoRegimeAdapter()
+    code = adapter.seed_candidates()[0].code
+    config = EpistemicConfig(backbone_mode="evolutionary", max_cycles=1, max_llm_workers=1, out_dir=tmp_path)
+    engine = EpistemicEvolution(adapter, lambda *_: f"```python\n{code}\n```", config)
+    summary = engine.run()
+    assert summary["stopped_reason"] == "no_evaluable_candidates"
+    assert summary["cycles_completed"] == summary["n_evaluated"] == 0
+    assert engine.portfolio.arm_trials == [1] * 5
+    assert EpistemicEvolution(adapter, _make_mock_llm(), config).ed.llm_calls == 5

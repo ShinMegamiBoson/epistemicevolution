@@ -598,7 +598,13 @@ def test_specevolve_primary_and_speceval_compat_alias() -> None:
     assert epistemicevolution.SpecEvolve is specevolve.SpecEvolve is speceval.SpecEvolve
     assert epistemicevolution.SpecEval is specevolve.SpecEval is speceval.SpecEval
     assert epistemicevolution.EpistemicEvolution is specevolve.EpistemicEvolution is speceval.EpistemicEvolution
-    assert epistemicevolution.__version__ == specevolve.__version__ == speceval.__version__ == "0.12.0"
+    assert (
+        epistemicevolution.PortfolioEvolutionScheduler
+        is specevolve.PortfolioEvolutionScheduler
+        is speceval.PortfolioEvolutionScheduler
+    )
+    assert epistemicevolution.__version__ == specevolve.__version__ == speceval.__version__ == "0.13.0"
+    assert epistemicevolution.portfolio is specevolve.portfolio is speceval.portfolio
     assert ee_evolve is specevolve_evolve is speceval_evolve
     assert ee_evolve._shingle_jaccard is specevolve_evolve._shingle_jaccard is speceval_evolve._shingle_jaccard
     for name in epistemicevolution.__all__:
