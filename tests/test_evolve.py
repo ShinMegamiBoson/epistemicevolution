@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import math
 import random
+from dataclasses import replace
 
-from speceval import (
+from epistemicevolution import (
     AdaptiveVOIPolicy,
     Candidate,
     Probe,
     ProbeOutput,
     ProposalContext,
+    SkillCard,
+    SkillDeck,
     SpecEval,
     SpecEvolve,
     ThresholdSpec,
+    render_measured_lineage,
 )
 
 
@@ -547,6 +551,111 @@ def test_adaevolve_slice_specialist_islands_local_velocity_and_protected_niche_s
     assert evo_reloaded.slice_elites["beta"].candidate.payload == "spec_beta"
 
 
+def _measured_chain():
+    measurements = {
+        "seed": (8, {"clean": 6, "original": 1}),
+        "edit": (6, {"clean": 7, "defects": 4}),
+        "best": (9, {"clean": 5, "defects": 8}),
+        "trial": (6, {"clean": 5, "defects": 4}),
+    }
+
+    def measure(payload, state):
+        score, slices = measurements[state.candidate_id]
+        return ProbeOutput({"score": score}, cost=1, meta={"slice_scores": slices})
+
+    card = SkillCard("units", "Units", "Values differ", "Check the scale.")
+    seed = SkillDeck("Checks", cards=(card,))
+    edit = replace(seed, cards=(card, replace(card, skill_id="source")))
+    best = replace(seed, cards=(replace(card, guidance="Compare both scales."),))
+    evo = SpecEvolve([Probe("score", fn=measure, is_target=True)], auto_ast_niches=False, max_similarity=None)
+    evo.seed(
+        [
+            Candidate(seed.to_json(), "seed"),
+            Candidate(edit.to_json(), "edit", meta={"parent_id": "seed"}),
+        ]
+    )
+    evo.step(lambda ctx: Candidate(best.to_json(), "best", meta={"parent_cid": "edit"}), batch_size=1)
+    return evo
+
+
+def test_measured_lineage_follows_both_links_and_compares_only_shared_slices():
+    evo = _measured_chain()
+    seed, edit, best = evo.history
+    lineage = render_measured_lineage(best, evo.history)
+    assert lineage.splitlines() == [
+        "  - seed (score=8) -> edit (score=6, delta=-2) | slice deltas: clean=+1 | cards: +source",
+        "  - edit (score=6) -> best (score=9, delta=+3) | slice deltas: clean=-2, defects=+4 | cards: -source ~units",
+    ]
+    assert render_measured_lineage(best, evo.history, max_hops=1) == lineage.splitlines()[-1]
+    assert render_measured_lineage(best, evo.history, max_hops=0) == ""
+    assert render_measured_lineage(seed, evo.history) == ""
+    assert render_measured_lineage(best, [seed]) == ""
+    partial = replace(edit, result=replace(edit.result, exited_early=True, predicted_score=100))
+    assert render_measured_lineage(best, [seed, partial]) == ""
+    seed.candidate.meta["parent_cid"] = "best"
+    assert render_measured_lineage(best, evo.history) == lineage
+
+
+def test_lineage_displays_measured_history_once_and_respects_hidden_parents(monkeypatch):
+    evo = _measured_chain()
+    exploit, explore = evo.ask(batch_size=2)
+    assert exploit.parent_lineages == (render_measured_lineage(evo.history[-1], evo.history),)
+    prompt = exploit.to_prompt_context()
+    heading = "MEASURED ANCESTOR LINEAGE (anti-recency check)"
+    instruction = (
+        "Judge parent edits strictly by measured score and slice deltas above; never assume a later edit "
+        "improved over an earlier checkpoint unless its measured score confirms it."
+    )
+    assert f"{heading}\n{exploit.parent_lineages[0]}\n{instruction}" in prompt
+    assert heading not in replace(exploit, hide_champion=True).to_prompt_context()
+    assert not explore.parent_lineages and heading not in explore.to_prompt_context()
+
+    def broken_diff(self, parent):
+        raise ValueError("malformed card")
+
+    monkeypatch.setattr(SkillDeck, "diff_summary", broken_diff)
+    lineage = render_measured_lineage(evo.history[-1], evo.history)
+    assert "delta=-2" in lineage and "delta=+3" in lineage
+
+
+def test_crossover_shows_shared_hop_once_before_both_branches():
+    evo = _measured_chain()
+    best = evo.history[-1]
+    sibling = Candidate("alternative", "trial", meta={"parent_id": "edit"})
+    (trial,) = evo.step(lambda ctx: sibling, batch_size=1)
+    parents = (best, trial)
+    lineages = tuple(render_measured_lineage(parent, evo.history) for parent in parents)
+    ctx = ProposalContext(2, 0, 1, "crossover", "Combine.", parents, {}, (), (), {}, parent_lineages=lineages)
+    shared, first = lineages[0].splitlines()
+    repeated, second = lineages[1].splitlines()
+    assert shared == repeated
+    hops = [line for line in ctx.to_prompt_context().splitlines() if " -> " in line]
+    assert hops == [shared, first, second]
+
+
+def test_step_links_deck_proposals_without_explicit_parent_metadata():
+    evo = _measured_chain()
+    best = evo.history[-1]
+    new_deck = replace(SkillDeck.from_json(best.candidate.payload), name="Revised")
+    (entry,) = evo.step(lambda ctx: Candidate(new_deck.to_json(), "trial"), batch_size=1)
+    assert entry.candidate.meta["parent_id"] == "best"
+    assert "best (score=9) -> trial (score=6, delta=-3)" in render_measured_lineage(entry, evo.history)
+
+
+def test_unlinked_code_prompt_is_byte_exact():
+    evo = SpecEvolve(
+        [Probe("score", fn=lambda code, _: ProbeOutput({"score": 7}, cost=1), is_target=True)],
+        auto_ast_niches=False,
+    )
+    (parent,) = evo.seed([Candidate("return 42", "root")])
+    ctx = ProposalContext(1, 0, 1, "exploit", "Improve.", (parent,), {}, (), (), {})
+    assert ctx.to_prompt_context() == (
+        "Generation 1, Slot 1/1 | Role: EXPLOIT\nDIRECTIVE: Improve.\n\n"
+        "PARENT (root, niche=default, score=7):\nreturn 42"
+    )
+    assert evo.ask(batch_size=1)[0].parent_lineages == ()
+
+
 def test_prompt_context_preserves_full_algorithm_and_default_clustering_keeps_niche() -> None:
     """Default to_prompt_context renders a parent whole at any length; default clustering keeps exploit+niche alive."""
     # Longer than any fixed limit the default has had (4,000, then 24,000): evolved programs outgrew both.
@@ -603,7 +712,7 @@ def test_specevolve_primary_and_speceval_compat_alias() -> None:
         is specevolve.PortfolioEvolutionScheduler
         is speceval.PortfolioEvolutionScheduler
     )
-    assert epistemicevolution.__version__ == specevolve.__version__ == speceval.__version__ == "0.13.0"
+    assert epistemicevolution.__version__ == specevolve.__version__ == speceval.__version__ == "0.15.0"
     assert epistemicevolution.portfolio is specevolve.portfolio is speceval.portfolio
     assert ee_evolve is specevolve_evolve is speceval_evolve
     assert ee_evolve._shingle_jaccard is specevolve_evolve._shingle_jaccard is speceval_evolve._shingle_jaccard

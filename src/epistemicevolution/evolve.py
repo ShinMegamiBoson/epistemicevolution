@@ -29,11 +29,13 @@ from typing import Any, Literal
 from .engine import SpecEval
 from .features import (
     AstClusterArchive,
+    artifact_structural_features,
     ast_structural_features,
     error_signature,
     format_trajectory_digest,
 )
 from .policy import AdaptiveVOIPolicy
+from .skills import SkillDeck, try_parse_skill_deck
 from .types import CascadeResult, EvaluationRecord, Probe
 
 SlotRole = Literal["exploit", "niche", "crossover", "explore"]
@@ -131,6 +133,58 @@ class EliteEntry:
         )
 
 
+def _as_skill_deck(payload: Any) -> SkillDeck | None:
+    if isinstance(payload, SkillDeck):
+        return payload
+    if isinstance(payload, Mapping) and "cards" in payload:
+        try:
+            return SkillDeck.from_dict(payload)
+        except (TypeError, ValueError):
+            return None
+    return try_parse_skill_deck(payload)
+
+
+def render_measured_lineage(parent: EliteEntry, history: Sequence[EliteEntry], *, max_hops: int = 4) -> str:
+    """Show the most recent measured parent-child comparisons, oldest first."""
+    if not (parent.candidate.meta.get("parent_id") or parent.candidate.meta.get("parent_cid")):
+        return ""
+    by_id = {entry.result.candidate_id: entry for entry in history}
+    seen = {parent.result.candidate_id}
+    lines = []
+    child = parent
+    for _ in range(max_hops):
+        meta = child.candidate.meta
+        cid = meta.get("parent_id") or meta.get("parent_cid")
+        if not isinstance(cid, str) or cid in seen or cid not in by_id:
+            break
+        ancestor = by_id[cid]
+        if not child.result.is_full_eval or not ancestor.result.is_full_eval:
+            break
+        before, after = ancestor.score, child.score
+        if before is None or after is None or not (math.isfinite(before) and math.isfinite(after)):
+            break
+        line = (
+            f"  - {cid} (score={before:.8g}) -> {child.result.candidate_id} "
+            f"(score={after:.8g}, delta={after - before:+.6g})"
+        )
+        shared = child.slice_scores.keys() & ancestor.slice_scores.keys()
+        if shared:
+            line += " | slice deltas: " + ", ".join(
+                f"{k}={child.slice_scores[k] - ancestor.slice_scores[k]:+.6g}" for k in sorted(shared)
+            )
+        try:
+            deck = _as_skill_deck(child.candidate.payload)
+            previous = _as_skill_deck(ancestor.candidate.payload)
+            if deck and previous:
+                line += f" | cards: {deck.diff_summary(previous) or 'unchanged'}"
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            line += " | card changes unavailable"
+        lines.append(line)
+        seen.add(cid)
+        child = ancestor
+    return "\n".join(reversed(lines))
+
+
 @dataclass(frozen=True)
 class ProposalContext:
     """Structured context passed to a user's proposer for a single generation slot."""
@@ -158,6 +212,7 @@ class ProposalContext:
     advisor_notes: str | None = None
     trajectory_digest: dict[str, Any] = field(default_factory=dict)
     is_navigator: bool = False
+    parent_lineages: tuple[str, ...] = ()
 
     def to_prompt_context(self, *, max_payload_chars: int | None = None) -> str:
         """Format a ready-to-use reflection block for LLM-based proposers.
@@ -238,6 +293,15 @@ class ProposalContext:
                 )
                 payload_txt = _render_payload(parent.candidate.payload, max_chars=max_payload_chars)
                 lines.append(payload_txt)
+                lines.append("")
+            if any(self.parent_lineages):
+                lines.append("MEASURED ANCESTOR LINEAGE (anti-recency check)")
+                hops = (line for lineage in self.parent_lineages for line in lineage.splitlines())
+                lines.extend(dict.fromkeys(hops))
+                lines.append(
+                    "Judge parent edits strictly by measured score and slice deltas above; never assume a "
+                    "later edit improved over an earlier checkpoint unless its measured score confirms it."
+                )
                 lines.append("")
 
         if self.complementary_items:
@@ -460,6 +524,7 @@ class SpecEvolve:
         advisor_fn: Callable[[dict[str, Any], str | None], str | None] | None = None,
         advisor_interval: int = 4,
         auto_ast_niches: bool = True,
+        allow_text_niches: bool = False,
         ast_n_clusters: int = 8,
         ast_recluster_every: int = 12,
         max_error_knowledge: int = 24,
@@ -529,6 +594,7 @@ class SpecEvolve:
         self.advisor_fn = advisor_fn
         self.advisor_interval = max(1, int(advisor_interval))
         self.auto_ast_niches = bool(auto_ast_niches)
+        self.allow_text_niches = bool(allow_text_niches)
         self.max_error_knowledge = max(1, int(max_error_knowledge))
         self.explore_fraction = float(explore_fraction)
         self.clustered_explore_fraction = float(clustered_explore_fraction)
@@ -559,6 +625,7 @@ class SpecEvolve:
         self._ast_archive = AstClusterArchive(
             n_clusters=ast_n_clusters,
             recluster_every=ast_recluster_every,
+            allow_text_features=self.allow_text_niches,
         )
         self._error_knowledge: dict[str, dict[str, Any]] = {}
         self._pareto_visits: dict[str, int] = {}
@@ -923,7 +990,11 @@ class SpecEvolve:
         if result.context:
             return [f"ctx:{result.context}"], None
         if self.auto_ast_niches:
-            vec = ast_structural_features(candidate.payload, require_code=True)
+            vec = (
+                artifact_structural_features(candidate.payload, require_code=False)
+                if self.allow_text_niches
+                else ast_structural_features(candidate.payload, require_code=True)
+            )
             if vec is not None:
                 return [self._ast_archive.assign(vec)], vec
         return ["default"], None
@@ -1798,6 +1869,7 @@ class SpecEvolve:
             list(self._assign_proposers(proposer_names, k, gen)) if proposer_names else [None] * k
         )
         contexts: list[ProposalContext] = []
+        lineages: dict[str, str] = {}
         for slot, role in enumerate(roles):
             niche_target: str | None = None
             hide_champion = False
@@ -1815,9 +1887,16 @@ class SpecEvolve:
                 parents, complementary_items = self._pick_crossover_parents()
 
             focus_comp = self._pick_focus_component(role, parents)
+            parent_lineages = []
             parent_failures: tuple[str, ...] = ()
             worst_items: tuple[tuple[str, float], ...] = ()
             if parents and not hide_champion:
+                for parent in parents:
+                    cid = parent.result.candidate_id
+                    if cid not in lineages:
+                        lineages[cid] = render_measured_lineage(parent, self.history)
+                    if lineages[cid]:
+                        parent_lineages.append(lineages[cid])
                 p0 = parents[0]
                 if p0.failure_traces:
                     parent_failures = p0.failure_traces[: self.max_failure_traces]
@@ -1844,6 +1923,7 @@ class SpecEvolve:
                         parent_is_champ=parent_is_champ,
                     ),
                     parents=parents,
+                    parent_lineages=tuple(parent_lineages),
                     champion_metrics=champion_metrics,
                     leaderboard=leaderboard,
                     recent_asi=recent_asi,
@@ -2198,6 +2278,14 @@ class SpecEvolve:
                 break
             if deadline is not None and time.monotonic() >= deadline:
                 break
+            if (
+                ctx.parents
+                and not ctx.hide_champion
+                and "parent_id" not in cand.meta
+                and "parent_cid" not in cand.meta
+                and _as_skill_deck(cand.payload) is not None
+            ):
+                cand.meta["parent_id"] = ctx.parents[0].result.candidate_id
             try:
                 res = self.evaluator.evaluate(
                     cand.payload,

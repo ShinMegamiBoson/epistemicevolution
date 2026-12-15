@@ -1,4 +1,4 @@
-"""Zero-dependency structural code features, adaptive AST niching, error normalization,
+"""Zero-dependency code and text features, adaptive AST niching, error normalization,
 and trajectory digest formatting for ``SpecEvolve``.
 
 All utilities run in pure Python standard library math so ``epistemicevolution`` keeps zero
@@ -12,6 +12,8 @@ import math
 import re
 from collections.abc import Hashable, Mapping, Sequence
 from typing import Any
+
+from .skills import SkillDeck, try_parse_skill_deck
 
 AST_FEATURE_NAMES: tuple[str, ...] = (
     "ast_depth",
@@ -30,6 +32,23 @@ AST_FEATURE_NAMES: tuple[str, ...] = (
     "code_length",
 )
 N_AST_FEATURES: int = len(AST_FEATURE_NAMES)
+
+TEXT_FEATURE_NAMES: tuple[str, ...] = (
+    "active_card_count",
+    "unique_trigger_tokens",
+    "unique_guidance_tokens",
+    "cards_with_escalation",
+    "cards_with_anti_pattern",
+    "mean_card_length",
+    "max_card_length",
+    "bullet_count",
+    "conditional_count",
+    "negation_count",
+    "identifier_count",
+    "trace_grounded_cards",
+    "vocabulary_size",
+    "rendered_prompt_length",
+)
 
 _CODE_CONSTRUCT_NODES = (
     ast.FunctionDef,
@@ -167,6 +186,98 @@ def ast_structural_features(
     return tuple(math.log1p(float(v)) for v in raw)
 
 
+_WORD = re.compile(r"\w+(?:['’]\w+)?")
+_STEP_MARKER = r"(?:\d+[.)]|step[ \t]+\d+[:.)]?)"
+_BULLET = re.compile(rf"^[ \t]*(?:[-*+•]|{_STEP_MARKER})[ \t]+", re.IGNORECASE | re.MULTILINE)
+_STEP = re.compile(rf"^{_STEP_MARKER}[ \t]+", re.IGNORECASE)
+_CONDITIONAL = re.compile(r"\b(?:only if|if|when|unless|before|whenever)\b", re.IGNORECASE)
+_NEGATION = re.compile(r"\b(?:never|do not|must not|not|don['’]t|without|avoid)\b", re.IGNORECASE)
+_ESCALATION = re.compile(r"\b(?:escalat\w*|before dismissing|seek help)\b", re.IGNORECASE)
+_IDENTIFIER = re.compile(
+    r"`[^`\n]+`|(?:\b[\w.-]+)?(?:/[\w.-]+)+|\b[\w.-]+:(?:\d+|line)\b"
+    r"|\b\w+_\w+\b|\b[A-Za-z]*[a-z][A-Z]\w*\b"
+)
+
+
+def _text_vector(
+    text: str,
+    lengths: list[int],
+    counts: tuple[int, int, int, int, int],
+    bullet_count: int,
+    grounded_or_numbered: int,
+    total_length: int,
+) -> tuple[float, ...]:
+    raw = (
+        *counts,
+        sum(lengths) / max(1, len(lengths)),
+        max(lengths, default=0),
+        bullet_count,
+        len(_CONDITIONAL.findall(text)),
+        len(_NEGATION.findall(text)),
+        len(_IDENTIFIER.findall(text)),
+        grounded_or_numbered,
+        len(set(_WORD.findall(text.lower()))),
+        total_length,
+    )
+    return tuple(math.log1p(value) for value in raw)
+
+
+def _skill_deck_features(deck: SkillDeck) -> tuple[float, ...]:
+    cards = deck.active_cards()
+    texts = ["\n".join(s.strip() for s in card._fields() if s.strip()) for card in cards]
+    guidance = "\n".join(card.guidance for card in cards)
+    return _text_vector(
+        "\n".join(texts),
+        [len(s) for s in texts],
+        (
+            len(cards),
+            len({token for card in cards for token in _WORD.findall(card.trigger.lower())}),
+            len(set(_WORD.findall(guidance.lower()))),
+            sum(bool(card.escalation_rule.strip()) for card in cards),
+            sum(bool(card.anti_pattern.strip()) for card in cards),
+        ),
+        len(_BULLET.findall(guidance)),
+        sum(bool(card.source_traces) for card in cards),
+        len(deck.render_prompt()),
+    )
+
+
+def text_structural_features(text: Any) -> tuple[float, ...] | None:
+    """Return 14 log-damped features for a serialized deck or free-form prompt."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    deck = try_parse_skill_deck(text)
+    if deck is not None:
+        return deck.structural_features()
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return _text_vector(
+        text,
+        [len(line) for line in lines],
+        (
+            sum(line.startswith("#") or line.endswith(":") for line in lines),
+            len(set(lines)),
+            len(set(_WORD.findall(text))),
+            sum(bool(_ESCALATION.search(line)) for line in lines),
+            sum(bool(_NEGATION.search(line)) or "anti-pattern" in line.lower() for line in lines),
+        ),
+        len(_BULLET.findall(text)),
+        sum(bool(_STEP.match(line)) for line in lines),
+        len(text),
+    )
+
+
+def artifact_structural_features(artifact: Any, *, require_code: bool = False) -> tuple[float, ...] | None:
+    """Use Python features for code and textual features for prompts and skill decks."""
+    vec = ast_structural_features(artifact, require_code=require_code)
+    if require_code:
+        return vec
+    if vec is None:
+        return text_structural_features(artifact)
+    # JSON dictionaries (even ones with true/false names) are also Python expressions.
+    deck = try_parse_skill_deck(artifact)
+    return deck.structural_features() if deck is not None else vec
+
+
 class _WelfordStandardizer:
     """Online per-dimension Welford z-score standardizer (pure Python)."""
 
@@ -203,7 +314,7 @@ def _sq_dist(a: Sequence[float], b: Sequence[float]) -> float:
 
 
 class AstClusterArchive:
-    """Adaptive warm-started K-Means structural niche clusterer for Python code payloads.
+    """Cluster Python code or, with allow_text_features, text and skill decks.
 
     Uses online Welford standardization over the 14-d AST structural fingerprint so no
     single metric (such as source length) dominates clustering, and warm-starts periodic
@@ -217,18 +328,32 @@ class AstClusterArchive:
         n_clusters: int = 8,
         min_samples: int = 6,
         recluster_every: int = 12,
+        allow_text_features: bool = False,
     ) -> None:
         self.n_clusters = max(2, int(n_clusters))
         self.min_samples = max(2, int(min_samples))
         self.recluster_every = max(2, int(recluster_every))
+        self.allow_text_features = allow_text_features
         self._stats = _WelfordStandardizer(N_AST_FEATURES)
         self._samples: list[tuple[Hashable, tuple[float, ...]]] = []
         self._warmup_centers: list[tuple[float, ...]] = []
         self._centroids: list[list[float]] = []
         self._admits_since_recluster: int = 0
 
-    def assign(self, vec: tuple[float, ...]) -> str:
-        """Assign ``vec`` to its nearest existing cell without mutating archive state."""
+    def _vector(self, vec: tuple[float, ...] | str | None, code: Any) -> tuple[float, ...] | None:
+        if isinstance(vec, str):
+            code = vec
+        elif vec is not None:
+            return vec
+        if self.allow_text_features:
+            return artifact_structural_features(code)
+        return ast_structural_features(code, require_code=True)
+
+    def assign(self, vec: tuple[float, ...] | str | None = None, *, code: Any = None) -> str:
+        """Assign a vector or payload without mutating archive state."""
+        vec = self._vector(vec, code)
+        if vec is None:
+            return "default"
         z = self._stats.transform(vec)
         if self._centroids:
             best_idx = min(range(len(self._centroids)), key=lambda i: _sq_dist(z, self._centroids[i]))
@@ -241,8 +366,13 @@ class AstClusterArchive:
             return f"ast_{best_idx}"
         return "ast_0"
 
-    def add(self, key: Hashable, vec: tuple[float, ...]) -> tuple[str, dict[Hashable, str] | None]:
-        """Admit a valid code vector, returning ``(niche, optional_recluster_map)``."""
+    def add(
+        self, key: Hashable, vec: tuple[float, ...] | str | None = None, *, code: Any = None
+    ) -> tuple[str, dict[Hashable, str] | None]:
+        """Admit a vector or payload, returning ``(niche, optional_recluster_map)``."""
+        vec = self._vector(vec, code)
+        if vec is None:
+            return "default", None
         self._stats.update(vec)
         self._samples.append((key, vec))
         self._admits_since_recluster += 1

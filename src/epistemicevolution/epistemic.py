@@ -34,7 +34,13 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from .critic import (
+    build_empirical_critic_prompt,
+    build_empirical_repair_prompt,
+    parse_empirical_critique,
+)
 from .deduction import (
+    _SKILL_OUTPUT,
     CandidateRecord,
     DeductionConfig,
     DiagnosticRun,
@@ -42,11 +48,13 @@ from .deduction import (
     EmpiricalDeductionEngine,
     LLMFn,
     ReplyCutOff,
+    _LLMCallLimitReached,
+    _skill_repair_prompt,
     extract_json_object,
 )
 from .engine import SpecEval
 from .evolve import Candidate, EliteEntry, ProposalContext, SpecEvolve
-from .portfolio import PortfolioEvolutionScheduler, PortfolioProposal
+from .portfolio import PortfolioEvolutionScheduler, PortfolioProposal, _validate_proposal_strategy
 from .types import CascadeResult, EvaluationRecord, Probe, ProbeOutput, normalize_probe_output
 
 
@@ -298,6 +306,15 @@ class EpistemicConfig:
     seed: int = 42
     out_dir: Path = field(default_factory=lambda: Path("epistemic_run"))
     max_eval_workers: int = 1
+    artifact_kind: str = "code"  # "code" | "skill_deck"
+    proposal_strategy: str = "default"
+    enable_empirical_critic: bool = False
+    critic_effort: str = "medium"
+    critic_repair_effort: str | None = None
+    critic_on_fast_slots: bool = False
+    critic_only_when_traps: bool = True
+    prior_art: tuple[dict[str, Any], ...] = ()
+    plateau_evals: int = 0
 
 
 @dataclass(frozen=True)
@@ -306,6 +323,7 @@ class _Trial:
     result: CascadeResult | None = None
     wall_s: float = 0.0
     error: str | None = None
+    extra_meta: dict[str, Any] = field(default_factory=dict)
 
 
 class EpistemicEvolution:
@@ -323,21 +341,21 @@ class EpistemicEvolution:
         resume: bool = True,
         progress_fn: Callable[[], float] | None = None,
         budget_exhausted_fn: Callable[[], bool] | None = None,
+        critic_llm_fn: LLMFn | None = None,
     ) -> None:
         self.adapter = adapter
         self.llm_fn = llm_fn
+        self.critic_llm_fn = critic_llm_fn
         self.config = config or EpistemicConfig()
+        _validate_proposal_strategy(self.config.proposal_strategy)
+        if self.config.artifact_kind not in ("code", "skill_deck"):
+            raise ValueError(f"Invalid artifact_kind={self.config.artifact_kind!r}, expected 'code' or 'skill_deck'")
         self.on_cycle_end = on_cycle_end
         self.progress_fn = progress_fn
         self.budget_exhausted_fn = budget_exhausted_fn
         self._se_lock = threading.Lock()
         self._state_lock = threading.RLock()
         self._eval_sem = threading.Semaphore(max(1, self.config.max_eval_workers))
-        self.portfolio = PortfolioEvolutionScheduler(
-            width=max(1, self.config.max_llm_workers),
-            batch_size=max(4, self.config.batch_size, self.config.max_llm_workers),
-            default_effort=self.config.effort,
-        )
         self.out_dir = Path(self.config.out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -381,6 +399,11 @@ class EpistemicEvolution:
         self.n_specialist_rescues: int = 0
         self.n_crucible_early_exits: int = 0
         self.n_archive_crossovers: int = 0
+        self.n_critic_audits: int = 0
+        self.n_critic_repairs: int = 0
+        self.n_critic_clean_pass: int = 0
+        self.n_critic_fatal_caught: int = 0
+        self.n_static_repairs: int = 0
         self.shard_regime_elites: dict[str, dict[str, float]] = {}
         self.crossed_specialist_cids: set[str] = set()
         self.mode_counts: dict[str, int] = {}
@@ -402,6 +425,11 @@ class EpistemicEvolution:
         checkpoint = {}
         if resuming:
             checkpoint = json.loads(self._state_path.read_text(encoding="utf-8"))
+            kind = checkpoint.get("artifact_kind", "code")
+            if kind not in ("code", "skill_deck"):
+                raise ValueError(f"Invalid checkpoint artifact_kind={kind!r}")
+            if kind != self.config.artifact_kind:
+                self.config = replace(self.config, artifact_kind=kind)
             # The atomically replaced checkpoint commits the same prefix of both
             # append-only journals. Discard incomplete transactions before parsing.
             sizes = checkpoint.get("journal_bytes", {})
@@ -409,6 +437,15 @@ class EpistemicEvolution:
                 if path.name in sizes and path.stat().st_size > sizes[path.name]:
                     with path.open("r+b") as fh:
                         fh.truncate(sizes[path.name])
+        self.portfolio = PortfolioEvolutionScheduler(
+            width=max(1, self.config.max_llm_workers),
+            batch_size=max(4, self.config.batch_size, self.config.max_llm_workers),
+            default_effort=self.config.effort,
+            artifact_kind=self.config.artifact_kind,
+            proposal_strategy=self.config.proposal_strategy,
+            prior_art=self.config.prior_art,
+        )
+        self.ed.config.artifact_kind = self.config.artifact_kind
         self.ed.initialize(resume=resuming)
         self.seed_cids: set[str] = {c.cid for c in self.ed.log.candidates if c.round_idx == 0}
 
@@ -434,6 +471,7 @@ class EpistemicEvolution:
             self.se,
             batch_size=self.config.batch_size,
             auto_ast_niches=True,
+            allow_text_niches=self.config.artifact_kind == "skill_deck",
             journal_path=self._evo_journal_path,
             resume=resuming,
             seed=self.config.seed,
@@ -501,6 +539,11 @@ class EpistemicEvolution:
             fh.write(line + "\n")
 
     def _restore_ledger(self, checkpoint: dict[str, Any]) -> None:
+        self.n_critic_audits = int(checkpoint.get("n_critic_audits", 0))
+        self.n_critic_repairs = int(checkpoint.get("n_critic_repairs", 0))
+        self.n_critic_clean_pass = int(checkpoint.get("n_critic_clean_pass", 0))
+        self.n_critic_fatal_caught = int(checkpoint.get("n_critic_fatal_caught", 0))
+        self.n_static_repairs = int(checkpoint.get("n_static_repairs", 0))
         # SpecEval.finish() may have run ahead of the coordinator. Keep the
         # factory's warmup rows and exactly the evaluations in the archive.
         if "initial_records" not in checkpoint:
@@ -515,6 +558,16 @@ class EpistemicEvolution:
                 self.se.add_record(row, include_in_stats=i >= self._uncounted_records)
         self.se.cost_estimates.update(checkpoint.get("cost_estimates", {}))
 
+    def _review_counts(self) -> dict[str, int]:
+        with self._state_lock:
+            return {
+                "n_critic_audits": self.n_critic_audits,
+                "n_critic_repairs": self.n_critic_repairs,
+                "n_critic_clean_pass": self.n_critic_clean_pass,
+                "n_critic_fatal_caught": self.n_critic_fatal_caught,
+                "n_static_repairs": self.n_static_repairs,
+            }
+
     @staticmethod
     def _write_json(path: Path, data: dict[str, Any]) -> None:
         tmp = path.with_suffix(".json.tmp")
@@ -525,6 +578,7 @@ class EpistemicEvolution:
         with self._se_lock:
             costs = dict(self.se.cost_estimates)
         state = {
+            "artifact_kind": self.config.artifact_kind,
             "journal_bytes": {
                 path.name: path.stat().st_size
                 for path in (self.ed.journal_path, self._evo_journal_path) if path.exists()
@@ -551,6 +605,7 @@ class EpistemicEvolution:
             "n_specialist_rescues": self.n_specialist_rescues,
             "n_crucible_early_exits": self.n_crucible_early_exits,
             "n_archive_crossovers": self.n_archive_crossovers,
+            **self._review_counts(),
             "shard_regime_elites": self.shard_regime_elites,
             "crossed_specialist_cids": sorted(self.crossed_specialist_cids),
             "mode_counts": self.mode_counts,
@@ -568,6 +623,8 @@ class EpistemicEvolution:
 
     def _load_state(self, d: dict[str, Any]) -> None:
         self.portfolio.load_state_dict(d.get("portfolio") or {})
+        if self.config.proposal_strategy != self.portfolio.proposal_strategy:
+            self.config = replace(self.config, proposal_strategy=self.portfolio.proposal_strategy)
         self.cycle_idx = int(d.get("cycle_idx", 0))
         self.ed_round_idx = int(d.get("ed_round_idx", 0))
         self.evo_cand_seq = int(d.get("evo_cand_seq", 0))
@@ -983,9 +1040,15 @@ class EpistemicEvolution:
 
     def _propose_evo_slot(self, ctx: ProposalContext) -> tuple[str, str, str | None] | None:
         hide_champ = bool(ctx.hide_champion or ctx.role == "explore")
+        skills = self.config.artifact_kind == "skill_deck"
         theory_hdr = self._concise_theory_header(hide_champion=hide_champ)
         role_note = ""
-        if ctx.role == "crossover":
+        if skills:
+            if ctx.role == "crossover":
+                role_note = "\nCombine the strongest complementary cards from both decks.\n"
+            elif hide_champ:
+                role_note = "\nDesign a fresh advisory deck from the observed failure modes.\n"
+        elif ctx.role == "crossover":
             role_note = (
                 "\nCROSSOVER FOCUS: Explicitly combine the winning regime mechanisms of BOTH parents "
                 "without losing either parent's strong regimes.\n"
@@ -996,12 +1059,15 @@ class EpistemicEvolution:
                 "fast architecture grounded in the domain physics and problem constraints.\n"
             )
         prefix = f"{theory_hdr}\n\n" if theory_hdr else ""
+        output = _SKILL_OUTPUT if skills else (
+            "Return a one-line `HYPOTHESIS: ...` summary followed by ONE complete, self-contained ```python``` block."
+        )
         prompt = (
             f"{prefix}"
             f"## SpecEvolve Slot (Generation {ctx.generation}, Role `{ctx.role}`)\n"
             f"{ctx.to_prompt_context()}\n"
             f"{role_note}\n"
-            "Return a one-line `HYPOTHESIS: ...` summary followed by ONE complete, self-contained ```python``` block."
+            f"{output}"
         )
         parent_cid = ctx.parents[0].candidate.candidate_id if ctx.parents else None
         txt = self.ed._call_llm(prompt, self.adapter.domain_system_prompt, effort=self.config.effort)
@@ -1010,21 +1076,35 @@ class EpistemicEvolution:
             if ln.strip().upper().startswith("HYPOTHESIS:"):
                 hyp = ln.split(":", 1)[1].strip()[:260]
                 break
-        code = self.adapter.extract_candidate_code(txt)
-        for attempt in range(self.ed.config.candidate_repair_retries + 1):
-            err = self.adapter.validate_candidate_code(code) if code.strip() else "Empty code block"
-            if err is None:
-                return code, hyp, parent_cid
-            if attempt >= self.ed.config.candidate_repair_retries or self.budget_exhausted():
-                return None
-            fix_txt = self.ed._call_llm(
-                f"Static validation failed: {err}\n\nBroken code:\n```python\n{code}\n```\n\n"
-                "Return ONLY one valid ```python``` block.",
-                self.adapter.domain_system_prompt,
-                effort="low",
-            )
-            code = self.adapter.extract_candidate_code(fix_txt)
-        return None
+        code, error = self._read_evo_candidate(txt, retries=self.ed.config.candidate_repair_retries)
+        return (code, hyp, parent_cid) if error is None else None
+
+    def _read_evo_candidate(self, text: str, *, retries: int) -> tuple[str, str | None]:
+        """Apply the same bounded static repair to batch and steady-state proposals."""
+        attempts = 0
+        while True:
+            try:
+                code, error = self.ed._read_candidate(text)
+            except (SyntaxError, ValueError, RecursionError) as exc:
+                # Some adapters raise on an unparseable draft instead of returning an error.
+                code, error = "", str(exc)
+            if error is None:
+                if attempts:
+                    with self._state_lock:
+                        self.n_static_repairs += 1
+                return code, None
+            if attempts >= retries or self.budget_exhausted():
+                return code, error
+            if self.config.artifact_kind == "skill_deck":
+                prompt = _skill_repair_prompt(error, text)
+            else:
+                previous = f"```python\n{code}\n```" if code else text
+                prompt = (
+                    f"Static validation failed: {error}\n\nBroken code:\n{previous}\n\n"
+                    "Return ONLY one valid ```python``` block."
+                )
+            text = self.ed._call_llm(prompt, self.adapter.domain_system_prompt, effort="low")
+            attempts += 1
 
     def _run_full_ed_round(
         self,
@@ -1075,10 +1155,7 @@ class EpistemicEvolution:
 
         if not promote_eval or self.budget_exhausted():
             eval_skipped = True
-            self.ed.n_evals_skipped += 1
-            self.ed._consecutive_eval_skips += 1
         else:
-            self.ed._consecutive_eval_skips = 0
             design_crucible = bool(
                 crucible_mode or (best_diag is not None and best_diag.exp_class == "rival_paradigm")
             )
@@ -1107,16 +1184,23 @@ class EpistemicEvolution:
                 crucible_diagnostics=design_diags,
                 exp_class=design_exp_class,
             )
-            rec, bf_used = self._eval_ed_spec_with_bugfix(
-                round_idx=r,
-                spec=spec,
-                force_full_eval=specialist_gated,
-                specialist_gated=specialist_gated,
-                role=role,
-            )
-            eval_recs.append(rec)
+            rec = None
+            if self.config.artifact_kind == "skill_deck" and not spec["code"]:
+                eval_skipped = True
+                gate_reason = "invalid_skill_deck"
+            else:
+                self.ed._consecutive_eval_skips = 0
+                rec, bf_used = self._eval_ed_spec_with_bugfix(
+                    round_idx=r,
+                    spec=spec,
+                    force_full_eval=specialist_gated,
+                    specialist_gated=specialist_gated,
+                    role=role,
+                )
+                eval_recs.append(rec)
             if (
                 design_crucible
+                and rec is not None
                 and not rec.invalid
                 and not rec.exited_early
                 and rec.score is not None
@@ -1129,6 +1213,9 @@ class EpistemicEvolution:
                     f"dethroned incumbent `{prev_champ_cid}` (DEV={prev_best:.4g})!"
                 )
 
+        if eval_skipped:
+            self.ed.n_evals_skipped += 1
+            self.ed._consecutive_eval_skips += 1
         if crucible_mode:
             self.ed._last_crucible_round = r
             self.ed.n_crucible_rounds += 1
@@ -1237,6 +1324,55 @@ class EpistemicEvolution:
             "theory_v": self.ed.log.current_theory().version,
         }
 
+    def _call_critic_llm(self, user_prompt: str, system_prompt: str, effort: str) -> str:
+        """Charge a separate reviewer to the proposer's atomic call budget."""
+        if self.budget_exhausted():
+            return ""
+        return self.ed._call_llm(user_prompt, system_prompt, effort=effort, llm_fn=self.critic_llm_fn)
+
+    def _review_candidate(
+        self, code: str, proposal: PortfolioProposal, theory: str, meta: dict[str, Any]
+    ) -> str:
+        """Keep the validated draft until a targeted replacement also passes validation."""
+        kind = self.config.artifact_kind
+        prompt, system = build_empirical_critic_prompt(
+            code, proposal.prompt, artifact_kind=kind, prior_art_text=self.portfolio.prior_art_text
+        )
+        prompt = f"Domain constraints:\n{self.adapter.domain_system_prompt}\n{theory}\n\n{prompt}"
+        try:
+            reply = self._call_critic_llm(prompt, system, self.config.critic_effort)
+            critique = parse_empirical_critique(reply)
+            if critique is None:
+                return code
+            meta.update(
+                critic_traps_count=len(critique.traps),
+                critic_fatal_flaw=critique.fatal_flaw,
+                critic_repaired=False,
+            )
+            repair = critique.needs_repair or not self.config.critic_only_when_traps
+            with self._state_lock:
+                self.n_critic_audits += 1
+                self.n_critic_fatal_caught += int(critique.fatal_flaw)
+                if not repair:
+                    self.n_critic_clean_pass += 1
+            if not repair or self.budget_exhausted():
+                return code
+
+            text = self.ed._call_llm(
+                build_empirical_repair_prompt(code, critique, proposal.prompt, artifact_kind=kind),
+                self.adapter.domain_system_prompt,
+                effort=self.config.critic_repair_effort or proposal.effort,
+            )
+            repaired, error = self._read_evo_candidate(text, retries=1)
+        except (ReplyCutOff, _LLMCallLimitReached):
+            return code
+        if error is not None:
+            return code
+        with self._state_lock:
+            self.n_critic_repairs += 1
+        meta["critic_repaired"] = True
+        return repaired
+
     def _portfolio_trial(
         self,
         proposal: PortfolioProposal,
@@ -1247,15 +1383,19 @@ class EpistemicEvolution:
         prompt = f"{theory}\n\n{proposal.prompt}" if theory else proposal.prompt
         try:
             text = self.ed._call_llm(prompt, self.adapter.domain_system_prompt, effort=proposal.effort)
+            code, error = self._read_evo_candidate(text, retries=self.ed.config.candidate_repair_retries)
         except ReplyCutOff:
+            if self.config.artifact_kind == "skill_deck":
+                return _Trial(error="Response truncated. Provide a shorter complete SkillDeck.")
             return _Trial(error="Response truncated; provide shorter complete code.")
 
-        code = self.adapter.extract_candidate_code(text)
-        if not code or not code.strip():
-            return _Trial(error="Missing a complete fenced Python candidate.")
-        error = self.adapter.validate_candidate_code(code)
-        if error:
+        if error is not None:
             return _Trial(error=str(error)[:300])
+        meta: dict[str, Any] = {"arm_name": proposal.arm_name} if proposal.arm_name else {}
+        if self.config.enable_empirical_critic and (
+            self.config.critic_on_fast_slots or proposal.effort != "low"
+        ):
+            code = self._review_candidate(code, proposal, theory, meta)
         if not self.portfolio.claim(code):
             return _Trial()
 
@@ -1269,7 +1409,7 @@ class EpistemicEvolution:
                 specialist_rescue_margin=self.config.specialist_rescue_margin,
                 se_lock=self._se_lock,
             )
-            return _Trial(code, result, time.perf_counter() - start)
+            return _Trial(code, result, time.perf_counter() - start, extra_meta=meta)
 
     def _ingest_trial(self, proposal: PortfolioProposal, trial: _Trial) -> CandidateRecord | None:
         """Only the coordinator updates the archive, journals, and arm statistics."""
@@ -1290,6 +1430,7 @@ class EpistemicEvolution:
                     round_idx=max(1, self.ed_round_idx),
                     generation=ctx.generation,
                     niche_target=ctx.niche_target,
+                    extra_meta=trial.extra_meta,
                 )
             self.portfolio.ingest(proposal.serial, trial.result, error=trial.error)
             return rec
@@ -1315,10 +1456,18 @@ class EpistemicEvolution:
 
         with ThreadPoolExecutor(max_workers=scheduler.width) as pool:
             while True:
+                width = scheduler.width
+                if self.config.plateau_evals > 0:
+                    # Reserve only as many slots as can finish before a plateau.
+                    # An improvement reopens the window on the next refill.
+                    remaining = self.config.plateau_evals - self.evals_since_global_best
+                    if scheduler.completed >= batch and remaining <= 0:
+                        stopped = "plateau"
+                    width = min(width, max(batch - scheduler.completed, remaining))
                 while (
                     stopped is None
                     and misses < miss_limit
-                    and len(pending) < scheduler.width
+                    and len(pending) < width
                     and scheduler.completed + len(pending) < target
                 ):
                     stopped = self._budget_stop_reason()
@@ -1732,6 +1881,7 @@ class EpistemicEvolution:
             "n_force_full_evals": self.n_force_full_evals,
             "n_specialist_rescues": self.n_specialist_rescues,
             "n_crucible_early_exits": self.n_crucible_early_exits,
+            **self._review_counts(),
             "n_evaluated": len(evolved),
             "n_early_exits": sum(1 for c in evolved if c.exited_early),
             "n_invalid": sum(1 for c in evolved if c.invalid),

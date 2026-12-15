@@ -395,6 +395,10 @@ def _make_mock_llm(
 
 
 def test_public_exports_and_alias():
+    assert epistemicevolution.__all__ == specevolve.__all__ == speceval.__all__
+    for name in ("SkillCardAttribution", "ablate_skill_deck", "prune_skill_deck", "render_measured_lineage"):
+        assert name in epistemicevolution.__all__
+        assert getattr(epistemicevolution, name) is getattr(specevolve, name) is getattr(speceval, name)
     assert epistemicevolution.EpistemicEvolution is specevolve.EpistemicEvolution is speceval.EpistemicEvolution
     assert epistemicevolution.EpistemicConfig is specevolve.EpistemicConfig is speceval.EpistemicConfig
     assert (
@@ -408,7 +412,7 @@ def test_public_exports_and_alias():
         is specevolve.PortfolioEvolutionScheduler
         is speceval.PortfolioEvolutionScheduler
     )
-    assert epistemicevolution.__version__ == specevolve.__version__ == speceval.__version__ == "0.13.0"
+    assert epistemicevolution.__version__ == specevolve.__version__ == speceval.__version__ == "0.15.0"
     for forbidden in ("SpendGuard", "make_anthropic_llm_fn", "DEFAULT_PRICING", "DEFAULT_MODEL"):
         assert not hasattr(epistemicevolution, forbidden)
         assert not hasattr(specevolve, forbidden)
@@ -1058,6 +1062,7 @@ def test_portfolio_errors_do_not_retry_or_count_as_evaluations(tmp_path: Path):
 
     config = EpistemicConfig(backbone_mode="evolutionary", max_llm_workers=1, out_dir=tmp_path)
     engine = EpistemicEvolution(_ToyTwoRegimeAdapter(), llm, config)
+    engine.ed.config.candidate_repair_retries = 0
     summary = engine.run()
     assert summary["stopped_reason"] == "llm_call_limit_reached"
     assert summary["llm_calls"] == 4

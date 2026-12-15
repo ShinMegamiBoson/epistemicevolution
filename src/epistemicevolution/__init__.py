@@ -1,7 +1,17 @@
 """EpistemicEvolution: Adaptive scientific and evolutionary optimization powered by speculative conformal evaluation cascades (EpistemicEvolution, SpecEvolve, and SpecEval)."""
 
+from . import critic, portfolio, skills
 from .asi import format_asi, format_batch_asi
 from .conformal import ConformalSurrogate, PredictionInterval
+from .critic import (
+    EmpiricalCritique,
+    PriorArtItem,
+    build_empirical_critic_prompt,
+    build_empirical_repair_prompt,
+    format_prior_art,
+    normalize_prior_art,
+    parse_empirical_critique,
+)
 from .deduction import (
     CandidateRecord,
     DeductionConfig,
@@ -20,22 +30,45 @@ from .epistemic import (
     build_fallback_speceval,
     evaluate_via_speceval,
 )
-from .evolve import Candidate, EliteEntry, EvolutionResult, ProposalContext, SpecEvolve
+from .evolve import (
+    Candidate,
+    EliteEntry,
+    EvolutionResult,
+    ProposalContext,
+    SpecEvolve,
+    render_measured_lineage,
+)
 from .features import (
     AST_FEATURE_NAMES,
+    TEXT_FEATURE_NAMES,
     AstClusterArchive,
+    artifact_structural_features,
     ast_structural_features,
     error_signature,
     format_trajectory_digest,
+    text_structural_features,
 )
 from .policy import AdaptiveVOIPolicy, AlwaysFullPolicy, CascadePolicy, FixedCascadePolicy, ThresholdSpec
 from .portfolio import PortfolioEvolutionScheduler
 from .replay import ReplayItem, ReplayReport, compare_policies, replay_archive
 from .sharding import AdaptiveShardSplitter, ItemStat
+from .skills import (
+    SkillCard,
+    SkillCardAttribution,
+    SkillDeck,
+    SkillEvolutionAdapter,
+    ToolConsolidationCandidate,
+    ablate_skill_deck,
+    detect_consolidation_candidates,
+    extract_skill_deck,
+    prune_skill_deck,
+    try_parse_skill_deck,
+)
 from .types import CascadeResult, EvaluationRecord, Probe, ProbeOutput, ProbeState, StepAction, StepTrace
 
 __all__ = [
     "AST_FEATURE_NAMES",
+    "TEXT_FEATURE_NAMES",
     "AdaptiveShardSplitter",
     "AdaptiveVOIPolicy",
     "AlwaysFullPolicy",
@@ -49,6 +82,7 @@ __all__ = [
     "DiagnosticRun",
     "DomainAdapter",
     "EliteEntry",
+    "EmpiricalCritique",
     "EmpiricalDeductionEngine",
     "EpistemicConfig",
     "EpistemicEvolution",
@@ -61,6 +95,7 @@ __all__ = [
     "ItemStat",
     "PortfolioEvolutionScheduler",
     "PredictionInterval",
+    "PriorArtItem",
     "Probe",
     "ProbeOutput",
     "ProbeState",
@@ -68,21 +103,43 @@ __all__ = [
     "ReplayItem",
     "ReplayReport",
     "ReplyCutOff",
+    "SkillCard",
+    "SkillCardAttribution",
+    "SkillDeck",
+    "SkillEvolutionAdapter",
     "SpecEval",
     "SpecEvolve",
     "StepAction",
     "StepTrace",
     "ThresholdSpec",
+    "ToolConsolidationCandidate",
     "WorkingTheory",
+    "__version__",
+    "ablate_skill_deck",
+    "artifact_structural_features",
     "ast_structural_features",
+    "build_empirical_critic_prompt",
+    "build_empirical_repair_prompt",
     "build_fallback_speceval",
     "compare_policies",
+    "critic",
+    "detect_consolidation_candidates",
     "error_signature",
     "evaluate_via_speceval",
+    "extract_skill_deck",
     "format_asi",
     "format_batch_asi",
+    "format_prior_art",
     "format_trajectory_digest",
+    "normalize_prior_art",
+    "parse_empirical_critique",
+    "portfolio",
+    "prune_skill_deck",
+    "render_measured_lineage",
     "replay_archive",
+    "skills",
+    "text_structural_features",
+    "try_parse_skill_deck",
 ]
 
-__version__ = "0.13.0"
+__version__ = "0.15.0"

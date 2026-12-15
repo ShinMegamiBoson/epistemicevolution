@@ -11,10 +11,88 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
+from .critic import PriorArtItem, format_prior_art, normalize_prior_art
+from .deduction import _SKILL_OUTPUT
 from .evolve import ProposalContext
+from .skills import try_parse_skill_deck
 from .types import CascadeResult
 
 ParentKey = tuple[float, ...]
+
+_RESEARCH_TASTE_ARMS = (
+    (
+        "confound_repair",
+        (
+            "Start strictly from a failure, regression, instability or bottleneck in measured telemetry. "
+            "Identify its root cause and implement one targeted, general repair. Preserve strong regimes."
+        ),
+    ),
+    (
+        "problem_gate_deletion",
+        (
+            "Question whether a mechanism, clamp, heuristic or state buffer should exist at all. "
+            "Before adding machinery, delete, simplify or invert a bloated or conflicting design choice. "
+            "Improve generalization, speed and scale transfer while meeting or beating the objective."
+        ),
+    ),
+    (
+        "irreducible_recombine",
+        (
+            "Break prior evidence and specialist elites into irreducible operators, signals and guardrails. "
+            "Trace their observed wins and losses. Cross two orthogonal, supported components so their "
+            "interaction achieves what neither parent can do alone. Reject minor scalar or schedule tweaks "
+            "unless telemetry shows a sharp boundary."
+        ),
+    ),
+    (
+        "literature_transfer",
+        (
+            "Explore independently without anchoring on the incumbent. If prior art is supplied, transfer "
+            "one concrete mechanism from it. Cite its exact ID in a brief code comment and explain how "
+            "the mechanism addresses a weakness in the evidence. Otherwise transfer a non-obvious mechanism "
+            "from an adjacent field of machine learning or numerical methods."
+        ),
+    ),
+    (
+        "scale_invariant_guardrail",
+        (
+            "Find where the parent's rule breaks across width, depth, horizon, sparsity or learning-rate "
+            "scale. Replace fragile constants with an inexpensive dimensionless observable such as relative "
+            "magnitudes, normalized variance, alignment or hit reliability. Adapt without fingerprinting "
+            "the benchmark."
+        ),
+    ),
+)
+
+_SKILL_ARMS = (
+    (
+        "refine_weakest_regime_cards: Find where the parent scores worst. Clarify the trigger and "
+        "verification steps on the cards responsible while preserving advice that works elsewhere."
+    ),
+    (
+        "add_failure_grounded_card: Cover a recurring failure with one actionable card. Cite only "
+        "trace IDs present in the evidence. If space is tight, merge redundant advice first."
+    ),
+    (
+        "prune_and_sharpen_escalation_rules: Remove redundant cards and specify what evidence "
+        "warrants escalation and what would resolve the uncertainty."
+    ),
+    (
+        "crossover_two_skill_decks: Combine complementary cards from both parents. Reconcile "
+        "conflicting guidance and merge overlapping triggers. If only one deck is available, "
+        "combine its strongest cards with a new approach to its weakest cases."
+    ),
+    (
+        "reframe_trigger_and_anti_patterns: Narrow ambiguous triggers and describe the benign "
+        "cases that should prevent a false positive. Preserve coverage of genuine failures."
+    ),
+)
+
+
+def _validate_proposal_strategy(strategy: str) -> str:
+    if strategy not in ("default", "research_taste"):
+        raise ValueError(f"Invalid proposal_strategy={strategy!r}, expected 'default' or 'research_taste'")
+    return strategy
 
 
 @dataclass(frozen=True)
@@ -28,6 +106,7 @@ class PortfolioProposal:
     prompt: str
     effort: str
     rescue: bool
+    arm_name: str = ""
 
 
 class PortfolioEvolutionScheduler:
@@ -37,7 +116,19 @@ class PortfolioEvolutionScheduler:
     so even equivalent proposals finishing together spend only one evaluation.
     """
 
-    def __init__(self, width: int, batch_size: int, default_effort: str = "medium") -> None:
+    def __init__(
+        self,
+        width: int,
+        batch_size: int,
+        default_effort: str = "medium",
+        artifact_kind: str = "code",
+        proposal_strategy: str = "default",
+        prior_art: Sequence[PriorArtItem | Mapping[str, Any]] = (),
+    ) -> None:
+        self.artifact_kind = artifact_kind
+        self.proposal_strategy = _validate_proposal_strategy(proposal_strategy)
+        self.prior_art = normalize_prior_art(prior_art)
+        self.prior_art_text = format_prior_art(self.prior_art)
         self.width = max(1, width)
         self.batch = max(4, batch_size, self.width)
         self.default_effort = default_effort
@@ -72,6 +163,11 @@ class PortfolioEvolutionScheduler:
             canonical = ast.dump(ast.parse(code), include_attributes=False)
         except (SyntaxError, ValueError, TypeError, RecursionError):
             canonical = code.strip()
+        # JSON decks also parse as Python dict expressions. In either case,
+        # compare their active advice independently of JSON and card order.
+        deck = try_parse_skill_deck(code)
+        if deck is not None:
+            return deck.canonical_fingerprint()
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def claim(self, code: str) -> bool:
@@ -315,18 +411,40 @@ class PortfolioEvolutionScheduler:
         self.sequence += 1
         serial = self.sequence
         ctx = contexts[self.choose_context(contexts, serial, progress)]
+        skills = self.artifact_kind == "skill_deck"
+        research = self.proposal_strategy == "research_taste" and not skills
         role = ctx.role.lower()
+        specialist = (
+            "niche" in role or "explore" in role or "cross" in role or self.parent_score(ctx) < self.best
+        )
+        arm = self.choose_arm(serial, progress, specialist)
+        if (skills and arm == 3) or (research and arm == 2):
+            ctx = next((c for c in contexts if len(c.parents) >= 2 and not c.hide_champion), ctx)
+            role = ctx.role.lower()
+            specialist = specialist or len(ctx.parents) >= 2
+        elif research and arm == 3:
+            ctx = next((c for c in contexts if c.hide_champion), None) or replace(
+                ctx,
+                role="explore",
+                directive="Design an independent solution from the available evidence.",
+                hide_champion=True,
+                parents=(),
+                focus_component=None,
+            )
+            role = ctx.role.lower()
+            specialist = False
         if ctx.hide_champion or "explore" in role:
             self.explore_dispatches += 1
             if not ctx.hide_champion:
                 ctx = replace(ctx, hide_champion=True)
         parent_key = self.parent_key(ctx)
-        specialist = (
-            "niche" in role or "explore" in role or "cross" in role or self.parent_score(ctx) < self.best
-        )
-        arm = self.choose_arm(serial, progress, specialist)
         focus = self.choose_focus(serial, arm)
-        direction = self.instruction(arm)
+        arm_name = ""
+        if research:
+            arm_name, instruction = _RESEARCH_TASTE_ARMS[arm]
+            direction = f"{arm_name}: {instruction}"
+        else:
+            direction = _SKILL_ARMS[arm] if skills else self.instruction(arm)
 
         if specialist:
             direction += (
@@ -334,42 +452,57 @@ class PortfolioEvolutionScheduler:
                 "complementary ideas only when they address a clear weakness."
             )
 
-        if self.stale >= max(5, self.width) and arm != 0:
+        stalled = self.stale >= max(5, self.width)
+        if stalled and arm != 0:
             direction += (
-                " The archive has stalled. Avoid another minor weight change; "
+                " The archive has stalled. Rethink when the agent should apply the advice."
+                if skills
+                else " The archive has stalled. Avoid another minor weight change; "
                 "change which information governs the decision."
             )
 
         notes = []
         if ctx.hide_champion:
             notes.append(
-                "CHAMPION-HIDDEN EXPLORE: Invent a distinct, fast architecture grounded "
+                "CHAMPION-HIDDEN EXPLORE: Design a fresh deck from the observed failures."
+                if skills
+                else "CHAMPION-HIDDEN EXPLORE: Invent a distinct, fast architecture grounded "
                 "in the domain physics and problem constraints."
             )
         focus_note = self.focus_note(focus)
         if focus_note:
             notes.append(focus_note)
         if self.errors:
-            notes.append("Avoid recent implementation failures:\n" + "\n".join(list(self.errors)[-3:]))
+            label = "Avoid recent deck failures:\n" if skills else "Avoid recent implementation failures:\n"
+            notes.append(label + "\n".join(list(self.errors)[-3:]))
         if self.successes:
             notes.append("Recent development evidence: " + "; ".join(list(self.successes)[-3:]))
         if self.recent_changes and arm != 3:
             notes.append(
                 "Observed full-evaluation improvements: " + "; ".join(list(self.recent_changes)[-2:])
             )
+        if self.prior_art and self.proposal_strategy == "research_taste" and (
+            arm == 3 or ctx.hide_champion or stalled
+        ):
+            notes.append("Supplied prior art:\n" + self.prior_art_text)
 
+        output = (
+            _SKILL_OUTPUT
+            if skills
+            else (
+                "Optimize overall quality under the actual execution limits. "
+                "Use only the allowed imports and builtins. Preserve all required "
+                "signatures, output shapes, feasibility constraints, and state "
+                "semantics. Check initialization, empty inputs, ties, boundary "
+                "conditions, and loop termination. Avoid expensive unrestricted "
+                "search and unnecessary rewrites. Never hardcode measured examples "
+                "or infer hidden identifiers. Return exactly one complete candidate "
+                "in a fenced python block, with no additional prose."
+            )
+        )
         prompt = (
             f"{ctx.to_prompt_context()}\n\n"
-            f"Independent proposal {serial}. {direction}\n"
-            + "\n".join(notes)
-            + "\nOptimize overall quality under the actual execution limits. "
-            "Use only the allowed imports and builtins. Preserve all required "
-            "signatures, output shapes, feasibility constraints, and state "
-            "semantics. Check initialization, empty inputs, ties, boundary "
-            "conditions, and loop termination. Avoid expensive unrestricted "
-            "search and unnecessary rewrites. Never hardcode measured examples "
-            "or infer hidden identifiers. Return exactly one complete candidate "
-            "in a fenced python block, with no additional prose."
+            f"Independent proposal {serial}. {direction}\n" + "\n".join(notes) + "\n" + output
         )
 
         fast = (
@@ -388,7 +521,7 @@ class PortfolioEvolutionScheduler:
         self.arm_pending[arm] += 1
         self.recent_arms.append(arm)
 
-        return PortfolioProposal(serial, ctx, arm, focus, prompt, effort, rescue)
+        return PortfolioProposal(serial, ctx, arm, focus, prompt, effort, rescue, arm_name)
 
     def release(self, serial: int) -> tuple[int, str | None]:
         arm, key, focus = self.inflight.pop(serial)
@@ -475,6 +608,7 @@ class PortfolioEvolutionScheduler:
         with self._lock:
             seen = sorted(self.seen)
         return {
+            "proposal_strategy": self.proposal_strategy,
             "sequence": self.sequence,
             "completed": self.completed,
             "full_count": self.full_count,
@@ -498,6 +632,7 @@ class PortfolioEvolutionScheduler:
 
     def load_state_dict(self, d: Mapping[str, Any]) -> None:
         """Restore into an idle scheduler, retaining the current run's worker settings."""
+        self.proposal_strategy = _validate_proposal_strategy(d.get("proposal_strategy", "default"))
         self.inflight.clear()
         self.arm_pending = [0] * 5
         self.parent_pending.clear()

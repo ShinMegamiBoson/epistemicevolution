@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "epistemicevolution"
-version = "0.13.0"
+version = "0.15.0"
 description = "Zero-dependency adaptive scientific and evolutionary optimization powered by speculative conformal evaluation cascades (EpistemicEvolution, SpecEvolve, and SpecEval)."
 readme = "README.md"
 license = "MIT"

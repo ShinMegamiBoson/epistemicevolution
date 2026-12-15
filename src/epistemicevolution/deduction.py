@@ -35,8 +35,21 @@ class ReplyCutOff(RuntimeError):
     """Raised by a caller's LLM callback when a reply is cut off before finishing."""
 
 
+class _LLMCallLimitReached(RuntimeError):
+    """Another worker may consume the last call between a budget check and dispatch."""
+
+
 LLMFn = Callable[[str, str, str], str]
 """Provider-agnostic LLM callback: ``(user_prompt, system_prompt, effort) -> response_text``."""
+
+_SKILL_OUTPUT = (
+    "Return a single fenced ```json SkillDeck block with modular advisory cards. "
+    "Do not alter the frozen harness. Include the complete deck and no other prose."
+)
+
+
+def _skill_repair_prompt(error: str, previous: str) -> str:
+    return f"Repair the advisory deck. {error}\n\nPrevious reply:\n{previous}\n\n{_SKILL_OUTPUT}"
 
 
 # ---------------------------------------------------------------------------
@@ -389,7 +402,7 @@ class DomainAdapter(Protocol):
 
     def seed_candidates(self) -> list[CandidateRecord]: ...
 
-    def validate_candidate_code(self, code: str) -> str | None: ...
+    def validate_candidate_code(self, code: str) -> str | None | tuple[bool, str]: ...
 
     def extract_candidate_code(self, text: str) -> str: ...
 
@@ -437,6 +450,7 @@ class DeductionConfig:
     effort: str = "medium"
     synthesis_effort: str = "medium"
     out_dir: Path = field(default_factory=lambda: Path("deduction_run"))
+    artifact_kind: str = "code"
 
 
 # ---------------------------------------------------------------------------
@@ -770,19 +784,66 @@ class EmpiricalDeductionEngine:
         )
 
     def _runtime_efficiency_note(self) -> str:
+        if self.config.artifact_kind == "skill_deck":
+            return ""
         return self.log.render_runtime_efficiency_note(
             remaining_budget_s=self._remaining_budget_s(),
             total_budget_s=self.config.eval_cpu_budget_s,
         )
 
-    def _call_llm(self, user_prompt: str, system_prompt: str, effort: str | None = None) -> str:
+    def _read_candidate(self, text: str) -> tuple[str, str | None]:
+        """Normalize deck validation and the original error-or-None adapter contract."""
+        try:
+            code = self.adapter.extract_candidate_code(text)
+        except (ValueError, RecursionError) as exc:
+            if self.config.artifact_kind != "skill_deck":
+                raise
+            return "", str(exc)
+        if not code or not code.strip():
+            return "", "Empty SkillDeck" if self.config.artifact_kind == "skill_deck" else "Empty code block"
+        result = self.adapter.validate_candidate_code(code)
+        if isinstance(result, tuple):
+            ok, error = result
+            return code, None if ok else (error or "Invalid candidate")
+        return code, result
+
+    def _validated_iteration(self, text: str, *, bugfix: bool = False) -> str:
+        """Give a malformed proposal a bounded chance to satisfy the adapter."""
+        skills = self.config.artifact_kind == "skill_deck"
+        code, error = self._read_candidate(text)
+        for _ in range(self.config.candidate_repair_retries):
+            if error is None:
+                break
+            if skills:
+                prompt = _skill_repair_prompt(error, text)
+            elif bugfix:
+                prompt = (
+                    f"Static validation failed on your bug-fix: {error}\n\nPrevious code:\n"
+                    f"```python\n{code}\n```\n\nReturn ONLY the fixed ```python ... ``` module."
+                )
+            else:
+                prompt = (
+                    f"Your candidate solver failed static validation: {error}\n\n"
+                    f"Previous code:\n```python\n{code}\n```\n\n"
+                    "Fix the validation error and return ONLY the complete repaired ```python ... ``` module."
+                )
+            text = self._call_llm(prompt, self.adapter.domain_system_prompt, effort="low")
+            repaired, new_error = self._read_candidate(text)
+            if repaired or skills:
+                code, error = repaired, new_error
+        return "" if skills and error is not None else code
+
+    def _call_llm(
+        self, user_prompt: str, system_prompt: str, effort: str | None = None, *, llm_fn: LLMFn | None = None
+    ) -> str:
         with self._llm_lock:
             if self.config.max_llm_calls is not None and self.llm_calls >= self.config.max_llm_calls:
-                raise RuntimeError(
+                raise _LLMCallLimitReached(
                     f"LLM call limit reached ({self.llm_calls} >= {self.config.max_llm_calls})"
                 )
             self.llm_calls += 1
-        raw = self.llm_fn(user_prompt, system_prompt, effort or self.config.effort)
+        callback = self.llm_fn if llm_fn is None else llm_fn
+        raw = callback(user_prompt, system_prompt, effort or self.config.effort)
         return str(raw[0] if isinstance(raw, tuple) else raw)
 
     def _append_journal(self, kind: str, payload: dict[str, Any]) -> None:
@@ -803,6 +864,7 @@ class EmpiricalDeductionEngine:
         if resume and self.journal_path.exists() and self.journal_path.stat().st_size > 0:
             self._restore_from_journal()
             if self.log.theories:
+                self._sync_skill_regimes()
                 return self.log.current_theory()
 
         seeds = self.adapter.seed_candidates()
@@ -810,11 +872,21 @@ class EmpiricalDeductionEngine:
             self.log.candidates.append(s)
             self._append_journal("seed", {"candidate": s.to_journal_dict(include_item_scores=True)})
 
+        self._sync_skill_regimes()
         theory_v0 = self._build_bootstrap_theory()
         self.log.theories.append(theory_v0)
         self._save_theory_file(theory_v0, "theory_r00_v00.md")
         self._append_journal("theory", {"theory": theory_v0.to_dict()})
         return theory_v0
+
+    def _sync_skill_regimes(self) -> None:
+        # A frozen evaluation callback can first reveal its regimes at seed time.
+        if self.config.artifact_kind == "skill_deck":
+            if not self.adapter.regime_names:
+                self.adapter.regime_names = tuple(
+                    dict.fromkeys(k for rec in self.log.candidates for k in rec.regime_scores)
+                )
+            self.log.regime_names = self.adapter.regime_names
 
     def _restore_from_journal(self) -> None:
         self._restoring = True
@@ -1493,6 +1565,17 @@ class EmpiricalDeductionEngine:
 
     def _build_bootstrap_theory(self) -> WorkingTheory:
         champ = self.log.champion()
+        if self.config.artifact_kind == "skill_deck":
+            return WorkingTheory(
+                version=0,
+                round_idx=0,
+                changelog="Evaluated the seed decks.",
+                summary=(
+                    f"Deck {champ.cid} leads with a score of {champ.score:.4g}."
+                    if champ else "No valid seed deck yet."
+                ),
+                open_questions=["Which failures follow from missing, ambiguous or overbroad advice?"],
+            )
         leaders = self.log.regime_leaders()
         b_diag: dict[str, str] = {}
         for reg in self.adapter.regime_names:
@@ -1542,6 +1625,20 @@ class EmpiricalDeductionEngine:
     # Stage 1: Propose Hypotheses
     # ------------------------------------------------------------------
 
+    def _skill_context(self, *, hide_champion: bool) -> str:
+        champ = self.log.champion()
+        if hide_champion or champ is None:
+            return "Design a fresh advisory deck without copying the incumbent."
+        parents = [champ]
+        specialist, _ = self._pick_complementary_specialist(champ)
+        if specialist is not None:
+            parents.append(specialist)
+        return "\n\n".join(
+            f"Deck {rec.cid} (score={rec.score}, regimes={rec.regime_scores}):\n"
+            f"```json\n{rec.code}\n```\nFailure traces: {rec.failure_traces}"
+            for rec in parents
+        )
+
     def propose_hypotheses(
         self,
         round_idx: int,
@@ -1569,7 +1666,20 @@ class EmpiricalDeductionEngine:
             else ""
         )
 
-        if crucible_mode:
+        if self.config.artifact_kind == "skill_deck":
+            sys_prompt = self.adapter.domain_system_prompt
+            classes = "rival_paradigm" if crucible_mode else "incumbent_patch, specialist_fusion, rival_paradigm"
+            theory_text = theory.to_crucible_markdown(champ) if crucible_mode else theory.to_markdown()
+            user_prompt = (
+                f"=== ROUND {round_idx}: PROPOSE FALSIFIABLE MECHANISTIC HYPOTHESES ===\n\n"
+                f"{headroom_section}{theory_text}\n\n{self._skill_context(hide_champion=crucible_mode)}\n\n"
+                f"{self.adapter.diagnostic_api_docs}\n"
+                f"Propose {propose_n} distinct changes to the guidance, triggers or escalation rules. "
+                "Return one JSON object with a hypotheses array. Each hypothesis needs a claim, "
+                "falsifiable_prediction, proposed_test_idea, target_regimes, predicted_regime_deltas "
+                f"and an exp_class chosen from {classes}."
+            )
+        elif crucible_mode:
             # Structurally anti-anchored Rival-Paradigm Crucible:
             # Incumbent source code and incumbent-scoped F# taboos are INTENTIONALLY OMITTED!
             ev_extra = (
@@ -1795,6 +1905,16 @@ class EmpiricalDeductionEngine:
         # Structural anti-anchoring: hide incumbent code whenever running a full Crucible round
         # OR whenever an EV-selected `rival_paradigm` wins a slot on a normal round!
         hide_champ = crucible_mode or (self.config.ev_prioritization and hyp.exp_class == "rival_paradigm")
+        if self.config.artifact_kind == "skill_deck":
+            sys_prompt = self.adapter.domain_system_prompt
+            prompt = (
+                f"Design diagnostic {tid} for {hyp.hid}. Test this claim by changing the advice.\n"
+                f"{hyp.claim}\n{hyp.proposed_test_idea}\n{hyp.falsifiable_prediction}\n"
+                f"{self.adapter.diagnostic_api_docs}\n{self._skill_context(hide_champion=hide_champ)}\n\n"
+                f"{_SKILL_OUTPUT}"
+            )
+            reply = self._call_llm(prompt, sys_prompt)
+            return hyp, tid, hyp.proposed_test_idea, reply, sys_prompt
         if hide_champ:
             champ_block = (
                 f"INCUMBENT BLACK-BOX BASELINE: `ctx['champion_cid']` = `{champ.cid}` (overall={champ.score:.2f}).\n"
@@ -1879,11 +1999,15 @@ class EmpiricalDeductionEngine:
         stdout = ""
         error: str | None = None
         total_dt = 0.0
+        skills = self.config.artifact_kind == "skill_deck"
+        reply = code
 
         for attempt in range(self.config.diagnostic_repair_retries + 1):
-            if not code.strip():
-                ok, result, stdout, error, dt = False, None, "", "No `def run_experiment(ctx)` block found", 0.0
+            if skills:
+                code, error = self._read_candidate(reply)
             else:
+                error = None if code.strip() else "No `def run_experiment(ctx)` block found"
+            if error is None:
                 ok, result, stdout, error, dt = self.adapter.run_diagnostic(
                     code, self.log.candidates, timeout_s=self.config.diagnostic_timeout_s
                 )
@@ -1893,6 +2017,9 @@ class EmpiricalDeductionEngine:
             if attempt >= self.config.diagnostic_repair_retries:
                 break
             repaired = True
+            if skills:
+                reply = self._call_llm(_skill_repair_prompt(str(error), reply), sys_prompt, effort="low")
+                continue
             repair_prompt = (
                 f"Your diagnostic script for {hyp.hid} failed with error:\n"
                 f"  {error}\n"
@@ -2201,7 +2328,21 @@ class EmpiricalDeductionEngine:
         assert champ is not None, "Need at least one valid seed candidate"
         sys_prompt = self.adapter.domain_system_prompt
 
-        if crucible_mode:
+        skills = self.config.artifact_kind == "skill_deck"
+        if skills:
+            theory_text = theory.to_crucible_markdown(champ) if crucible_mode else theory.to_markdown()
+            evidence = "\n\n".join(
+                f"{d.tid}: {d.method}\n{_truncate_json(d.result, 3200)}\n{d.code}"
+                for d in crucible_diagnostics or [] if d.ok
+            )
+            user_prompt = (
+                f"=== ROUND {round_idx}: DESIGN THEORY-DRIVEN ITERATION ===\n\n"
+                f"{theory_text}\n\n{self._skill_context(hide_champion=crucible_mode)}\n\n"
+                f"Diagnostic decks and results:\n{evidence}\n"
+                "Use the measured failures and gains to improve the advice. Explain the expected "
+                f"effect briefly in the deck's notes field.\n{_SKILL_OUTPUT}"
+            )
+        elif crucible_mode:
             # Structurally anti-anchored Rival-Paradigm Crucible design:
             # Physically OMIT incumbent & specialist source code and incumbent-scoped F# taboos!
             proto_blocks: list[str] = []
@@ -2324,27 +2465,16 @@ class EmpiricalDeductionEngine:
 
         t0 = time.perf_counter()
         txt = self._call_llm(user_prompt, sys_prompt, effort=self.config.effort)
+        code = self._validated_iteration(txt)
         meta: dict[str, Any] = {}
-        try:
-            meta = extract_json_object(txt)
-        except ValueError:
-            meta = {"parent_cid": champ.cid, "hypothesis": "", "laws_used": [], "predicted_overall_delta": None}
-        code = self.adapter.extract_candidate_code(txt)
-
-        # Static validation with 1-shot repair so simple import/syntax slips don't waste a round
-        for _ in range(self.config.candidate_repair_retries):
-            err = self.adapter.validate_candidate_code(code) if code.strip() else "Empty code block"
-            if err is None:
-                break
-            repair_prompt = (
-                f"Your candidate solver failed static validation: {err}\n\n"
-                f"Previous code:\n```python\n{code}\n```\n\n"
-                "Fix the validation error and return ONLY the complete repaired ```python ... ``` module."
-            )
-            txt2 = self._call_llm(repair_prompt, sys_prompt, effort="low")
-            repaired_code = self.adapter.extract_candidate_code(txt2)
-            if repaired_code.strip():
-                code = repaired_code
+        if skills:
+            if code:
+                meta["hypothesis"] = json.loads(code).get("notes", "")
+        else:
+            try:
+                meta = extract_json_object(txt)
+            except ValueError:
+                meta = {"parent_cid": champ.cid, "hypothesis": "", "laws_used": [], "predicted_overall_delta": None}
 
         pred_delta = meta.get("predicted_overall_delta")
         try:
@@ -2385,7 +2515,8 @@ class EmpiricalDeductionEngine:
     def _repair_iteration_code(self, code: str, bug_summary: str, rec: CandidateRecord) -> str:
         sys_prompt = self.adapter.domain_system_prompt
         reg_txt = json.dumps(rec.regime_scores, sort_keys=True) if rec.regime_scores else "{}"
-        prompt = (
+        skills = self.config.artifact_kind == "skill_deck"
+        prompt = _skill_repair_prompt(bug_summary, code) if skills else (
             f"=== POST-EVALUATION BUG FIX FOR {rec.cid} ===\n\n"
             f"Your iteration failed or hit runtime/correctness/timeout bugs during DEV evaluation:\n"
             f"  {bug_summary}\n"
@@ -2397,20 +2528,7 @@ class EmpiricalDeductionEngine:
             "Return ONLY ONE complete, self-contained repaired ```python ... ``` module."
         )
         txt = self._call_llm(prompt, sys_prompt, effort=self.config.effort)
-        fixed = self.adapter.extract_candidate_code(txt)
-        for _ in range(self.config.candidate_repair_retries):
-            err = self.adapter.validate_candidate_code(fixed) if fixed.strip() else "Empty code block"
-            if err is None:
-                break
-            txt2 = self._call_llm(
-                f"Static validation failed on your bug-fix: {err}\n\nPrevious code:\n```python\n{fixed}\n```\n\nReturn ONLY the fixed ```python ... ``` module.",
-                sys_prompt,
-                effort="low",
-            )
-            cand2 = self.adapter.extract_candidate_code(txt2)
-            if cand2.strip():
-                fixed = cand2
-        return fixed
+        return self._validated_iteration(txt, bugfix=True)
 
     def evaluate_iteration(
         self,
