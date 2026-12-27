@@ -124,7 +124,11 @@ class PortfolioEvolutionScheduler:
         artifact_kind: str = "code",
         proposal_strategy: str = "default",
         prior_art: Sequence[PriorArtItem | Mapping[str, Any]] = (),
+        *,
+        milestone_margin: float = 0.0,
     ) -> None:
+        if not math.isfinite(milestone_margin) or milestone_margin < 0:
+            raise ValueError("milestone_margin must be finite and non-negative")
         self.artifact_kind = artifact_kind
         self.proposal_strategy = _validate_proposal_strategy(proposal_strategy)
         self.prior_art = normalize_prior_art(prior_art)
@@ -140,6 +144,11 @@ class PortfolioEvolutionScheduler:
         self.explore_dispatches = 0
         self.stale = 0
         self.best = -math.inf
+        self._archive_best = -math.inf
+        self.milestone_margin = milestone_margin
+        self.milestone_count = 0
+        self.milestone_score = -math.inf
+        self.rejected_ideas: deque[dict[str, Any]] = deque(maxlen=32)
         self.errors: deque[str] = deque(maxlen=5)
         self.successes: deque[str] = deque(maxlen=5)
         self.recent_changes: deque[str] = deque(maxlen=5)
@@ -220,11 +229,16 @@ class PortfolioEvolutionScheduler:
         leader = max(range(len(contexts)), key=lambda i: scores[i])
         top = scores[leader]
 
-        if top > self.best:
-            if self.best != -math.inf:
+        # Keep proposal scheduling tied to the visible archive, even when a full
+        # result has already advanced the global best ahead of the next ask.
+        if top > self._archive_best:
+            if self._archive_best != -math.inf:
                 self.successes.append(f"new archive frontier {top:.6g}")
                 self.stale = 0
-            self.best = top
+            self._archive_best = top
+            if self.best == -math.inf:
+                self.milestone_score = top
+            self.best = max(self.best, top)
 
         if len(contexts) == 1:
             return 0
@@ -415,7 +429,10 @@ class PortfolioEvolutionScheduler:
         research = self.proposal_strategy == "research_taste" and not skills
         role = ctx.role.lower()
         specialist = (
-            "niche" in role or "explore" in role or "cross" in role or self.parent_score(ctx) < self.best
+            "niche" in role
+            or "explore" in role
+            or "cross" in role
+            or self.parent_score(ctx) < self._archive_best
         )
         arm = self.choose_arm(serial, progress, specialist)
         if (skills and arm == 3) or (research and arm == 2):
@@ -572,6 +589,61 @@ class PortfolioEvolutionScheduler:
         productive = broad > 0.12 and breadth >= 0.5 and bool(gains)
         return max(0.02, min(1.0, reward)), productive
 
+    def record_rejection(
+        self,
+        idea_id: str,
+        summary: str,
+        score: float | None,
+        payload_ref: Any = None,
+        *,
+        incumbent_score_at_rejection: float | None = None,
+    ) -> None:
+        """Retain one entry per idea. The caller owns the referenced payload."""
+        incumbent = self.best if incumbent_score_at_rejection is None else incumbent_score_at_rejection
+        # A rejection reported late may predate the current milestone.
+        last_probed = self.milestone_count - int(incumbent < self.milestone_score)
+        for idea in self.rejected_ideas:
+            if idea["idea_id"] == idea_id:
+                last_probed = max(last_probed, idea["last_probed_milestone"])
+                self.rejected_ideas.remove(idea)
+                break
+        self.rejected_ideas.append(
+            {
+                "idea_id": idea_id,
+                "summary": summary,
+                "score": score if score is not None and math.isfinite(score) else None,
+                "incumbent_score_at_rejection": incumbent if math.isfinite(incumbent) else None,
+                "payload_ref": payload_ref,
+                "last_probed_milestone": last_probed,
+            }
+        )
+
+    def record_milestone(self, score: float | None = None) -> bool:
+        """Advance once the global best exceeds the last milestone by the configured margin."""
+        score = self.best if score is None else score
+        if not math.isfinite(score) or score < self.best:
+            return False
+        self.best = score
+        if score <= self.milestone_score + self.milestone_margin:
+            return False
+        self.milestone_count += 1
+        self.milestone_score = score
+        return True
+
+    def pop_reprobe_candidates(self, limit: int = 2) -> list[dict[str, Any]]:
+        """Return each eligible idea at most once per milestone, in rejection order."""
+        picked = []
+        for idea in self.rejected_ideas:
+            if len(picked) >= limit:
+                break
+            incumbent = idea["incumbent_score_at_rejection"]
+            if incumbent is not None and incumbent >= self.best:
+                continue
+            if idea["last_probed_milestone"] < self.milestone_count:
+                idea["last_probed_milestone"] = self.milestone_count
+                picked.append(idea.copy())
+        return picked
+
     def ingest(self, serial: int, result: CascadeResult | None = None, *, error: str | None = None) -> None:
         """Settle a proposal. A duplicate has neither a result nor an error."""
         arm, focus = self.release(serial)
@@ -588,6 +660,8 @@ class PortfolioEvolutionScheduler:
 
         if result.is_full_eval:
             self.full_count += 1
+            if result.score is not None and result.score > self.best:
+                self.record_milestone(result.score)
             scores = self.numeric(meta.get("regime_means"))
             reward, productive = self.credit(scores, focus)
             self.arm_reward[arm] += reward
@@ -615,6 +689,11 @@ class PortfolioEvolutionScheduler:
             "explore_dispatches": self.explore_dispatches,
             "stale": self.stale,
             "best": self.best if math.isfinite(self.best) else None,
+            "archive_best": self._archive_best if math.isfinite(self._archive_best) else None,
+            "milestone_margin": self.milestone_margin,
+            "milestone_count": self.milestone_count,
+            "milestone_score": self.milestone_score if math.isfinite(self.milestone_score) else None,
+            "rejected_ideas": [idea.copy() for idea in self.rejected_ideas],
             "seen": seen,
             "arm_trials": list(self.arm_trials),
             "arm_reward": list(self.arm_reward),
@@ -643,6 +722,14 @@ class PortfolioEvolutionScheduler:
         self.explore_dispatches = int(d.get("explore_dispatches", 0))
         self.stale = int(d.get("stale", 0))
         self.best = float(d["best"]) if d.get("best") is not None else -math.inf
+        archive_best = d.get("archive_best", self.best)
+        self._archive_best = float(archive_best) if archive_best is not None else -math.inf
+        self.milestone_margin = float(d.get("milestone_margin", self.milestone_margin))
+        self.milestone_count = int(d.get("milestone_count", 0))
+        milestone_score = d.get("milestone_score", self.best)
+        self.milestone_score = float(milestone_score) if milestone_score is not None else -math.inf
+        self.rejected_ideas.clear()
+        self.rejected_ideas.extend(dict(idea) for idea in d.get("rejected_ideas", []))
         self.seen = set(d.get("seen", []))
         self.arm_trials = list(d.get("arm_trials", [0] * 5))
         self.arm_reward = list(d.get("arm_reward", [0.0] * 5))

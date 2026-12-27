@@ -10,7 +10,9 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
-from statistics import mean
+from heapq import nlargest
+from itertools import combinations
+from statistics import mean, stdev
 from typing import Any
 
 from .deduction import CandidateRecord, extract_json_object
@@ -243,6 +245,129 @@ def _slices(result: Mapping[str, Any]) -> Mapping[str, float]:
     return result.get("regimes") or result.get("slice_scores") or {}
 
 
+@dataclass(frozen=True)
+class NoiseCalibration:
+    """Score variation on repeats of one seed and across seed means."""
+
+    same_seed_std: float
+    cross_seed_std: float
+    same_seed_se: float
+    recommended_tol: float
+    paired_variance_ratio: float
+    eval_calls: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+_SeededEval = Callable[[SkillDeck, int], Mapping[str, Any]]
+_SeedCache = Mapping[int, Sequence[Mapping[str, Any]]]
+
+
+def _check_seeds(seeds: Sequence[int]) -> None:
+    if not seeds or any(type(s) is not int for s in seeds) or len(set(seeds)) != len(seeds):
+        raise ValueError("seeds must be a non-empty sequence of distinct integers")
+
+
+def _check_tolerance(value: float, name: str) -> None:
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be finite and non-negative")
+
+
+def calibrate_eval_noise(
+    deck: SkillDeck,
+    seeded_eval_fn: _SeededEval,
+    *,
+    seeds: Sequence[int] = (0, 1, 2),
+    repeat_same_seed: int = 2,
+    min_tol: float = 1e-6,
+    z: float = 1.645,
+) -> tuple[NoiseCalibration, dict[int, list[dict[str, Any]]]]:
+    """Measure paired noise and keep every baseline draw for subsequent comparisons.
+
+    Each seed has equal weight in the cross-seed estimate. With just one seed
+    only repeat noise can be estimated and the cross-seed spread is reported as zero.
+    """
+    _check_seeds(seeds)
+    if type(repeat_same_seed) is not int or repeat_same_seed < 2:
+        raise ValueError("repeat_same_seed must be an integer of at least two")
+    _check_tolerance(min_tol, "min_tol")
+    _check_tolerance(z, "z")
+    cache: dict[int, list[dict[str, Any]]] = {}
+    for seed in seeds:
+        cache[seed] = []
+        for _ in range(repeat_same_seed if seed == seeds[0] else 1):
+            row = dict(seeded_eval_fn(deck, seed))
+            _score(row)
+            cache[seed].append(row)
+    same = stdev(map(_score, cache[seeds[0]]))
+    cross = stdev(mean(map(_score, rows)) for rows in cache.values()) if len(seeds) > 1 else 0.0
+    se = math.sqrt(2) * same
+    return NoiseCalibration(
+        same_seed_std=same,
+        cross_seed_std=cross,
+        same_seed_se=se,
+        recommended_tol=max(min_tol, z * se),
+        paired_variance_ratio=cross / max(same, 1e-12),
+        eval_calls=sum(map(len, cache.values())),
+    ), cache
+
+
+def _average(rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+    if len(rows) == 1:
+        _score(rows[0])
+        return rows[0]
+    slices = [_slices(row) for row in rows]
+    return {
+        "score": mean(map(_score, rows)),
+        "regimes": {k: mean(float(s[k]) for s in slices) for k in slices[0] if all(k in s for s in slices)},
+    }
+
+
+@dataclass(frozen=True)
+class _Comparison:
+    baseline: Mapping[str, Any]
+    candidate: Mapping[str, Any]
+    tol: float
+
+    @property
+    def gain(self) -> float:
+        return _score(self.candidate) - _score(self.baseline)
+
+    @property
+    def allows_removal(self) -> bool:
+        return _score(self.candidate) >= _score(self.baseline) - self.tol
+
+    def attribution(self, card: SkillCard, char_delta: int) -> SkillCardAttribution:
+        delta = -self.gain
+        slices, other = _slices(self.baseline), _slices(self.candidate)
+        classification = "neutral"
+        if delta > self.tol:
+            classification = "beneficial"
+        elif delta < -self.tol:
+            classification = "harmful"
+        return SkillCardAttribution(
+            skill_id=card.skill_id,
+            title=card.title,
+            baseline_score=_score(self.baseline),
+            ablated_score=_score(self.candidate),
+            marginal_delta=delta,
+            slice_deltas={k: float(v) - float(other[k]) for k, v in slices.items() if k in other},
+            char_delta=char_delta,
+            classification=classification,
+        )
+
+
+def _validate_ablation(deck: SkillDeck, neutral_tol: float, max_workers: int) -> None:
+    _check_tolerance(neutral_tol, "neutral_tol")
+    if max_workers < 1:
+        raise ValueError("max_workers must be positive")
+    if len(deck.active_cards()) > 1:
+        valid, reason = deck.validate()
+        if not valid:
+            raise ValueError(reason)
+
+
 def ablate_skill_deck(
     deck: SkillDeck,
     eval_fn: Callable[[SkillDeck], Mapping[str, Any]],
@@ -252,48 +377,168 @@ def ablate_skill_deck(
     max_workers: int = 1,
 ) -> tuple[dict[str, Any], list[SkillCardAttribution]]:
     """Measure each active card in deck order. Positive deltas favor keeping the card."""
-    if not math.isfinite(neutral_tol) or neutral_tol < 0:
-        raise ValueError("neutral_tol must be finite and non-negative")
-    if max_workers < 1:
-        raise ValueError("max_workers must be positive")
+    _validate_ablation(deck, neutral_tol, max_workers)
     active = deck.active_cards()
-    if len(active) > 1:
-        valid, reason = deck.validate()
-        if not valid:
-            raise ValueError(reason)
     baseline = dict(eval_fn(deck) if baseline_result is None else baseline_result)
     if len(active) <= 1:
         return baseline, []
-    score = _score(baseline)
-    slices = _slices(baseline)
+    _score(baseline)
     chars = len(deck.render_prompt())
 
     def measure(card: SkillCard) -> SkillCardAttribution:
         ablated = _without_cards(deck, {card.skill_id})
-        result = eval_fn(ablated)
-        ablated_score = _score(result)
-        other = _slices(result)
-        delta = score - ablated_score
-        classification = "neutral"
-        if delta > neutral_tol:
-            classification = "beneficial"
-        elif delta < -neutral_tol:
-            classification = "harmful"
-        return SkillCardAttribution(
-            skill_id=card.skill_id,
-            title=card.title,
-            baseline_score=score,
-            ablated_score=ablated_score,
-            marginal_delta=delta,
-            slice_deltas={k: float(v) - float(other[k]) for k, v in slices.items() if k in other},
-            char_delta=chars - len(ablated.render_prompt()),
-            classification=classification,
-        )
+        check = _Comparison(baseline, eval_fn(ablated), neutral_tol)
+        return check.attribution(card, chars - len(ablated.render_prompt()))
 
     if max_workers == 1:
         return baseline, [measure(card) for card in active]
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         return baseline, list(pool.map(measure, active))
+
+
+def _check_repeats(repeats: int) -> None:
+    if type(repeats) is not int or repeats < 1:
+        raise ValueError("confirm_repeats must be a positive integer")
+
+
+class _DeckChecks:
+    """Compare against the current incumbent, sharing draws only within this operation."""
+
+    def __init__(
+        self,
+        deck: SkillDeck,
+        eval_fn: Callable[[SkillDeck], Mapping[str, Any]],
+        *,
+        baseline_result: Mapping[str, Any] | None,
+        neutral_tol: float,
+        confirm_repeats: int,
+        seeded_eval_fn: _SeededEval | None,
+        noise_calibration: NoiseCalibration | None,
+        adaptive_confirm: bool,
+        noise_z: float,
+        seed_cache: _SeedCache | None,
+        confirm_seeds: Sequence[int] | None = None,
+    ) -> None:
+        self.calls = self.escalated = 0
+        self.eval_fn = eval_fn
+        self.seeded = seeded_eval_fn
+        self.calibration = noise_calibration
+        self.repeats = confirm_repeats
+        self.adaptive = adaptive_confirm
+        self.tol = neutral_tol
+        self.z = noise_z
+        self.threshold = 0.0
+        self._cache: dict[tuple[str, ...], dict[int, Mapping[str, Any]]] = {}
+        if seeded_eval_fn is None:
+            if noise_calibration is not None:
+                _check_tolerance(noise_z, "noise_z")
+                threshold = noise_z * math.sqrt(2) * noise_calibration.cross_seed_std
+                self.calibration = replace(noise_calibration, recommended_tol=max(neutral_tol, threshold))
+                self.tol = max(neutral_tol, threshold / math.sqrt(confirm_repeats))
+            self.seeds = (0,)
+            self._rows(deck)[0] = self._repeated(deck, baseline_result)
+            return
+
+        _check_tolerance(noise_z, "noise_z")
+        cache = dict(seed_cache or {})
+        if confirm_seeds is None:
+            seeds = tuple(dict.fromkeys((*cache, *range(max(3, confirm_repeats)))))
+        else:
+            seeds = tuple(confirm_seeds)
+        _check_seeds(seeds)
+        self.seeds = seeds[:confirm_repeats]
+        if baseline_result is not None:
+            cache.setdefault(seeds[0], [baseline_result])
+        if noise_calibration is None and (adaptive_confirm or confirm_repeats > 1):
+            existing = {s: iter(rows) for s, rows in cache.items()}
+
+            def calibrate(candidate: SkillDeck, seed: int) -> Mapping[str, Any]:
+                row = next(existing[seed], None) if seed in existing else None
+                if row is not None:
+                    return row
+                self.calls += 1
+                return seeded_eval_fn(candidate, seed)
+
+            calibration, measured = calibrate_eval_noise(
+                deck, calibrate, seeds=seeds[:3], min_tol=neutral_tol, z=noise_z
+            )
+            self.calibration = replace(calibration, eval_calls=self.calls)
+            cache.update(measured)
+        if self.calibration is not None:
+            self.threshold = noise_z * self.calibration.same_seed_se
+        self._rows(deck).update({s: _average(rows) for s, rows in cache.items() if rows})
+        self._draw(deck, seeds[0])
+
+    def _rows(self, deck: SkillDeck) -> dict[int, Mapping[str, Any]]:
+        # IDs identify the fixed cards within this search. Neither the deck nor
+        # its metadata needs to be hashable.
+        key = tuple(c.skill_id for c in deck.active_cards())
+        return self._cache.setdefault(key, {})
+
+    def _repeated(self, deck: SkillDeck, first: Mapping[str, Any] | None = None) -> dict[str, float]:
+        self.calls += self.repeats - int(first is not None)
+        scores = (
+            _score(first if i == 0 and first is not None else self.eval_fn(deck)) for i in range(self.repeats)
+        )
+        return {"score": mean(scores)}
+
+    def _draw(self, deck: SkillDeck, seed: int) -> Mapping[str, Any]:
+        rows = self._rows(deck)
+        if seed not in rows:
+            assert self.seeded is not None
+            rows[seed] = dict(self.seeded(deck, seed))
+            _score(rows[seed])
+            self.calls += 1
+        return rows[seed]
+
+    def screen_parallel(self, candidates: Sequence[SkillDeck], max_workers: int) -> None:
+        """Only the independent first draws run concurrently. The coordinator owns the cache."""
+        if max_workers > 1 and candidates:
+            assert self.seeded is not None
+            first = self.seeds[0]
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                rows = pool.map(self.seeded, candidates, [first] * len(candidates))
+                for candidate, row in zip(candidates, rows):
+                    self._rows(candidate)[first] = dict(row)
+                    self.calls += 1
+
+    def compare(self, incumbent: SkillDeck, candidate: SkillDeck) -> _Comparison:
+        if self.seeded is None:
+            # Preserve independent confirmation draws for the original pruning path.
+            result = self._repeated(candidate)
+            self._rows(candidate)[0] = result
+            return _Comparison(self._rows(incumbent)[0], result, self.tol)
+
+        baseline, trial, deltas = [], [], []
+        for n, seed in enumerate(self.seeds, start=1):
+            if self.adaptive and n == 2 and seed not in self._rows(candidate):
+                self.escalated += 1
+            baseline.append(self._draw(incumbent, seed))
+            trial.append(self._draw(candidate, seed))
+            deltas.append(_score(trial[-1]) - _score(baseline[-1]))
+            if self.adaptive:
+                # Different seeds may also change the card's effect. Only stop
+                # early for a clear sign or an interval inside the noise band.
+                spread = max(self.threshold, self.z * stdev(deltas)) if n > 1 else self.threshold
+                width = spread / math.sqrt(n)
+                effect = abs(mean(deltas))
+                if effect > width or (n > 1 and effect + width < self.threshold):
+                    break
+        tol = max(self.tol, self.threshold / math.sqrt(len(deltas)))
+        return _Comparison(_average(baseline), _average(trial), tol)
+
+    def scores(self, original: SkillDeck, final: SkillDeck) -> tuple[float, float]:
+        # Match the reported scores even if greedy steps used different numbers of seeds.
+        before, after = self._rows(original), self._rows(final)
+        seeds = [s for s in self.seeds if s in before and s in after]
+        return mean(_score(before[s]) for s in seeds), mean(_score(after[s]) for s in seeds)
+
+    def report(self) -> dict[str, Any]:
+        return {
+            "noise_calibration": self.calibration.to_dict() if self.calibration else None,
+            "eval_calls_used": self.calls,
+            "escalated_checks": self.escalated,
+        }
 
 
 def prune_skill_deck(
@@ -305,25 +550,55 @@ def prune_skill_deck(
     drop_neutral: bool = True,
     max_workers: int = 1,
     confirm_repeats: int = 1,
+    seeded_eval_fn: _SeededEval | None = None,
+    noise_calibration: NoiseCalibration | None = None,
+    adaptive_confirm: bool = False,
+    confirm_seeds: Sequence[int] | None = None,
+    noise_z: float = 1.645,
+    seed_cache: _SeedCache | None = None,
 ) -> tuple[SkillDeck, dict[str, Any]]:
     """Verify removals together, then individually if the combined removal loses score.
 
-    Each card's attribution uses one measurement. Verification averages ``confirm_repeats``
-    scores per deck, counting the original baseline as its first draw. On rejection,
+    By default, attribution uses one draw and verification uses fresh repeats.
+    With a seeded evaluator, each comparison uses the same seeds on both sides.
+    Adaptive checks stop on a clear difference or a confirmed neutral result.
+    Each additional pair narrows the noise tolerance by the square root of the
+    draw count, down to ``neutral_tol``. A supplied baseline must be for the first
+    seed. Pass a calibration's cache only for the deck it measured. On rejection,
     ``pruned_score`` describes the failed combined trial, if any.
     """
-    if type(confirm_repeats) is not int or confirm_repeats < 1:
-        raise ValueError("confirm_repeats must be a positive integer")
-
-    def verified_score(candidate: SkillDeck, first: Mapping[str, Any] | None = None) -> float:
-        initial = _score(first if first is not None else eval_fn(candidate))
-        if confirm_repeats == 1:
-            return initial
-        return mean(initial if i == 0 else _score(eval_fn(candidate)) for i in range(confirm_repeats))
-
-    baseline, attributions = ablate_skill_deck(
-        deck, eval_fn, baseline_result=baseline_result, neutral_tol=neutral_tol, max_workers=max_workers
+    _check_repeats(confirm_repeats)
+    if seeded_eval_fn is None:
+        baseline, attributions = ablate_skill_deck(
+            deck, eval_fn, baseline_result=baseline_result, neutral_tol=neutral_tol, max_workers=max_workers
+        )
+    else:
+        _validate_ablation(deck, neutral_tol, max_workers)
+        baseline = baseline_result
+    checks = _DeckChecks(
+        deck,
+        eval_fn,
+        baseline_result=baseline,
+        neutral_tol=neutral_tol,
+        confirm_repeats=confirm_repeats,
+        seeded_eval_fn=seeded_eval_fn,
+        noise_calibration=noise_calibration,
+        adaptive_confirm=adaptive_confirm,
+        noise_z=noise_z,
+        seed_cache=seed_cache,
+        confirm_seeds=confirm_seeds,
     )
+    before = len(deck.render_prompt())
+    if seeded_eval_fn is None:
+        checks.calls += len(attributions) + int(baseline_result is None)
+    else:
+        active = deck.active_cards()
+        candidates = [_without_cards(deck, {card.skill_id}) for card in active] if len(active) > 1 else []
+        checks.screen_parallel(candidates, max_workers)
+        attributions = [
+            checks.compare(deck, trial).attribution(card, before - len(trial.render_prompt()))
+            for card, trial in zip(active, candidates)
+        ]
     removable = [
         a
         for a in attributions
@@ -332,29 +607,28 @@ def prune_skill_deck(
     if removable and len(removable) == len(attributions):
         removable.remove(max(removable, key=lambda a: a.marginal_delta))
 
-    baseline_score = pruned_score = verified_score(deck, baseline)
+    candidate = deck
     selected, fallback_used = deck, False
     dropped: list[str] = []
     if removable:
         ids = [a.skill_id for a in removable]
         candidate = _without_cards(deck, set(ids))
-        pruned_score = verified_score(candidate)
-        if pruned_score >= baseline_score - neutral_tol:
+        if checks.compare(deck, candidate).allows_removal:
             selected, dropped = candidate, ids
         elif len(removable) > 1:
-            best_score = baseline_score
             for card in sorted(removable, key=lambda a: (a.marginal_delta, -a.char_delta, a.skill_id)):
                 if len(selected.active_cards()) <= 1:
                     break
-                candidate = _without_cards(selected, {card.skill_id})
-                score = verified_score(candidate)
-                if score >= best_score - neutral_tol:
-                    selected, best_score = candidate, score
+                trial = _without_cards(selected, {card.skill_id})
+                if checks.compare(selected, trial).allows_removal:
+                    selected = trial
                     dropped.append(card.skill_id)
             if dropped:
-                pruned_score, fallback_used = best_score, True
-    before, after = len(deck.render_prompt()), len(selected.render_prompt())
+                candidate, fallback_used = selected, True
+    baseline_score, pruned_score = checks.scores(deck, candidate)
+    after = len(selected.render_prompt())
     return selected, {
+        **checks.report(),
         "baseline_score": baseline_score,
         "pruned_score": pruned_score,
         "accepted": bool(dropped),
@@ -366,6 +640,119 @@ def prune_skill_deck(
         "prompt_chars_after": after,
         "char_reduction_pct": 100.0 * (before - after) / before,
         "attributions": [a.to_dict() for a in attributions],
+    }
+
+
+def _with_cards(deck: SkillDeck, additions: Sequence[SkillCard]) -> SkillDeck | None:
+    """Reactivate archived IDs in place and append new cards, subject to both limits."""
+    new = {card.skill_id.strip(): replace(card, active=True) for card in additions}
+    cards = [new.pop(card.skill_id.strip(), card) for card in deck.cards]
+    candidate = replace(deck, cards=(*cards, *new.values()))
+    return candidate if candidate.validate()[0] else None
+
+
+def reprobe_skill_cards(
+    deck: SkillDeck,
+    candidate_cards: Sequence[SkillCard],
+    eval_fn: Callable[[SkillDeck], Mapping[str, Any]],
+    *,
+    seeded_eval_fn: _SeededEval | None = None,
+    baseline_result: Mapping[str, Any] | None = None,
+    noise_calibration: NoiseCalibration | None = None,
+    neutral_tol: float = 1e-6,
+    confirm_repeats: int = 1,
+    adaptive_confirm: bool = False,
+    noise_z: float = 1.645,
+    probe_pairs: bool = False,
+    max_pairs: int = 3,
+    seed_cache: _SeedCache | None = None,
+) -> tuple[SkillDeck, dict[str, Any]]:
+    """Retest inactive or rejected cards after the incumbent changes.
+
+    Seeded comparisons start on seed zero or the first cached seed. Only reuse
+    draws from this incumbent. If no single card helps, optionally test pairs
+    ranked by the sum of their gains, keeping the best qualifying pair.
+    """
+    _check_repeats(confirm_repeats)
+    _check_tolerance(neutral_tol, "neutral_tol")
+    if type(max_pairs) is not int or max_pairs < 0:
+        raise ValueError("max_pairs must be a non-negative integer")
+    seen = {card.skill_id.strip() for card in deck.active_cards()}
+    trials = []
+    for card in candidate_cards:
+        key = card.skill_id.strip()
+        if key not in seen and (trial := _with_cards(deck, [card])) is not None:
+            seen.add(key)
+            trials.append((card, trial))
+
+    if not trials:
+        # Only the reported baseline is needed when nothing fits.
+        confirm_repeats, adaptive_confirm = 1, False
+    checks = _DeckChecks(
+        deck,
+        eval_fn,
+        baseline_result=baseline_result,
+        neutral_tol=neutral_tol,
+        confirm_repeats=confirm_repeats,
+        seeded_eval_fn=seeded_eval_fn,
+        noise_calibration=noise_calibration,
+        adaptive_confirm=adaptive_confirm,
+        noise_z=noise_z,
+        seed_cache=seed_cache,
+    )
+    singles = [(card, trial, checks.compare(deck, trial)) for card, trial in trials]
+    winners = [(card, trial, check) for card, trial, check in singles if check.gain > check.tol]
+    selected = deck
+    admitted: list[str] = []
+    pairs_tested = 0
+    fallback = False
+    if len(winners) == 1:
+        card, selected, _ = winners[0]
+        admitted.append(card.skill_id)
+    elif winners:
+        cards = [card for card, _, _ in winners]
+        combined = _with_cards(deck, cards)
+        if combined is not None and (check := checks.compare(deck, combined)).gain > check.tol:
+            selected = combined
+            admitted = [card.skill_id for card in cards]
+        else:
+            fallback = True
+            for card, single, _ in sorted(winners, key=lambda item: -item[2].gain):
+                if selected is deck:
+                    selected = single
+                else:
+                    trial = _with_cards(selected, [card])
+                    if trial is None or trial == combined:
+                        continue
+                    check = checks.compare(selected, trial)
+                    if check.gain <= check.tol:
+                        continue
+                    selected = trial
+                admitted.append(card.skill_id)
+    elif probe_pairs and max_pairs and len(deck.active_cards()) + 2 <= deck.max_cards:
+        pairs = (
+            (a.gain + b.gain, left, right, trial)
+            for (left, _, a), (right, _, b) in combinations(singles, 2)
+            if (trial := _with_cards(deck, [left, right])) is not None
+        )
+        best_gain = 0.0
+        for _, left, right, trial in nlargest(max_pairs, pairs, key=lambda item: item[0]):
+            pairs_tested += 1
+            check = checks.compare(deck, trial)
+            if check.gain > max(check.tol, best_gain):
+                selected, best_gain = trial, check.gain
+                admitted = [left.skill_id, right.skill_id]
+
+    baseline_score, final_score = checks.scores(deck, selected)
+    return selected, {
+        **checks.report(),
+        "admitted_skill_ids": admitted,
+        "tested_skill_ids": [card.skill_id for card, _ in trials],
+        "pairs_tested": pairs_tested,
+        "baseline_score": baseline_score,
+        "final_score": final_score,
+        "accepted": bool(admitted),
+        "fallback_used": fallback,
     }
 
 

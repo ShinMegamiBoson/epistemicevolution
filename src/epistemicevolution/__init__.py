@@ -53,15 +53,18 @@ from .portfolio import PortfolioEvolutionScheduler
 from .replay import ReplayItem, ReplayReport, compare_policies, replay_archive
 from .sharding import AdaptiveShardSplitter, ItemStat
 from .skills import (
+    NoiseCalibration,
     SkillCard,
     SkillCardAttribution,
     SkillDeck,
     SkillEvolutionAdapter,
     ToolConsolidationCandidate,
     ablate_skill_deck,
+    calibrate_eval_noise,
     detect_consolidation_candidates,
     extract_skill_deck,
     prune_skill_deck,
+    reprobe_skill_cards,
     try_parse_skill_deck,
 )
 from .types import CascadeResult, EvaluationRecord, Probe, ProbeOutput, ProbeState, StepAction, StepTrace
@@ -93,6 +96,7 @@ __all__ = [
     "FixedCascadePolicy",
     "Hypothesis",
     "ItemStat",
+    "NoiseCalibration",
     "PortfolioEvolutionScheduler",
     "PredictionInterval",
     "PriorArtItem",
@@ -121,6 +125,7 @@ __all__ = [
     "build_empirical_critic_prompt",
     "build_empirical_repair_prompt",
     "build_fallback_speceval",
+    "calibrate_eval_noise",
     "compare_policies",
     "critic",
     "detect_consolidation_candidates",
@@ -137,6 +142,7 @@ __all__ = [
     "prune_skill_deck",
     "render_measured_lineage",
     "replay_archive",
+    "reprobe_skill_cards",
     "skills",
     "text_structural_features",
     "try_parse_skill_deck",
